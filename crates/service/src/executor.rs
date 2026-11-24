@@ -1153,7 +1153,7 @@ async fn dispatch(
                 command,
                 payload,
                 state.config.locks_live_task_hold_seconds,
-                now,
+                state.clock.as_ref(),
             )
             .await
         }
