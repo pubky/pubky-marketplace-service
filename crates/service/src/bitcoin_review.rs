@@ -881,9 +881,12 @@ pub struct ResolveBitcoinPaymentBody {
 }
 
 /// The validated refund-reference shape (same rule as the fiat transaction
-/// reference): 1–64 printable ASCII characters.
+/// reference): 1-64 printable ASCII characters, rejecting bare all-zero txids.
 fn valid_refund_reference(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_graphic())
+    !value.is_empty()
+        && value.len() <= 64
+        && value.chars().all(|c| c.is_ascii_graphic())
+        && value != refund_destination::ZERO_BARE_TRANSACTION_HASH
 }
 
 /// A reference that can be valid for some order: the Bitcoin shape, or a
@@ -1110,9 +1113,10 @@ async fn resolve_bitcoin_payment_inner(
             );
         }
     }
-    if body.outcome == "refunded" {
-        // Both rails were paid and paykit-server named no first one: a refund
-        // has no rail to follow.
+    if matches!(body.outcome.as_str(), "refunded" | "paid") {
+        // Both rails were paid and paykit-server named no first one: neither
+        // refund nor paid resolution can verify rail finality until a rail is
+        // established.
         if order.paykit_second_rail_at.is_some() && order.payment_asset.is_none() {
             return audited_resolve_refusal(
                 &state,
@@ -1121,10 +1125,13 @@ async fn resolve_bitcoin_payment_inner(
                 ErrorCode::InvalidState,
                 ReviewReason::RefundRailUnknown,
                 "Both the Bitcoin and the USDT payment were confirmed and the payment server \
-                 did not say which came first, so a refund cannot follow one rail. Resolve \
-                 this order as paid or abandoned and return each payment from your own wallet.",
+                 did not say which came first, so neither refund nor paid resolution can verify \
+                 rail finality. Resolve this order as abandoned and handle each payment from \
+                 your own wallet.",
             );
         }
+    }
+    if body.outcome == "refunded" {
         // A USDT refund is recorded in the units `received_refund_amount_minor`
         // gives; an order whose USDT terms don't convert to them, or whose
         // USD payment is less than one cent, cannot record one.
@@ -1266,6 +1273,25 @@ async fn resolve_bitcoin_payment_inner(
             ReviewReason::MissingPin,
             "This order has no pinned paykit stack to resolve against.",
         ),
+        Err(ResolutionFailure::RefundTransactionAlreadyRecorded) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidCommand,
+            ReviewReason::InvalidRefundReference,
+            "This transaction is already recorded as the refund of another order.",
+        ),
+        Err(ResolutionFailure::RefundRailUnknown) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidState,
+            ReviewReason::RefundRailUnknown,
+            "Both the Bitcoin and the USDT payment were confirmed and the payment server \
+             did not say which came first, so neither refund nor paid resolution can verify \
+             rail finality. Resolve this order as abandoned and handle each payment from \
+             your own wallet.",
+        ),
         Err(ResolutionFailure::Internal(context, error)) => internal(&context, &error),
     }
 }
@@ -1298,6 +1324,12 @@ pub(crate) enum ResolutionFailure {
     RefundRequired,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
+    /// Another order already recorded this Arbitrum transaction hash as its refund.
+    RefundTransactionAlreadyRecorded,
+    /// Unknown paid rail (dual-rail with no named first rail, or unknown
+    /// `paykit_asset` denomination): neither `paid` nor `refunded` can verify
+    /// rail finality under lock.
+    RefundRailUnknown,
     Internal(String, String),
 }
 
@@ -1351,6 +1383,17 @@ pub(crate) async fn apply_manual_review_resolution(
     if input.outcome == "paid" && payment.review_reason.as_deref() == Some("refund_required") {
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::RefundRequired);
+    }
+    if matches!(input.outcome, "paid" | "refunded")
+        && ((order.paykit_second_rail_at.is_some() && order.payment_asset.is_none())
+            || (order.payment_method.as_deref() == Some("paykit")
+                && order.payment_asset.is_none()
+                && order.paykit_asset.as_deref().is_some_and(|asset| {
+                    crate::payment_attempt::PaymentAsset::from_column(asset).is_none()
+                })))
+    {
+        let _ = tx.rollback().await;
+        return Err(ResolutionFailure::RefundRailUnknown);
     }
     let exit_state = match input.outcome {
         "paid" | "refunded" => "confirmed",
@@ -2745,6 +2788,20 @@ async fn apply_refunded_effects(
                     "the buyer has not confirmed a refund address".into(),
                 )
             })?;
+        let Some(tx_hash) = input.refund_reference else {
+            return Err(ResolutionFailure::Internal(
+                "refund reference".into(),
+                "USDT manual-review refund is missing a transaction hash".into(),
+            ));
+        };
+        let unique = refund_destination::claim_unique_usdt_refund_tx(tx, order.id, tx_hash)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("refund hash uniqueness".into(), e.to_string())
+            })?;
+        if !unique {
+            return Err(ResolutionFailure::RefundTransactionAlreadyRecorded);
+        }
         Some(destination)
     } else {
         None
@@ -2923,39 +2980,58 @@ async fn cancel_held_order(
 // The 24-hour seller-confirmation window reaper
 // ---------------------------------------------------------------------------
 
+/// Maximum keyset batches per pass for seller-confirmation and manual-review
+/// sweeps so failing or waiting rows cannot starve newer orders behind them.
+const REVIEW_SWEEP_BATCH_SIZE: i64 = 100;
+const REVIEW_SWEEP_MAX_BATCHES: u32 = 20;
+
 /// Routes every elapsed seller-confirmation window to `manual_review`: one
 /// conditional UPDATE predicated on `awaiting_seller_confirmation` (first
 /// committer wins against a seller confirm; a losing pass changes nothing),
-/// then the payment CAS with the entry stamp. The hold is PRESERVED — the
-/// buyer demonstrably paid on chain — and the seven-day inactivity clock
-/// and two-business-day SLA start here.
+/// then the payment CAS with the entry stamp. The hold is PRESERVED, and the
+/// seven-day inactivity clock and two-business-day SLA start here.
 pub async fn route_due_seller_confirmation_windows(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
     let pool = &state.pool;
-    let due: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM orders \
-         WHERE paykit_request_state = 'awaiting_seller_confirmation' \
-         AND paykit_seller_confirmation_deadline <= $1 \
-         ORDER BY paykit_seller_confirmation_deadline LIMIT 100",
-    )
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
-
     let mut routed = 0u64;
-    for (order_id,) in due {
-        match route_one_seller_confirmation_window(state, order_id, now).await {
-            Ok(true) => routed += 1,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::error!(
-                    order_id = %order_id,
-                    error = %error,
-                    "seller-window routing failed for one order; continuing the batch"
-                );
+    let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+    for _ in 0..REVIEW_SWEEP_MAX_BATCHES {
+        let due: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, paykit_seller_confirmation_deadline FROM orders \
+             WHERE paykit_request_state = 'awaiting_seller_confirmation' \
+             AND paykit_seller_confirmation_deadline IS NOT NULL \
+             AND paykit_seller_confirmation_deadline <= $1 \
+             AND ($2::timestamptz IS NULL \
+                  OR (paykit_seller_confirmation_deadline, id) > ($2, $3)) \
+             ORDER BY paykit_seller_confirmation_deadline, id LIMIT $4",
+        )
+        .bind(now)
+        .bind(cursor.map(|(deadline, _)| deadline))
+        .bind(cursor.map(|(_, id)| id))
+        .bind(REVIEW_SWEEP_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
+        let fetched = due.len() as i64;
+        if let Some((last_id, last_deadline)) = due.last().copied() {
+            cursor = Some((last_deadline, last_id));
+        }
+        for (order_id, _) in due {
+            match route_one_seller_confirmation_window(state, order_id, now).await {
+                Ok(true) => routed += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        order_id = %order_id,
+                        error = %error,
+                        "seller-window routing failed for one order; continuing the batch"
+                    );
+                }
             }
+        }
+        if fetched < REVIEW_SWEEP_BATCH_SIZE {
+            break;
         }
     }
     Ok(routed)
@@ -3057,108 +3133,134 @@ pub async fn watch_manual_reviews(
     // Eligible scope: the orders the seller's resolve endpoint accepts (Paykit
     // Bitcoin, and USDT by method or by the asset paid, with the same pins:
     // request reference, invoice id, and the stack pair on the fork only),
-    // Paykit adapter, unresolved. Read without row locks; each row's own CAS
-    // decides.
-    let rows: Vec<(Uuid, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT p.order_id, p.manual_review_entered_at, p.manual_review_sla_alerted_at \
-         FROM payments p JOIN orders o ON o.id = p.order_id \
-         WHERE p.adapter = 'paykit' \
-         AND (o.payment_method IN ('bitcoin', 'paykit', 'usdt') OR o.payment_asset = 'USDT') \
-         AND p.state = 'manual_review' AND p.resolution_outcome IS NULL \
-         AND o.paykit_request_reference IS NOT NULL AND o.paykit_invoice_id IS NOT NULL \
-         AND ((o.paykit_api = 'fork' AND o.paykit_stack_id IS NOT NULL \
-               AND o.paykit_stack_endpoint IS NOT NULL) \
-              OR (o.paykit_api = 'upstream' \
-                  AND o.paykit_stack_id IS NULL AND o.paykit_stack_endpoint IS NULL)) \
-         ORDER BY p.manual_review_entered_at LIMIT 100",
-    )
-    .fetch_all(pool)
-    .await?;
+    // Paykit adapter, unresolved, and actually due for either the 2-business-day
+    // SLA alert (bounded below by 2 calendar days) or 7-day abandonment.
+    // Paginated by keyset cursor so already-alerted or failing rows never
+    // starve newer orders.
+    let sla_calendar_cutoff = now - chrono::Duration::days(SELLER_RESPONSE_SLA_BUSINESS_DAYS);
+    let abandon_cutoff = now - chrono::Duration::days(MANUAL_REVIEW_INACTIVITY_DAYS);
     let mut alerts = 0u64;
     let mut abandoned = 0u64;
-    for (order_id, entered_at, sla_alerted_at) in rows {
-        // The SLA: alert on breach, once, and remind the seller that the
-        // decision is still theirs. It never transitions authority.
-        if sla_alerted_at.is_none()
-            && now >= add_business_days(entered_at, SELLER_RESPONSE_SLA_BUSINESS_DAYS)
-        {
-            let mut tx = pool.begin().await?;
-            let stamped: Option<(Uuid, i64, String)> = sqlx::query_as(
-                "UPDATE payments SET manual_review_sla_alerted_at = $2, \
-                 revision = revision + 1, updated_at = $2 \
-                 WHERE order_id = $1 AND state = 'manual_review' \
-                 AND manual_review_sla_alerted_at IS NULL \
-                 RETURNING id, revision, seller_pubky",
-            )
-            .bind(order_id)
-            .bind(now)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((payment_id, revision, seller_pubky)) = stamped {
-                let event_id = insert_event(
-                    &mut tx,
-                    Uuid::new_v4(),
-                    &ids::payment_aggregate_id(payment_id),
-                    revision,
-                    SYSTEM_ACTOR,
-                    "payment.manual_review_overdue",
-                    now,
+    let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+    for _ in 0..REVIEW_SWEEP_MAX_BATCHES {
+        let rows: Vec<(Uuid, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT p.order_id, p.manual_review_entered_at, p.manual_review_sla_alerted_at \
+             FROM payments p JOIN orders o ON o.id = p.order_id \
+             WHERE p.adapter = 'paykit' \
+             AND (o.payment_method IN ('bitcoin', 'paykit', 'usdt') OR o.payment_asset = 'USDT') \
+             AND p.state = 'manual_review' AND p.resolution_outcome IS NULL \
+             AND p.manual_review_entered_at IS NOT NULL \
+             AND ((p.manual_review_sla_alerted_at IS NULL \
+                   AND p.manual_review_entered_at <= $1) \
+                  OR p.manual_review_entered_at <= $2) \
+             AND o.paykit_request_reference IS NOT NULL AND o.paykit_invoice_id IS NOT NULL \
+             AND ((o.paykit_api = 'fork' AND o.paykit_stack_id IS NOT NULL \
+                   AND o.paykit_stack_endpoint IS NOT NULL) \
+                  OR (o.paykit_api = 'upstream' \
+                      AND o.paykit_stack_id IS NULL AND o.paykit_stack_endpoint IS NULL)) \
+             AND ($3::timestamptz IS NULL \
+                  OR (p.manual_review_entered_at, p.order_id) > ($3, $4)) \
+             ORDER BY p.manual_review_entered_at, p.order_id LIMIT $5",
+        )
+        .bind(sla_calendar_cutoff)
+        .bind(abandon_cutoff)
+        .bind(cursor.map(|(entered_at, _)| entered_at))
+        .bind(cursor.map(|(_, order_id)| order_id))
+        .bind(REVIEW_SWEEP_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
+        let fetched = rows.len() as i64;
+        if let Some((last_order_id, last_entered_at, _)) = rows.last().copied() {
+            cursor = Some((last_entered_at, last_order_id));
+        }
+        for (order_id, entered_at, sla_alerted_at) in rows {
+            // The SLA: alert on breach, once, and remind the seller that the
+            // decision is still theirs. It never transitions authority.
+            if sla_alerted_at.is_none()
+                && now >= add_business_days(entered_at, SELLER_RESPONSE_SLA_BUSINESS_DAYS)
+            {
+                let mut tx = pool.begin().await?;
+                let stamped: Option<(Uuid, i64, String)> = sqlx::query_as(
+                    "UPDATE payments SET manual_review_sla_alerted_at = $2, \
+                     revision = revision + 1, updated_at = $2 \
+                     WHERE order_id = $1 AND state = 'manual_review' \
+                     AND manual_review_sla_alerted_at IS NULL \
+                     RETURNING id, revision, seller_pubky",
                 )
+                .bind(order_id)
+                .bind(now)
+                .fetch_optional(&mut *tx)
                 .await?;
-                insert_bitcoin_manual_review_intent(
-                    &mut tx,
-                    event_id,
-                    &seller_pubky,
-                    order_id,
-                    BitcoinReviewNotice::SellerResponseOverdue,
-                    now,
-                )
-                .await?;
-                tx.commit().await?;
-                tracing::error!(
-                    order_id = %order_id,
-                    "ALERT seller-response SLA breached: a Paykit payment has waited in \
-                     manual_review for two business days without a seller resolution"
-                );
-                alerts += 1;
+                if let Some((payment_id, revision, seller_pubky)) = stamped {
+                    let event_id = insert_event(
+                        &mut tx,
+                        Uuid::new_v4(),
+                        &ids::payment_aggregate_id(payment_id),
+                        revision,
+                        SYSTEM_ACTOR,
+                        "payment.manual_review_overdue",
+                        now,
+                    )
+                    .await?;
+                    insert_bitcoin_manual_review_intent(
+                        &mut tx,
+                        event_id,
+                        &seller_pubky,
+                        order_id,
+                        BitcoinReviewNotice::SellerResponseOverdue,
+                        now,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    tracing::error!(
+                        order_id = %order_id,
+                        "ALERT seller-response SLA breached: a Paykit payment has waited in \
+                         manual_review for two business days without a seller resolution"
+                    );
+                    alerts += 1;
+                }
+            }
+            if entered_at > abandon_cutoff {
+                continue;
+            }
+            let resolution_id = Uuid::new_v4();
+            let request_hash = blake3::hash(b"seller_unresponsive:abandoned")
+                .to_hex()
+                .to_string();
+            let input = ResolutionInput {
+                outcome: "abandoned",
+                basis: "seller_unresponsive",
+                resolved_by: None,
+                reason: Some("The seller did not respond within seven days."),
+                refund_reference: None,
+                resolution_id,
+                request_hash: &request_hash,
+                event_actor: SYSTEM_ACTOR,
+            };
+            match Box::pin(apply_manual_review_resolution(state, order_id, &input, now)).await {
+                Ok(_) => {
+                    abandoned += 1;
+                    tracing::info!(
+                        order_id = %order_id,
+                        "seven days without a seller response; recorded seller_unresponsive abandoned"
+                    );
+                }
+                Err(ResolutionFailure::AlreadyResolved)
+                | Err(ResolutionFailure::NotInManualReview) => {
+                    // The seller resolved it between the scan and the CAS:
+                    // first committer won, the reaper changes nothing.
+                }
+                Err(failure) => {
+                    tracing::error!(
+                        order_id = %order_id,
+                        failure = ?std::mem::discriminant(&failure),
+                        "inactivity abandonment failed for one order; continuing the batch"
+                    );
+                }
             }
         }
-        if entered_at > now - chrono::Duration::days(MANUAL_REVIEW_INACTIVITY_DAYS) {
-            continue;
-        }
-        let resolution_id = Uuid::new_v4();
-        let request_hash = blake3::hash(b"seller_unresponsive:abandoned")
-            .to_hex()
-            .to_string();
-        let input = ResolutionInput {
-            outcome: "abandoned",
-            basis: "seller_unresponsive",
-            resolved_by: None,
-            reason: Some("The seller did not respond within seven days."),
-            refund_reference: None,
-            resolution_id,
-            request_hash: &request_hash,
-            event_actor: SYSTEM_ACTOR,
-        };
-        match Box::pin(apply_manual_review_resolution(state, order_id, &input, now)).await {
-            Ok(_) => {
-                abandoned += 1;
-                tracing::info!(
-                    order_id = %order_id,
-                    "seven days without a seller response; recorded seller_unresponsive abandoned"
-                );
-            }
-            Err(ResolutionFailure::AlreadyResolved) | Err(ResolutionFailure::NotInManualReview) => {
-                // The seller resolved it between the scan and the CAS:
-                // first committer won, the reaper changes nothing.
-            }
-            Err(failure) => {
-                tracing::error!(
-                    order_id = %order_id,
-                    failure = ?std::mem::discriminant(&failure),
-                    "inactivity abandonment failed for one order; continuing the batch"
-                );
-            }
+        if fetched < REVIEW_SWEEP_BATCH_SIZE {
+            break;
         }
     }
     Ok((alerts, abandoned))

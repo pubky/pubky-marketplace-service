@@ -78,6 +78,22 @@ pub enum PushScript {
     Unauthorized,
 }
 
+#[derive(Debug, Clone)]
+pub enum CatalogFault {
+    Unknown,
+    Rejected(&'static str),
+    Unauthorized,
+    RateLimited(Option<Duration>),
+    Hang,
+}
+
+#[derive(Debug, Clone)]
+pub enum FetchProductFault {
+    RateLimited,
+    Unknown,
+    Invalid,
+}
+
 #[derive(Default)]
 pub struct Gate {
     pub entered: Notify,
@@ -92,14 +108,30 @@ pub struct TestStore {
     pub cancel_calls: AtomicUsize,
     pub refund_calls: AtomicUsize,
     pub catalog_calls: AtomicUsize,
+    pub fetch_product_calls: AtomicUsize,
+    pub fetch_product_called_ids: Mutex<Vec<String>>,
     pub disconnect_calls: AtomicUsize,
     pub script: Mutex<VecDeque<PushScript>>,
     pub gate: Mutex<Option<Arc<Gate>>>,
+    /// Holds `find_pushed_order` open for one call.
+    pub find_gate: Mutex<Option<Arc<Gate>>>,
     /// Holds `record_refund` open, like `gate` does for `push_order`: a slow
     /// store.
     pub refund_gate: Mutex<Option<Arc<Gate>>>,
+    /// Holds `resolve_inventory` open for one call.
+    pub inventory_gate: Mutex<Option<Arc<Gate>>>,
+    /// Holds `list_catalog` open for one call when `page_index` matches (or any page if `None`).
+    pub catalog_gate: Mutex<Option<(Option<usize>, Arc<Gate>)>>,
+    /// Holds `fetch_product` open for one call.
+    pub fetch_product_gate: Mutex<Option<Arc<Gate>>>,
+    pub inventory_results: Mutex<VecDeque<Result<Option<ResolvedStock>, ProviderError>>>,
     pub push_delay: Mutex<Duration>,
     pub catalog: Mutex<Vec<CatalogProduct>>,
+    pub catalog_fault_at_page: Mutex<Option<(usize, CatalogFault)>>,
+    pub fetch_product_fault: Mutex<Option<FetchProductFault>>,
+    pub fetch_product_fault_for_id: Mutex<std::collections::HashMap<String, FetchProductFault>>,
+    pub fetch_product_rejected_ids: Mutex<Vec<String>>,
+    pub refunded_total_gate: Mutex<Option<Arc<Gate>>>,
     pub reject_credentials: AtomicBool,
     pub cancel_unknown_once: AtomicBool,
     /// The next cancel is rate limited with this `retry_after`.
@@ -133,9 +165,45 @@ impl TestStore {
         gate
     }
 
+    pub fn open_find_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.find_gate.lock().expect("find gate lock") = Some(gate.clone());
+        gate
+    }
+
     pub fn open_refund_gate(&self) -> Arc<Gate> {
         let gate = Arc::new(Gate::default());
         *self.refund_gate.lock().expect("refund gate lock") = Some(gate.clone());
+        gate
+    }
+
+    pub fn open_inventory_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.inventory_gate.lock().expect("inventory gate lock") = Some(gate.clone());
+        gate
+    }
+
+    pub fn open_catalog_gate(&self, at_page: Option<usize>) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.catalog_gate.lock().expect("catalog gate lock") = Some((at_page, gate.clone()));
+        gate
+    }
+
+    pub fn open_fetch_product_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self
+            .fetch_product_gate
+            .lock()
+            .expect("fetch_product gate lock") = Some(gate.clone());
+        gate
+    }
+
+    pub fn open_refunded_total_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self
+            .refunded_total_gate
+            .lock()
+            .expect("refunded_total gate lock") = Some(gate.clone());
         gate
     }
 
@@ -401,13 +469,122 @@ impl ConnectorProvider for TestProvider {
         if self.store.reject_credentials.load(Ordering::SeqCst) {
             return Err(ProviderError::Unauthorized);
         }
-        let products = self.store.catalog.lock().expect("catalog lock").clone();
         let index: usize = page.and_then(|page| page.parse().ok()).unwrap_or(0);
+        let gate = {
+            let mut slot = self.store.catalog_gate.lock().expect("catalog gate lock");
+            match slot.as_ref() {
+                Some((None, _)) => slot.take().map(|(_, gate)| gate),
+                Some((Some(target), _)) if *target == index => slot.take().map(|(_, gate)| gate),
+                _ => None,
+            }
+        };
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        let catalog_fault = self
+            .store
+            .catalog_fault_at_page
+            .lock()
+            .expect("catalog fault lock")
+            .clone();
+        if let Some((fault_page, fault)) = catalog_fault {
+            if index == fault_page {
+                if matches!(fault, CatalogFault::Hang) {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                return Err(match fault {
+                    CatalogFault::Unknown => ProviderError::Unknown("store 503".into()),
+                    CatalogFault::Rejected(code) => ProviderError::Rejected {
+                        code: code.into(),
+                        message: "rejected cursor".into(),
+                    },
+                    CatalogFault::Unauthorized => ProviderError::Unauthorized,
+                    CatalogFault::RateLimited(retry_after) => {
+                        ProviderError::RateLimited { retry_after }
+                    }
+                    CatalogFault::Hang => ProviderError::Unknown("timed out".into()),
+                });
+            }
+        }
+        let products = self.store.catalog.lock().expect("catalog lock").clone();
         let next_page = (index + 1 < products.len()).then(|| (index + 1).to_string());
         Ok(CatalogPage {
             products: products.get(index).cloned().into_iter().collect(),
             next_page,
         })
+    }
+
+    async fn fetch_product(
+        &self,
+        connection: &ConnectionContext,
+        provider_product_id: &str,
+    ) -> Result<Option<CatalogProduct>, ProviderError> {
+        self.store
+            .fetch_product_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.store
+            .fetch_product_called_ids
+            .lock()
+            .expect("fetch_product_called_ids lock")
+            .push(provider_product_id.to_string());
+        blob(connection)?;
+        let gate = self
+            .store
+            .fetch_product_gate
+            .lock()
+            .expect("fetch_product gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        if self.store.reject_credentials.load(Ordering::SeqCst) {
+            return Err(ProviderError::Unauthorized);
+        }
+        let fault = self
+            .store
+            .fetch_product_fault_for_id
+            .lock()
+            .expect("fetch fault map lock")
+            .get(provider_product_id)
+            .cloned()
+            .or_else(|| {
+                self.store
+                    .fetch_product_fault
+                    .lock()
+                    .expect("fetch fault lock")
+                    .clone()
+            });
+        if let Some(fault) = fault {
+            return Err(match fault {
+                FetchProductFault::RateLimited => ProviderError::RateLimited {
+                    retry_after: Some(Duration::from_secs(30)),
+                },
+                FetchProductFault::Unknown => ProviderError::Unknown("store 503".into()),
+                FetchProductFault::Invalid => {
+                    ProviderError::Invalid("provider lacks single-product read".into())
+                }
+            });
+        }
+        if self
+            .store
+            .fetch_product_rejected_ids
+            .lock()
+            .expect("rejected ids lock")
+            .iter()
+            .any(|id| id == provider_product_id)
+        {
+            return Err(ProviderError::Rejected {
+                code: "invalid_product_id".into(),
+                message: format!("invalid product id {provider_product_id}"),
+            });
+        }
+        let products = self.store.catalog.lock().expect("catalog lock");
+        Ok(products
+            .iter()
+            .find(|product| product.provider_product_id == provider_product_id)
+            .cloned())
     }
 
     async fn push_order(
@@ -459,6 +636,11 @@ impl ConnectorProvider for TestProvider {
     ) -> Result<Option<ExternalOrder>, ProviderError> {
         self.store.find_calls.fetch_add(1, Ordering::SeqCst);
         blob(connection)?;
+        let gate = self.store.find_gate.lock().expect("find gate lock").take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         Ok(self
             .store
             .orders
@@ -469,6 +651,32 @@ impl ConnectorProvider for TestProvider {
             .map(|order| ExternalOrder {
                 id: order.id.clone(),
             }))
+    }
+
+    async fn resolve_inventory(
+        &self,
+        connection: &ConnectionContext,
+        _inventory_item_id: &str,
+    ) -> Result<Option<ResolvedStock>, ProviderError> {
+        blob(connection)?;
+        let result = self
+            .store
+            .inventory_results
+            .lock()
+            .expect("inventory results lock")
+            .pop_front()
+            .unwrap_or(Ok(None));
+        let gate = self
+            .store
+            .inventory_gate
+            .lock()
+            .expect("inventory gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        result
     }
 
     async fn cancel_order(
@@ -535,6 +743,16 @@ impl ConnectorProvider for TestProvider {
         order: &ExternalOrder,
     ) -> Result<StoreRefundTotals, ProviderError> {
         blob(connection)?;
+        let gate = self
+            .store
+            .refunded_total_gate
+            .lock()
+            .expect("refunded_total gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         let orders = self.store.orders.lock().expect("orders lock");
         let remote = orders
             .iter()
@@ -610,6 +828,9 @@ impl ConnectorProvider for TestProvider {
                 provider_product_id: text("product"),
                 provider_variant_id: text("variant"),
                 available: value.get("available").and_then(Value::as_i64).unwrap_or(0),
+            },
+            "inventory_changed" => InboundEvent::InventoryChanged {
+                inventory_item_id: text("item_id"),
             },
             "made_to_order" => InboundEvent::MadeToOrder {
                 provider_product_id: text("product"),
@@ -725,27 +946,21 @@ async fn feed_caught_up(pool: &PgPool) -> bool {
     .expect("cursor position")
 }
 
-/// A worker pass, repeated until the event feed is consumed.
+/// A worker pass after waiting for the event feed to settle.
 ///
 /// The consumer reads only events whose writing transaction is older than
 /// every transaction still open anywhere in the Postgres cluster (it must not
 /// pass an event a slower transaction could still commit before), so a
-/// transaction of another test database, another process or `psql` that is
-/// open for a few milliseconds defers an event to the next pass. A test that
-/// writes an event and then runs one pass would see no effect. This waits for
-/// the deferral to end, up to ten seconds; nothing about what a test asserts
-/// changes, and when nothing defers it is exactly one pass.
+/// background transaction (such as autovacuum or another test database) that
+/// is open for a few milliseconds defers an event to the next pass. Waiting
+/// for `settled_consume` first ensures every written event is consumed before
+/// running exactly one `worker::run_pass` (so push/action drive counts and
+/// scripted faults execute once).
 pub async fn settled_pass(app: &TestApp) {
-    for _ in 0..500 {
-        marketplace_service::connectors::worker::run_pass(&app.state)
-            .await
-            .expect("pass");
-        if feed_caught_up(&app.pool).await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the connector's event cursor never caught up with the feed");
+    settled_consume(app).await;
+    marketplace_service::connectors::worker::run_pass(&app.state)
+        .await
+        .expect("pass");
 }
 
 /// [`settled_pass`] for the event consumer alone.

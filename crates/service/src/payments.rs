@@ -1527,7 +1527,7 @@ impl PaykitClient {
             let bytes = response
                 .bytes()
                 .await
-                .map_err(|_| PaykitRequestError::Rejected)?;
+                .map_err(|_| PaykitRequestError::Unavailable)?;
             let prepared = match self.api {
                 PaykitApi::Fork => serde_json::from_slice::<ForkPrepared>(&bytes)
                     .ok()
@@ -1662,7 +1662,7 @@ impl PaykitClient {
             let bytes = response
                 .bytes()
                 .await
-                .map_err(|_| PaykitRequestError::Rejected)?;
+                .map_err(|_| PaykitRequestError::Unavailable)?;
             let prepared = serde_json::from_slice::<AssetsEcho>(&bytes)
                 .ok()
                 .filter(|echo| echo.state == "prepared")
@@ -2342,15 +2342,15 @@ impl PaykitClient {
             .usdt_arbitrum
             .as_ref()
             .map(|usdt| {
-                if usdt.tx_hash.is_empty() {
-                    return Err(());
-                }
+                let tx_hash =
+                    crate::refund_destination::normalize_nonzero_transaction_hash(&usdt.tx_hash)
+                        .ok_or(())?;
                 let observed_units = match &usdt.observed_units {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(wire_units(value).ok_or(())?),
                 };
-                Ok(PaykitUsdtObservation {
-                    tx_hash: usdt.tx_hash.clone(),
+                Ok::<_, ()>(PaykitUsdtObservation {
+                    tx_hash,
                     observed_units,
                     confirmations: usdt.confirmations,
                     amount_matched: usdt.amount_matched,

@@ -4,14 +4,18 @@
 //! ```text
 //! paykit-attempts-admin list
 //! paykit-attempts-admin resolve <order_id> <invoice_id> refunded <refund reference>
+//! paykit-attempts-admin resolve <order_id> <invoice_id> refunded --refund-tx <0x64-hex> <note>
+//! paykit-attempts-admin resolve <order_id> <invoice_id> refunded --alternate-tx <0x64-hex> --refund-tx <0x64-hex> <note>
 //! paykit-attempts-admin resolve <order_id> <invoice_id> dismissed <reason>
+//! paykit-attempts-admin confirm-finality <order_id> <invoice_id> <note>
 //! ```
 //!
 //! `DATABASE_URL` names the database; `PAYKIT_ADMIN_OPERATOR` names the
 //! operator recorded on a resolution.
 
 use marketplace_service::paykit_attempts::{
-    list_needs_review, resolve_needs_review, ReviewOutcome,
+    confirm_usdt_finality, format_cli_resolve_outcome, list_needs_review,
+    resolve_needs_review_for_alternates_outcome, AlternateTransferRefund, ReviewOutcome,
 };
 use uuid::Uuid;
 
@@ -39,27 +43,85 @@ async fn main() -> anyhow::Result<()> {
         ["resolve", order_id, invoice_id, outcome, note] => {
             let operator = std::env::var("PAYKIT_ADMIN_OPERATOR")
                 .map_err(|_| anyhow::anyhow!("PAYKIT_ADMIN_OPERATOR is required"))?;
-            let resolved = resolve_needs_review(
+            let result = resolve_needs_review_for_alternates_outcome(
                 &pool,
                 order_id.parse::<Uuid>()?,
                 invoice_id.parse::<Uuid>()?,
                 ReviewOutcome::parse(outcome)?,
                 note,
+                None,
+                &[],
                 &operator,
                 chrono::Utc::now(),
             )
             .await?;
-            if !resolved {
+            println!("{}", format_cli_resolve_outcome(&result)?);
+            Ok(())
+        }
+        ["resolve", order_id, invoice_id, outcome, "--refund-tx", refund_tx, note] => {
+            let operator = std::env::var("PAYKIT_ADMIN_OPERATOR")
+                .map_err(|_| anyhow::anyhow!("PAYKIT_ADMIN_OPERATOR is required"))?;
+            let result = resolve_needs_review_for_alternates_outcome(
+                &pool,
+                order_id.parse::<Uuid>()?,
+                invoice_id.parse::<Uuid>()?,
+                ReviewOutcome::parse(outcome)?,
+                note,
+                Some(refund_tx),
+                &[],
+                &operator,
+                chrono::Utc::now(),
+            )
+            .await?;
+            println!("{}", format_cli_resolve_outcome(&result)?);
+            Ok(())
+        }
+        ["resolve", order_id, invoice_id, outcome, "--alternate-tx", alternate_tx, "--refund-tx", refund_tx, note] =>
+        {
+            let operator = std::env::var("PAYKIT_ADMIN_OPERATOR")
+                .map_err(|_| anyhow::anyhow!("PAYKIT_ADMIN_OPERATOR is required"))?;
+            let result = resolve_needs_review_for_alternates_outcome(
+                &pool,
+                order_id.parse::<Uuid>()?,
+                invoice_id.parse::<Uuid>()?,
+                ReviewOutcome::parse(outcome)?,
+                note,
+                None,
+                &[AlternateTransferRefund {
+                    alternate_txid: (*alternate_tx).to_string(),
+                    refund_tx_hash: (*refund_tx).to_string(),
+                }],
+                &operator,
+                chrono::Utc::now(),
+            )
+            .await?;
+            println!("{}", format_cli_resolve_outcome(&result)?);
+            Ok(())
+        }
+        ["confirm-finality", order_id, invoice_id, note] => {
+            let operator = std::env::var("PAYKIT_ADMIN_OPERATOR")
+                .map_err(|_| anyhow::anyhow!("PAYKIT_ADMIN_OPERATOR is required"))?;
+            let confirmed = confirm_usdt_finality(
+                &pool,
+                order_id.parse::<Uuid>()?,
+                invoice_id.parse::<Uuid>()?,
+                note,
+                &operator,
+                chrono::Utc::now(),
+            )
+            .await?;
+            if !confirmed {
                 anyhow::bail!(
-                    "no released attempt with that order and invoice is waiting for review"
+                    "no confirmed Paykit USDT order with pending or reverted finality matched that order and invoice"
                 );
             }
-            println!("resolved");
+            println!("finality_confirmed");
             Ok(())
         }
         _ => anyhow::bail!(
             "usage: paykit-attempts-admin list | resolve <order_id> <invoice_id> \
-             <refunded|dismissed> <note>"
+             <refunded|dismissed> [--alternate-tx <0x64-hex>] [--refund-tx <0x64-hex>] <note> | \
+             confirm-finality <order_id> <invoice_id> <note>"
         ),
     }
 }
