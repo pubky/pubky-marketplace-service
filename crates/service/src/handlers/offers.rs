@@ -339,12 +339,25 @@ pub async fn create(
             crate::shipping::REASON_LISTING_RECORD_UNAVAILABLE,
         )));
     }
+    let offer_subtotal_minor = payload
+        .amount
+        .amount_minor
+        .checked_mul(payload.quantity)
+        .filter(|subtotal| (0..=marketplace_domain::money::MAX_SAFE_INTEGER).contains(subtotal));
+    let subtotal_minor = match line_shipping {
+        crate::shipping::LineShipping::Flat(_) => offer_subtotal_minor.unwrap_or(0),
+        _ => match offer_subtotal_minor {
+            Some(subtotal) => subtotal,
+            None => return Ok(Err(crate::shipping::PricingError::Overflow.failure())),
+        },
+    };
     let priced_shipping = match crate::shipping::price_single_line(
         shipping,
         &listing.seller_pubky,
         crate::shipping::PricedLine {
             listing_aggregate_id: listing.aggregate_id.clone(),
             quantity: payload.quantity,
+            subtotal_minor,
             shipping: line_shipping,
         },
         crate::shipping::Asset {
@@ -464,6 +477,7 @@ pub async fn counter(
     homeserver_configured: bool,
     fx: crate::fx::FxFeedAdmission,
     prefetched: &RecordPrefetch,
+    shipping: &crate::shipping::ShippingPlan,
     clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
     let (offer, now) =
@@ -597,6 +611,49 @@ pub async fn counter(
             offer.revision,
         )));
     }
+    let refreshed_shipping_minor = if let Some(snapshot) = refreshed_terms.as_ref() {
+        let line_shipping = snapshot_line_shipping(snapshot);
+        let stored_choice: Option<marketplace_domain::commands::ShippingChoice> = offer
+            .shipping_choice
+            .clone()
+            .and_then(|choice| serde_json::from_value(choice).ok());
+        let countered_subtotal = payload
+            .amount
+            .amount_minor
+            .checked_mul(payload.quantity)
+            .filter(|subtotal| {
+                (0..=marketplace_domain::money::MAX_SAFE_INTEGER).contains(subtotal)
+            });
+        let subtotal_minor = match line_shipping {
+            crate::shipping::LineShipping::Flat(_) => countered_subtotal.unwrap_or(0),
+            _ => match countered_subtotal {
+                Some(subtotal) => subtotal,
+                None => return Ok(Err(crate::shipping::PricingError::Overflow.failure())),
+            },
+        };
+        let priced_shipping = match crate::shipping::price_single_line(
+            shipping,
+            &offer.seller_pubky,
+            crate::shipping::PricedLine {
+                listing_aggregate_id: offer.listing_aggregate_id.clone(),
+                quantity: payload.quantity,
+                subtotal_minor,
+                shipping: line_shipping,
+            },
+            crate::shipping::Asset {
+                currency: &snapshot.currency,
+                exponent: snapshot.exponent,
+            },
+            offer.destination_country.as_deref(),
+            stored_choice.as_ref(),
+        ) {
+            Ok(priced) => priced,
+            Err(error) => return Ok(Err(error.failure())),
+        };
+        Some(priced_shipping.shipping_minor)
+    } else {
+        None
+    };
 
     let new_revision = offer.revision + 1;
     let expires_at = now + chrono::Duration::seconds(payload.expires_in_seconds);
@@ -646,7 +703,7 @@ pub async fn counter(
             "title": snapshot.title,
             "currency": snapshot.currency,
             "exponent": snapshot.exponent,
-            "shipping_minor": snapshot.shipping_minor,
+            "shipping_minor": refreshed_shipping_minor.unwrap_or(snapshot.shipping_minor),
             "variant": refreshed_variant.as_ref().or(offer.variant_id.as_ref()),
         })
     }))
@@ -887,12 +944,24 @@ pub async fn accept(
         .shipping_choice
         .clone()
         .and_then(|choice| serde_json::from_value(choice).ok());
+    let accepted_subtotal = offer
+        .amount_minor
+        .checked_mul(offer.quantity)
+        .filter(|subtotal| (0..=marketplace_domain::money::MAX_SAFE_INTEGER).contains(subtotal));
+    let subtotal_minor = match line_shipping {
+        crate::shipping::LineShipping::Flat(_) => accepted_subtotal.unwrap_or(0),
+        _ => match accepted_subtotal {
+            Some(subtotal) => subtotal,
+            None => return Ok(Err(crate::shipping::PricingError::Overflow.failure())),
+        },
+    };
     let priced_shipping = match crate::shipping::price_single_line(
         shipping,
         &offer.seller_pubky,
         crate::shipping::PricedLine {
             listing_aggregate_id: offer.listing_aggregate_id.clone(),
             quantity: offer.quantity,
+            subtotal_minor,
             shipping: line_shipping,
         },
         crate::shipping::Asset {

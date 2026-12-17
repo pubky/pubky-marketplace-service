@@ -1062,7 +1062,7 @@ async fn health_reports_the_mode_resolution_moderation_and_fx_source(pool: PgPoo
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn health_preserves_existing_flat_keys_and_adds_fail_closed_capabilities(pool: PgPool) {
     let expected_capabilities = json!({
-        "shipping_thresholds": false,
+        "shipping_thresholds": true,
         "promo_codes": false,
         "bitcoin_rail_discount": false,
         "offer_automation": false,

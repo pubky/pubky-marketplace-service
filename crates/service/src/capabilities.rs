@@ -29,12 +29,16 @@ impl ServiceCapabilities {
     /// Resolves the advertised capabilities from boot store mode, active claim
     /// state, and runtime configuration.
     ///
-    /// No unimplemented feature is ever advertised as available: every flag
-    /// stays `false` until its backing wave lands and its prerequisites are
-    /// configured.
+    /// Implemented capabilities that require no additional deployment
+    /// configuration (`shipping_thresholds`) are advertised as `true`; every
+    /// unimplemented or unconfigured feature remains `false` (fail closed).
     pub fn resolve(store_mode: &StoreMode, active: &Active, config: &Config) -> Self {
         let _ = config;
-        Self::default().enforce_store_mode(store_mode, active)
+        Self {
+            shipping_thresholds: true,
+            ..Self::default()
+        }
+        .enforce_store_mode(store_mode, active)
     }
 
     /// Hard-codes Solo-only capabilities `false` whenever the deployment is in
@@ -71,9 +75,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_advertises_no_unimplemented_capabilities_in_any_mode_or_claim_state() {
+    fn resolve_advertises_shipping_thresholds_and_keeps_unimplemented_flags_false() {
         let seller = marketplace_domain::pubky::encode_pubky(&[9; 32]);
         let config = Config::for_tests();
+        let expected = ServiceCapabilities {
+            shipping_thresholds: true,
+            ..ServiceCapabilities::default()
+        };
         let cases = [
             (StoreMode::Marketplace, Active::Off),
             (StoreMode::SingleSeller { pinned: None }, Active::Unclaimed),
@@ -90,11 +98,19 @@ mod tests {
         ];
 
         for (mode, active) in cases {
+            let resolved = ServiceCapabilities::resolve(&mode, &active, &config);
             assert_eq!(
-                ServiceCapabilities::resolve(&mode, &active, &config),
-                ServiceCapabilities::default(),
-                "unimplemented capabilities must stay false for mode={mode:?} active={active:?}"
+                resolved, expected,
+                "shipping_thresholds must be true and unimplemented capabilities false for mode={mode:?} active={active:?}"
             );
+            assert!(resolved.shipping_thresholds);
+            assert!(!resolved.promo_codes);
+            assert!(!resolved.bitcoin_rail_discount);
+            assert!(!resolved.offer_automation);
+            assert!(!resolved.seller_private_meta);
+            assert!(!resolved.max_order_quantity_caps);
+            assert!(!resolved.solo_store_presentation);
+            assert!(!resolved.transactional_email);
         }
     }
 
@@ -147,6 +163,29 @@ mod tests {
             value,
             json!({
                 "shipping_thresholds": false,
+                "promo_codes": false,
+                "bitcoin_rail_discount": false,
+                "offer_automation": false,
+                "seller_private_meta": false,
+                "max_order_quantity_caps": false,
+                "solo_store_presentation": false,
+                "transactional_email": false,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_serializes_shipping_thresholds_true() {
+        let value = serde_json::to_value(ServiceCapabilities::resolve(
+            &StoreMode::Marketplace,
+            &Active::Off,
+            &Config::for_tests(),
+        ))
+        .expect("resolved capabilities serialize");
+        assert_eq!(
+            value,
+            json!({
+                "shipping_thresholds": true,
                 "promo_codes": false,
                 "bitcoin_rail_discount": false,
                 "offer_automation": false,
