@@ -2372,7 +2372,7 @@ Liveness plus a capability summary. Always `200` while the process is up:
     "currencies": ["USD", "EUR", "CHF", "GBP", "JPY", "CAD", "AUD"]
   },
   "capabilities": {
-    "shipping_thresholds": false,
+    "shipping_thresholds": true,
     "promo_codes": false,
     "bitcoin_rail_discount": false,
     "offer_automation": false,
@@ -2441,10 +2441,12 @@ additive `snake_case` feature-availability map (`shipping_thresholds`,
 `promo_codes`, `bitcoin_rail_discount`, `offer_automation`,
 `seller_private_meta`, `max_order_quantity_caps`, `solo_store_presentation`,
 `transactional_email`) appended alongside all existing flat top-level keys;
-flags default fail-closed (`false`) until their feature is implemented and
-configured, and Solo-only flags (`solo_store_presentation`,
-`transactional_email`) are always `false` when `store.mode` is `marketplace`. A
-health check must not treat these flags as failures.
+`shipping_thresholds` is `true` (v0.3.0 threshold quoting is active across
+marketplace and single-seller modes), while unimplemented or unconfigured
+flags remain fail-closed (`false`), and Solo-only flags
+(`solo_store_presentation`, `transactional_email`) are always `false` when
+`store.mode` is `marketplace`. A health check must not treat these flags as
+failures.
 
 ### `GET /ready`
 

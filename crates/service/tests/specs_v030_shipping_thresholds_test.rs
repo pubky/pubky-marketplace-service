@@ -13,7 +13,7 @@ use sqlx::PgPool;
 use common::{
     checkout_command_with_id, close_auction_command, counter_offer_command, create_offer_command,
     execute, indexed_command_id, new_actor, offer_action, place_bid_command,
-    register_auction_command, register_command, test_app_with_homeserver, FakeHomeserver,
+    register_auction_command, register_command, send, test_app_with_homeserver, FakeHomeserver,
     TestActor, TestApp, OFFER_COMMAND_ID,
 };
 
@@ -154,6 +154,28 @@ async fn setup_world(pool: PgPool) -> World {
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn checkout_evaluates_flat_and_per_item_thresholds_per_shipping_group(pool: PgPool) {
     let world = setup_world(pool).await;
+
+    let (health_status, health_body) = send(
+        world.app.router.clone(),
+        "GET",
+        "/health",
+        None,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        health_status,
+        StatusCode::OK,
+        "health failed: {health_body}"
+    );
+    assert_eq!(
+        health_body["capabilities"]["shipping_thresholds"],
+        json!(true)
+    );
+    assert_eq!(
+        health_body["capabilities"]["max_order_quantity_caps"],
+        json!(false)
+    );
 
     // Listing 1 is 12_500 minor units ($125.00), using PROFILE_ID (US std_free freeOver=25_000).
     // Qty 1 => subtotal 12_500 < 25_000 => charged 799.
