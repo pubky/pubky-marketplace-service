@@ -1002,6 +1002,21 @@ async fn query_text_and_client_addresses_never_reach_the_logs(pool: PgPool) {
         }
     }
     let h = harness(pool).await;
+    // Install a silent `LevelFilter::OFF` global subscriber before the
+    // thread-local capturing subscriber below. `tracing-core` keeps its
+    // `has_just_one` callsite-registration fast path enabled while <=1
+    // dispatchers are live; without a second live dispatcher, a parallel test
+    // thread with no thread-local subscriber can hit an unregistered callsite
+    // (such as `http.request`) first and cache `Interest::never()` globally,
+    // dropping those events from this test's subscriber. Keeping the global
+    // subscriber's max-level hint at `OFF` ensures `MAX_LEVEL` does not open
+    // until `set_default` registers the second dispatcher and clears
+    // `has_just_one`.
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::OFF)
+            .finish(),
+    );
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
