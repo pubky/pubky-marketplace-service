@@ -451,13 +451,104 @@ fn unit_refusal(
     }
 }
 
+/// Result of pre-transaction Arbitrum refund verification for a USDT order,
+/// paired with the buyer refund address checked so the transaction can verify
+/// the address did not change before committing without running RPC inside `tx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefundChainPrefetch {
+    pub destination_address: String,
+    pub outcome: RefundChainOutcome,
+}
+
+/// Runs `RefundChain::check` BEFORE `record_external_refund` opens its
+/// Postgres transaction so a slow Arbitrum RPC never holds a database
+/// connection or advisory lock. Only dials RPC when the pre-check finds a
+/// refundable USDT order owned by `actor` with a valid transaction hash and a
+/// confirmed refund destination.
+pub async fn prefetch_refund_chain_check(
+    pool: &sqlx::PgPool,
+    actor: &str,
+    command: &Command,
+    payload: &RecordExternalRefundPayload,
+    refund_chain: &dyn RefundChain,
+) -> Result<Option<RefundChainPrefetch>, sqlx::Error> {
+    if !is_transaction_hash(&payload.transaction_id) {
+        return Ok(None);
+    }
+    let order: Option<OrderRow> =
+        sqlx::query_as(&format!("SELECT {ORDER_COLUMNS} FROM orders WHERE id = $1"))
+            .bind(payload.order_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(order) = order else {
+        return Ok(None);
+    };
+    if guard_order_action(actor, command, &order).is_some()
+        || order.seller_pubky != actor
+        || !is_usdt_order(&order)
+    {
+        return Ok(None);
+    }
+    let refundable_state = matches!(order.state.as_str(), "return_received" | "cancelled")
+        || (order.fulfillment == "digital"
+            && matches!(order.state.as_str(), "delivered" | "completed"));
+    let terms = refund_destination::refund_terms(&order);
+    if !refundable_state
+        || unit_refusal(&order, &terms, payload.amount_unit.as_deref()).is_some()
+        || payload.amount_minor > terms.cap_minor
+    {
+        return Ok(None);
+    }
+    let destination: Option<String> =
+        sqlx::query_scalar("SELECT address FROM order_refund_destinations WHERE order_id = $1")
+            .bind(order.id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(destination_address) = destination else {
+        return Ok(None);
+    };
+    let recorded_on_other_order: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM orders WHERE id <> $1 \
+         AND external_refund IS NOT NULL AND external_refund ? 'transaction_id' \
+         AND lower(external_refund->>'transaction_id') = lower($2))",
+    )
+    .bind(order.id)
+    .bind(&payload.transaction_id)
+    .fetch_one(pool)
+    .await?;
+    if recorded_on_other_order {
+        return Ok(None);
+    }
+    let recorded_on_attempt_resolution: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paykit_attempt_resolutions \
+         WHERE refund_tx_hash IS NOT NULL \
+           AND lower(refund_tx_hash) = lower($1))",
+    )
+    .bind(&payload.transaction_id)
+    .fetch_one(pool)
+    .await?;
+    if recorded_on_attempt_resolution {
+        return Ok(None);
+    }
+    // No Postgres transaction or connection is held across this RPC call.
+    let outcome = refund_chain
+        .check(&payload.transaction_id, &destination_address)
+        .await;
+    Ok(Some(RefundChainPrefetch {
+        destination_address,
+        outcome,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn record_external_refund(
     tx: &mut Transaction<'_, Postgres>,
     actor: &str,
     command: &Command,
     payload: &RecordExternalRefundPayload,
     attestor: Option<&crate::attestor::Attestor>,
-    refund_chain: Option<&dyn RefundChain>,
+    refund_chain_configured: bool,
+    prefetched_chain: Option<&RefundChainPrefetch>,
     now: DateTime<Utc>,
 ) -> Result<HandlerResult, sqlx::Error> {
     let Some(order) = fetch_order_for_update(tx, payload.order_id).await? else {
@@ -539,38 +630,37 @@ pub async fn record_external_refund(
         }
         Some(destination)
     } else {
+        let trimmed = payload.transaction_id.trim();
+        if trimmed == refund_destination::ZERO_BARE_TRANSACTION_HASH
+            || trimmed.eq_ignore_ascii_case(refund_destination::ZERO_TRANSACTION_HASH)
+        {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidCommand,
+                ErrorCode::InvalidCommand,
+                "A refund transaction reference cannot be an all-zero hash.",
+                REASON_INVALID_REFUND_REFERENCE,
+            )));
+        }
         None
     };
     // One Arbitrum transaction is evidence for one order's refund: a hash
     // already recorded on another order would read as checked there too.
-    if usdt_destination.is_some() {
-        // Two records of one hash on two orders lock different order rows, so
-        // they serialize here, or both would pass the check below.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('refund-tx|' || lower($1), 0))")
-            .bind(&payload.transaction_id)
-            .execute(&mut **tx)
-            .await?;
-        let recorded_elsewhere: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM orders WHERE id <> $1 \
-             AND lower(external_refund->>'transaction_id') = lower($2))",
-        )
-        .bind(order.id)
-        .bind(&payload.transaction_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        if recorded_elsewhere {
-            return Ok(Err(CommandFailure::refused_with_reason(
-                crate::refusal_audit::RefusalKind::InvalidCommand,
-                ErrorCode::InvalidCommand,
-                "This transaction is already recorded as the refund of another order.",
-                REASON_REFUND_TRANSACTION_ALREADY_RECORDED,
-            )));
-        }
+    if usdt_destination.is_some()
+        && !refund_destination::claim_unique_usdt_refund_tx(tx, order.id, &payload.transaction_id)
+            .await?
+    {
+        return Ok(Err(CommandFailure::refused_with_reason(
+            crate::refusal_audit::RefusalKind::InvalidCommand,
+            ErrorCode::InvalidCommand,
+            "This transaction is already recorded as the refund of another order.",
+            REASON_REFUND_TRANSACTION_ALREADY_RECORDED,
+        )));
     }
     // With an Arbitrum RPC configured, the transaction must have sent USDT to
-    // that address; the record keeps what the buyer actually received.
-    let received_units = match (refund_chain, &usdt_destination) {
-        (Some(chain), Some(destination)) => {
+    // that address; the record keeps what the buyer actually received. The
+    // check itself runs outside this transaction via `prefetch_refund_chain_check`.
+    let received_units = match (refund_chain_configured, &usdt_destination) {
+        (true, Some(destination)) => {
             let refusal = |message: &'static str, reason: &'static str| {
                 Ok(Err(CommandFailure::refused_with_reason(
                     crate::refusal_audit::RefusalKind::InvalidCommand,
@@ -579,10 +669,16 @@ pub async fn record_external_refund(
                     reason,
                 )))
             };
-            match chain
-                .check(&payload.transaction_id, &destination.address)
-                .await
-            {
+            let Some(prefetched) =
+                prefetched_chain.filter(|p| p.destination_address == destination.address)
+            else {
+                return Ok(Err(CommandFailure::refused(
+                    crate::refusal_audit::RefusalKind::InvalidState,
+                    ErrorCode::InvalidState,
+                    "The refund verification state changed before commit; retry recording the refund.",
+                )));
+            };
+            match prefetched.outcome {
                 RefundChainOutcome::Transferred { units } if units > 0 => Some(units),
                 RefundChainOutcome::Transferred { .. } => {
                     return refusal(

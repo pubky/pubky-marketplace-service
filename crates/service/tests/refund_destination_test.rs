@@ -1209,3 +1209,200 @@ async fn two_records_of_one_hash_at_once_record_it_once(pool: PgPool) {
         .count();
     assert_eq!(recorded, 1, "{first_status} {second_status}");
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn arbitrum_refund_check_runs_outside_postgres_transaction(pool: PgPool) {
+    use marketplace_service::refund_chain::{RefundChain, RefundChainOutcome};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    struct BarrierChain {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl RefundChain for BarrierChain {
+        fn check<'a>(
+            &'a self,
+            _tx_hash: &'a str,
+            _recipient: &'a str,
+        ) -> Pin<Box<dyn Future<Output = RefundChainOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                RefundChainOutcome::Transferred { units: 137_000_000 }
+            })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let base = test_app(pool.clone()).await;
+    // Build a 1-connection pool pointed at the exact same test database so
+    // holding a Postgres connection across RefundChain::check would deadlock
+    // any concurrent query on the pool.
+    let single_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("single-connection pool");
+    let mut state = base.state.clone();
+    state.pool = single_pool.clone();
+    let state = state.with_refund_chain(Some(Arc::new(BarrierChain {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })));
+    let app = TestApp {
+        router: marketplace_service::http::build_router(state.clone()),
+        pool: single_pool.clone(),
+        clock: base.clock.clone(),
+        state,
+    };
+
+    let (seller, order_id) = cancelled_usdt_order_with_destination(&app).await;
+    let hash = tx_hash(12);
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM orders WHERE id = $1::uuid")
+        .bind(&order_id)
+        .fetch_one(&single_pool)
+        .await
+        .expect("order revision");
+    let cmd = order_command(
+        "refund.record_external",
+        &order_id,
+        revision,
+        json!({
+            "amount_minor": ORDER_TOTAL_CENTS,
+            "transaction_id": hash,
+        }),
+        next_command_number(),
+    );
+    let router = app.router.clone();
+    let seller_token = seller.token.clone();
+    let task = tokio::spawn(async move {
+        send(router, "POST", "/v1/commands", Some(&seller_token), &cmd).await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("ArbitrumRpc::check entered cleanly");
+    // While ArbitrumRpc::check is suspended, the sole pool connection MUST be
+    // free (proving zero Postgres transaction or connection is held across RPC).
+    let probe: i32 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query_scalar("SELECT 1").fetch_one(&single_pool),
+    )
+    .await
+    .expect("pool connection must NOT be held during ArbitrumRpc::check")
+    .expect("SELECT 1");
+    assert_eq!(probe, 1);
+
+    release.notify_one();
+    let (status, body) = task.await.expect("record task");
+    assert_eq!(status, StatusCode::OK, "record failed: {body}");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn duplicate_external_refund_lookups_use_partial_index_0109(pool: PgPool) {
+    let app = test_app(pool.clone()).await;
+    let (_seller, order_id) = cancelled_usdt_order_with_destination(&app).await;
+    let probe_hash = tx_hash(77);
+
+    // Force planner to evaluate index eligibility without seqscan bias on a
+    // small scratch table: the exact SQL used by both pre-tx
+    // prefetch_refund_chain_check and in-tx record_external_refund must match
+    // partial index `orders_external_refund_tx_idx` (migration 0109).
+    let mut tx = pool.begin().await.expect("explain tx");
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .expect("disable seqscan");
+    let plan: Value = sqlx::query_scalar(
+        "EXPLAIN (FORMAT JSON) \
+         SELECT EXISTS (SELECT 1 FROM orders WHERE id <> $1 \
+         AND external_refund IS NOT NULL AND external_refund ? 'transaction_id' \
+         AND lower(external_refund->>'transaction_id') = lower($2))",
+    )
+    .bind(uuid::Uuid::parse_str(&order_id).expect("order uuid"))
+    .bind(&probe_hash)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("explain duplicate refund lookup");
+    tx.rollback().await.expect("rollback explain tx");
+
+    let plan_text = plan.to_string();
+    assert!(
+        plan_text.contains("orders_external_refund_tx_idx"),
+        "duplicate refund lookup must be eligible for partial index 0109: {plan_text}"
+    );
+
+    // Also prove the `paykit_attempt_resolutions` cross-order lookup uses
+    // migration 0115's partial index `paykit_attempt_resolutions_refund_tx_idx`.
+    let mut tx2 = pool.begin().await.expect("explain tx2");
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx2)
+        .await
+        .expect("disable seqscan 2");
+    let plan2: Value = sqlx::query_scalar(
+        "EXPLAIN (FORMAT JSON) \
+         SELECT EXISTS (SELECT 1 FROM paykit_attempt_resolutions \
+         WHERE refund_tx_hash IS NOT NULL \
+         AND lower(refund_tx_hash) = lower($1))",
+    )
+    .bind(&probe_hash)
+    .fetch_one(&mut *tx2)
+    .await
+    .expect("explain attempt resolution refund lookup");
+    tx2.rollback().await.expect("rollback explain tx2");
+    let plan2_text = plan2.to_string();
+    assert!(
+        plan2_text.contains("paykit_attempt_resolutions_refund_tx_idx"),
+        "attempt resolution refund lookup must use partial index 0115: {plan2_text}"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn record_external_refund_rejects_all_zero_transaction_hashes(pool: PgPool) {
+    // 1. USDT order (no RPC verifier configured): ZERO_TRANSACTION_HASH must be
+    //    rejected with `invalid_refund_reference`.
+    let app = test_app(pool.clone()).await;
+    let (seller, usdt_order_id) = cancelled_usdt_order_with_destination(&app).await;
+    let rev: i64 = sqlx::query_scalar("SELECT revision FROM orders WHERE id = $1::uuid")
+        .bind(&usdt_order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("usdt rev");
+    let (status, body) = execute(
+        &app,
+        &seller.token,
+        &order_command(
+            "refund.record_external",
+            &usdt_order_id,
+            rev,
+            json!({
+                "amount_minor": 100,
+                "transaction_id": marketplace_service::refund_destination::ZERO_TRANSACTION_HASH,
+            }),
+            next_command_number(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["reason"], json!("invalid_refund_reference"));
+
+    // 2. Non-USDT order: bare 64-zero txid must ALSO be rejected.
+    let seller_btc = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let btc_order = create_paid_order(&app, &seller_btc, &buyer).await;
+    cancel(&pool, &btc_order.order_id).await;
+    let (status2, body2) = record(
+        &app,
+        &seller_btc.token,
+        &btc_order.order_id,
+        100,
+        marketplace_service::refund_destination::ZERO_BARE_TRANSACTION_HASH,
+    )
+    .await;
+    assert_eq!(status2, StatusCode::UNPROCESSABLE_ENTITY, "{body2}");
+    assert_eq!(body2["error"]["reason"], json!("invalid_refund_reference"));
+}
