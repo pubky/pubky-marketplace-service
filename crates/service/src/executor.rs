@@ -274,6 +274,7 @@ pub async fn execute_with_edge(
         command.payload,
         CommandPayload::CreateCheckout(_)
             | CommandPayload::CreateOffer(_)
+            | CommandPayload::CounterOffer(_)
             | CommandPayload::AcceptOffer(_)
             | CommandPayload::PlaceBid(_)
     ) {
@@ -1038,6 +1039,7 @@ async fn dispatch(
                 state.homeserver.is_some(),
                 crate::fx::FxFeedAdmission::from_config(&state.config),
                 &reads.offer_record,
+                shipping,
                 state.clock.as_ref(),
             )
             .await

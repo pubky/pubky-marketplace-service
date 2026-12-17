@@ -479,6 +479,7 @@ pub async fn handle(
     let group_shipping = match price_group_shipping(
         context.shipping,
         &resolved,
+        &line_unit_prices,
         &groups,
         payload,
         crate::shipping::Asset {
@@ -953,6 +954,7 @@ fn checkout_amounts(
 fn price_group_shipping(
     plan: &crate::shipping::ShippingPlan,
     resolved: &[(&CheckoutLine, ListingRow)],
+    line_unit_prices: &[i64],
     groups: &[(String, FulfillmentMethod, Vec<usize>)],
     payload: &CreateCheckoutPayload,
     asset: crate::shipping::Asset<'_>,
@@ -968,10 +970,17 @@ fn price_group_shipping(
             .iter()
             .map(|&index| {
                 let (line, listing) = &resolved[index];
+                let shipping = crate::shipping::LineShipping::from_row(listing)?;
+                let line_subtotal = safe_amount(line_unit_prices[index].checked_mul(line.quantity));
+                let subtotal_minor = match shipping {
+                    crate::shipping::LineShipping::Flat(_) => line_subtotal.unwrap_or(0),
+                    _ => line_subtotal.ok_or(crate::shipping::PricingError::Overflow)?,
+                };
                 Ok(crate::shipping::PricedLine {
                     listing_aggregate_id: listing.aggregate_id.clone(),
                     quantity: line.quantity,
-                    shipping: crate::shipping::LineShipping::from_row(listing)?,
+                    subtotal_minor,
+                    shipping,
                 })
             })
             .collect::<Result<Vec<_>, crate::shipping::PricingError>>()?;

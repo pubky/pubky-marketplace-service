@@ -3649,8 +3649,8 @@ dependencies = [
 
 [[package]]
 name = "pubky-market-specs"
-version = "0.2.0"
-source = "git+https://github.com/pubky/pubky-market-specs?tag=v0.2.0#22b394690a8296cdecb9f43bcbe4f831da1220cb"
+version = "0.3.0"
+source = "git+https://github.com/pubky/pubky-market-specs?tag=v0.3.0#5a3e943d20f3203149a6e17046dc858a07f5b5f0"
 dependencies = [
  "base32",
  "blake3",

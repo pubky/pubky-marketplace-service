@@ -25,8 +25,8 @@ use marketplace_domain::commands::{
 use marketplace_domain::ErrorCode;
 use pubky_market_specs::traits::Validatable;
 use pubky_market_specs::{
-    quote_shipping, PubkyMarketShippingProfile, PubkyMarketShippingQuoteError,
-    PubkyMarketShippingZone,
+    quote_shipping_v2, PubkyMarketShippingProfile, PubkyMarketShippingQuoteError,
+    PubkyMarketShippingRate, PubkyMarketShippingZone,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -221,9 +221,9 @@ impl ShippingPlan {
                         .await?;
                 }
             }
-            CommandPayload::AcceptOffer(_) => {
+            CommandPayload::AcceptOffer(_) | CommandPayload::CounterOffer(_) => {
                 wanted
-                    .accepted_offer(&state.pool, &command.aggregate_id)
+                    .existing_offer(&state.pool, &command.aggregate_id)
                     .await?;
             }
             _ => {}
@@ -387,7 +387,7 @@ impl Wanted {
         Ok(())
     }
 
-    async fn accepted_offer(
+    async fn existing_offer(
         &mut self,
         pool: &sqlx::PgPool,
         offer_aggregate_id: &str,
@@ -449,6 +449,10 @@ impl LineShipping {
 pub struct PricedLine {
     pub listing_aggregate_id: String,
     pub quantity: i64,
+    /// Post-coupon merchandise subtotal for this line in minor units, before
+    /// any Bitcoin-rail discount (`FG8 = a`), used to evaluate threshold
+    /// shipping rates (`flat_free_over`, `per_item_free_over`) per group.
+    pub subtotal_minor: i64,
     pub shipping: LineShipping,
 }
 
@@ -465,7 +469,13 @@ pub struct GroupQuote {
     pub units: i64,
     pub estimated_min_days: i64,
     pub estimated_max_days: i64,
+    /// Snapshot of the matched shipping rate rule so single-unit auction bids
+    /// can re-evaluate threshold waivers against the final clearing price at
+    /// auction close without performing homeserver IO.
+    pub matched_rate: Option<PubkyMarketShippingRate>,
 }
+
+const BID_SETTLEMENT_RATE_KEY: &str = "settlement_rate";
 
 impl GroupQuote {
     pub fn to_json(&self) -> Value {
@@ -490,6 +500,71 @@ impl GroupQuote {
         }
         quote
     }
+
+    /// Serializes a bid's shipping quote for `bids.shipping_quote`, embedding
+    /// the matched rate rule so auction close can re-run `quote_shipping_v2`
+    /// against the final second-price clearing amount without extra IO.
+    pub fn to_bid_json(&self) -> Value {
+        let mut quote = self.to_json();
+        if let Some(rate) = &self.matched_rate {
+            if let Ok(rate_json) = serde_json::to_value(rate) {
+                quote[BID_SETTLEMENT_RATE_KEY] = rate_json;
+            }
+        }
+        quote
+    }
+}
+
+/// Re-evaluates a winning bid's persisted `shipping_quote` against the
+/// authoritative auction clearing price (`subtotal_minor`) via
+/// `quote_shipping_v2`, stripping bid-internal rule metadata before the quote
+/// is persisted onto `orders.shipping_quotes`.
+///
+/// Legacy bids placed before v0.3.0 (lacking `settlement_rate`) preserve their
+/// stored `amount_minor` verbatim for backwards compatibility.
+pub fn settle_bid_shipping_quote(
+    shipping_quote: Option<Value>,
+    destination_country: Option<&str>,
+    subtotal_minor: i64,
+    fallback_flat_minor: i64,
+) -> Result<(i64, Option<Value>), PricingError> {
+    let Some(mut quote_val) = shipping_quote else {
+        return Ok((fallback_flat_minor, None));
+    };
+    let settlement_rate = quote_val
+        .as_object_mut()
+        .and_then(|object| object.remove(BID_SETTLEMENT_RATE_KEY));
+    if let Some(rate_val) = settlement_rate {
+        let rate: PubkyMarketShippingRate =
+            serde_json::from_value(rate_val).map_err(|_| PricingError::ZonesUnreadable)?;
+        let zone_id = quote_val["zone_id"]
+            .as_str()
+            .unwrap_or("settlement")
+            .to_string();
+        let rate_id = quote_val["rate_id"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| rate.rate_id().to_string());
+        let units = quote_val["units"].as_i64().unwrap_or(1);
+        let destination = destination_country
+            .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()))
+            .unwrap_or("US");
+        let zone = PubkyMarketShippingZone {
+            zone_id,
+            name: "settlement".to_string(),
+            countries: Vec::new(),
+            rest_of_world: true,
+            rates: vec![rate],
+        };
+        let settled =
+            quote_shipping_v2(&[zone], &[], destination, &rate_id, units, subtotal_minor)?;
+        quote_val["amount_minor"] = json!(settled.amount_minor);
+        return Ok((settled.amount_minor, Some(quote_val)));
+    }
+    let amount_minor = quote_val["amount_minor"]
+        .as_i64()
+        .unwrap_or(fallback_flat_minor);
+    Ok((amount_minor, Some(quote_val)))
 }
 
 /// What one shipped seller order is charged for shipping.
@@ -606,11 +681,15 @@ impl From<PubkyMarketShippingQuoteError> for PricingError {
             PubkyMarketShippingQuoteError::NotShipped => Self::NotShipped,
             PubkyMarketShippingQuoteError::UnknownRate => Self::UnknownRate,
             PubkyMarketShippingQuoteError::Overflow => Self::Overflow,
-            // The domain validates the country's shape and the units come from
-            // quantities bounded at 1,000,000; a failure here is an
-            // out-of-range request, never a shipped order.
+            PubkyMarketShippingQuoteError::InvalidRate => Self::ZonesUnreadable,
+            // The domain validates the country's shape, units are bounded at
+            // 1,000,000, and group subtotals are bounded to safe non-negative
+            // integers; a failure here is an out-of-range request, never a
+            // shipped order.
             PubkyMarketShippingQuoteError::InvalidDestination
-            | PubkyMarketShippingQuoteError::InvalidQuantity => Self::Overflow,
+            | PubkyMarketShippingQuoteError::InvalidQuantity
+            | PubkyMarketShippingQuoteError::InvalidSubtotal
+            | PubkyMarketShippingQuoteError::SubtotalRequired => Self::Overflow,
         }
     }
 }
@@ -709,7 +788,7 @@ pub fn price_shipped_order(
     }
 
     let mut flat_total: i64 = 0;
-    let mut groups: Vec<(ShippingGroupKey, i64, &PricedLine)> = Vec::new();
+    let mut groups: Vec<(ShippingGroupKey, i64, i64, &PricedLine)> = Vec::new();
     for line in lines {
         match &line.shipping {
             LineShipping::Flat(amount) => {
@@ -718,19 +797,32 @@ pub fn price_shipped_order(
                     .ok_or(PricingError::Overflow)?;
             }
             shipping => {
+                if !(0..=marketplace_domain::money::MAX_SAFE_INTEGER).contains(&line.subtotal_minor)
+                {
+                    return Err(PricingError::Overflow);
+                }
                 let key = match shipping {
                     LineShipping::Profile(profile_id) => {
                         ShippingGroupKey::Profile(profile_id.clone())
                     }
                     _ => ShippingGroupKey::Inline(line.listing_aggregate_id.clone()),
                 };
-                match groups.iter_mut().find(|(existing, _, _)| *existing == key) {
-                    Some((_, units, _)) => {
+                match groups
+                    .iter_mut()
+                    .find(|(existing, _, _, _)| *existing == key)
+                {
+                    Some((_, units, subtotal_minor, _)) => {
                         *units = units
                             .checked_add(line.quantity)
                             .ok_or(PricingError::Overflow)?;
+                        *subtotal_minor = subtotal_minor
+                            .checked_add(line.subtotal_minor)
+                            .filter(|sum| {
+                                (0..=marketplace_domain::money::MAX_SAFE_INTEGER).contains(sum)
+                            })
+                            .ok_or(PricingError::Overflow)?;
                     }
-                    None => groups.push((key, line.quantity, line)),
+                    None => groups.push((key, line.quantity, line.subtotal_minor, line)),
                 }
             }
         }
@@ -738,7 +830,7 @@ pub fn price_shipped_order(
 
     let mut quotes = Vec::with_capacity(groups.len());
     let mut total = flat_total;
-    for (key, units, line) in groups {
+    for (key, units, group_subtotal_minor, line) in groups {
         let destination = destination.ok_or(PricingError::DestinationRequired)?;
         let choice = book
             .take(seller, &key)
@@ -752,6 +844,7 @@ pub fn price_shipped_order(
             choice,
             destination,
             units,
+            group_subtotal_minor,
         )?;
         total = total
             .checked_add(quote.amount_minor)
@@ -777,6 +870,7 @@ fn quote_group(
     choice: &ShippingChoice,
     destination: &str,
     units: i64,
+    group_subtotal_minor: i64,
 ) -> Result<GroupQuote, PricingError> {
     let (zones, excluded, profile_sha256): (&[PubkyMarketShippingZone], &[String], Option<String>) =
         match shipping {
@@ -802,7 +896,23 @@ fn quote_group(
             },
             LineShipping::Flat(_) => return Err(PricingError::ChoiceUnexpected),
         };
-    let quote = quote_shipping(zones, excluded, destination, &choice.rate_id, units)?;
+    let quote = quote_shipping_v2(
+        zones,
+        excluded,
+        destination,
+        &choice.rate_id,
+        units,
+        group_subtotal_minor,
+    )?;
+    let matched_rate = zones
+        .iter()
+        .find(|zone| zone.zone_id == quote.zone_id)
+        .and_then(|zone| {
+            zone.rates
+                .iter()
+                .find(|rate| rate.rate_id() == quote.rate_id)
+        })
+        .cloned();
     Ok(GroupQuote {
         seller_pubky: seller.to_string(),
         key: key.clone(),
@@ -814,6 +924,7 @@ fn quote_group(
         units,
         estimated_min_days: quote.estimated_min_days,
         estimated_max_days: quote.estimated_max_days,
+        matched_rate,
     })
 }
 
@@ -865,14 +976,52 @@ mod tests {
         }
     }
 
+    fn flat_free_over(id: &str, amount: i64, free_over: i64) -> PubkyMarketShippingRate {
+        PubkyMarketShippingRate::FlatFreeOver {
+            rate_id: id.into(),
+            label: "Flat Free Over".into(),
+            amount_minor: amount,
+            free_over_minor: free_over,
+            estimated_min_days: 3,
+            estimated_max_days: 7,
+        }
+    }
+
+    fn per_item_free_over(
+        id: &str,
+        first: i64,
+        additional: i64,
+        free_over: i64,
+    ) -> PubkyMarketShippingRate {
+        PubkyMarketShippingRate::PerItemFreeOver {
+            rate_id: id.into(),
+            label: "Per-Item Free Over".into(),
+            first_minor: first,
+            additional_minor: additional,
+            free_over_minor: free_over,
+            estimated_min_days: 3,
+            estimated_max_days: 7,
+        }
+    }
+
     fn inline_line(
         aggregate: &str,
         quantity: i64,
         zones: Vec<PubkyMarketShippingZone>,
     ) -> PricedLine {
+        inline_line_with_subtotal(aggregate, quantity, 0, zones)
+    }
+
+    fn inline_line_with_subtotal(
+        aggregate: &str,
+        quantity: i64,
+        subtotal_minor: i64,
+        zones: Vec<PubkyMarketShippingZone>,
+    ) -> PricedLine {
         PricedLine {
             listing_aggregate_id: aggregate.to_string(),
             quantity,
+            subtotal_minor,
             shipping: LineShipping::Inline(zones),
         }
     }
@@ -893,11 +1042,13 @@ mod tests {
             PricedLine {
                 listing_aggregate_id: "a".into(),
                 quantity: 5,
+                subtotal_minor: 5_000,
                 shipping: LineShipping::Flat(300),
             },
             PricedLine {
                 listing_aggregate_id: "b".into(),
                 quantity: 1,
+                subtotal_minor: 1_000,
                 shipping: LineShipping::Flat(450),
             },
         ];
@@ -952,6 +1103,7 @@ mod tests {
         let profile_line = |aggregate: &str, quantity| PricedLine {
             listing_aggregate_id: aggregate.to_string(),
             quantity,
+            subtotal_minor: quantity * 1_000,
             shipping: LineShipping::Profile("p1".into()),
         };
         let lines = vec![
@@ -993,6 +1145,7 @@ mod tests {
         let lines = vec![PricedLine {
             listing_aggregate_id: "l1".into(),
             quantity: 1,
+            subtotal_minor: 1_000,
             shipping: LineShipping::Profile("p1".into()),
         }];
         let choices = [ShippingChoice {
@@ -1048,6 +1201,7 @@ mod tests {
         let lines = vec![PricedLine {
             listing_aggregate_id: "l1".into(),
             quantity: 1,
+            subtotal_minor: 1_000,
             shipping: LineShipping::Flat(100),
         }];
         let ships_to = |read| {
@@ -1081,6 +1235,7 @@ mod tests {
         let lines = vec![PricedLine {
             listing_aggregate_id: "l1".into(),
             quantity: 1,
+            subtotal_minor: 1_000,
             shipping: LineShipping::Flat(100),
         }];
         for destination in [None, Some("DE")] {
@@ -1125,6 +1280,7 @@ mod tests {
         let lines = vec![PricedLine {
             listing_aggregate_id: "l1".into(),
             quantity: 1,
+            subtotal_minor: 1_000,
             shipping: LineShipping::Profile("p1".into()),
         }];
         let choices = [ShippingChoice {
@@ -1145,7 +1301,14 @@ mod tests {
     fn shop_lists_with_malformed_entries_are_unreadable() {
         assert_eq!(shop_ships_to(&json!({})), ShopRead::Open);
         assert_eq!(
-            shop_ships_to(&json!({"shipsToCountries": ["US", "DE"]})),
+            shop_ships_to(&json!({
+                "shipsToCountries": ["US", "DE"],
+                "announcement": {
+                    "text": "Free shipping over $50",
+                    "href": "/collections/sale",
+                    "updatedAt": "2026-08-19T21:00:00.000Z"
+                }
+            })),
             ShopRead::ShipsTo(vec!["US".into(), "DE".into()])
         );
         assert_eq!(
@@ -1156,5 +1319,308 @@ mod tests {
             shop_ships_to(&json!({"shipsToCountries": "US"})),
             ShopRead::Unreadable
         );
+    }
+
+    #[test]
+    fn flat_free_over_evaluates_exact_boundary_per_group() {
+        let zones = vec![zone(
+            "us",
+            &["US"],
+            false,
+            flat_free_over("std", 799, 5_000),
+        )];
+        let plan = ShippingPlan::off().with_shop(SELLER, ShopRead::Open);
+        for (subtotal, expected) in [(0, 799), (4_999, 799), (5_000, 0), (5_001, 0)] {
+            let line = inline_line_with_subtotal("l1", 1, subtotal, zones.clone());
+            let choice = inline_choice("l1", "std");
+            let priced = price_single_line(&plan, SELLER, line, ASSET, Some("US"), Some(&choice))
+                .expect("threshold quote");
+            assert_eq!(priced.shipping_minor, expected, "subtotal={subtotal}");
+            assert_eq!(priced.quotes[0].amount_minor, expected);
+        }
+    }
+
+    #[test]
+    fn per_item_free_over_sums_group_subtotals_independently_per_group() {
+        let profile = ProfileTerms {
+            sha256: "a".repeat(64),
+            currency: "USD".into(),
+            exponent: 2,
+            excluded_countries: vec![],
+            zones: vec![zone(
+                "us",
+                &["US"],
+                false,
+                per_item_free_over("per_free", 499, 250, 7_500),
+            )],
+        };
+        let plan = ShippingPlan::off()
+            .with_shop(SELLER, ShopRead::Open)
+            .with_profile(SELLER, "p1", ProfileRead::Found(profile));
+        let inline_zones = vec![zone(
+            "us",
+            &["US"],
+            false,
+            flat_free_over("std_free", 799, 5_000),
+        )];
+        // Two profile lines combine to 3_500 + 4_000 = 7_500 (>= 7_500 -> free),
+        // while the inline listing is its own group at 4_999 (< 5_000 -> 799).
+        let lines = vec![
+            PricedLine {
+                listing_aggregate_id: "l1".into(),
+                quantity: 1,
+                subtotal_minor: 3_500,
+                shipping: LineShipping::Profile("p1".into()),
+            },
+            PricedLine {
+                listing_aggregate_id: "l2".into(),
+                quantity: 2,
+                subtotal_minor: 4_000,
+                shipping: LineShipping::Profile("p1".into()),
+            },
+            inline_line_with_subtotal("l3", 1, 4_999, inline_zones),
+        ];
+        let choices = [
+            ShippingChoice {
+                seller_pubky: SELLER.into(),
+                profile_id: Some("p1".into()),
+                listing_aggregate_id: None,
+                rate_id: "per_free".into(),
+                profile_sha256: Some("a".repeat(64)),
+            },
+            inline_choice("l3", "std_free"),
+        ];
+        let mut book = ChoiceBook::new(&choices);
+        let priced = price_shipped_order(&plan, SELLER, &lines, ASSET, Some("US"), &mut book)
+            .expect("multi-group threshold quote");
+        book.finish().expect("all choices consumed");
+        assert_eq!(priced.shipping_minor, 799);
+        assert_eq!(priced.quotes[0].amount_minor, 0);
+        assert_eq!(priced.quotes[0].units, 3);
+        assert_eq!(priced.quotes[1].amount_minor, 799);
+    }
+
+    #[test]
+    fn parse_profile_accepts_v030_threshold_rates_and_source_and_rejects_zero_threshold() {
+        let valid_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "shipping_profile",
+            "ownerPubky": SELLER,
+            "revision": 1,
+            "createdAt": "2026-08-19T21:00:00.000Z",
+            "updatedAt": "2026-08-19T21:00:00.000Z",
+            "profileId": "pf_v030",
+            "name": "Threshold Profile",
+            "currency": "USD",
+            "exponent": 2,
+            "origins": ["US"],
+            "excludedCountries": [],
+            "source": {
+                "provider": "shopify",
+                "externalId": "gid://shopify/DeliveryProfile/1",
+                "syncedAt": "2026-08-19T21:00:00.000Z"
+            },
+            "zones": [{
+                "zoneId": "us",
+                "name": "United States",
+                "countries": ["US"],
+                "rates": [
+                    {
+                        "pricing": "flat_free_over",
+                        "rateId": "std_free",
+                        "label": "Standard",
+                        "amountMinor": 799,
+                        "freeOverMinor": 5000,
+                        "estimatedMinDays": 3,
+                        "estimatedMaxDays": 7
+                    },
+                    {
+                        "pricing": "per_item_free_over",
+                        "rateId": "per_free",
+                        "label": "Saver",
+                        "firstMinor": 499,
+                        "additionalMinor": 250,
+                        "freeOverMinor": 7500,
+                        "estimatedMinDays": 4,
+                        "estimatedMaxDays": 8
+                    }
+                ]
+            }]
+        }))
+        .expect("serialize");
+        let terms = parse_profile(SELLER, "pf_v030", &valid_bytes).expect("valid v0.3.0 profile");
+        assert_eq!(terms.zones[0].rates.len(), 2);
+        assert_eq!(terms.zones[0].rates[0].free_over_minor(), Some(5_000));
+        assert_eq!(terms.zones[0].rates[1].free_over_minor(), Some(7_500));
+
+        let invalid_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "shipping_profile",
+            "ownerPubky": SELLER,
+            "revision": 1,
+            "createdAt": "2026-08-19T21:00:00.000Z",
+            "updatedAt": "2026-08-19T21:00:00.000Z",
+            "profileId": "pf_bad",
+            "name": "Bad Threshold Profile",
+            "currency": "USD",
+            "exponent": 2,
+            "origins": ["US"],
+            "excludedCountries": [],
+            "zones": [{
+                "zoneId": "us",
+                "name": "United States",
+                "countries": ["US"],
+                "rates": [{
+                    "pricing": "flat_free_over",
+                    "rateId": "std_free",
+                    "label": "Standard",
+                    "amountMinor": 799,
+                    "freeOverMinor": 0,
+                    "estimatedMinDays": 3,
+                    "estimatedMaxDays": 7
+                }]
+            }]
+        }))
+        .expect("serialize");
+        assert!(parse_profile(SELLER, "pf_bad", &invalid_bytes).is_none());
+    }
+
+    #[test]
+    fn negative_or_overflowing_group_subtotal_is_refused() {
+        let zones = vec![zone(
+            "us",
+            &["US"],
+            false,
+            flat_free_over("std", 799, 5_000),
+        )];
+        let plan = ShippingPlan::off().with_shop(SELLER, ShopRead::Open);
+        let choice = inline_choice("l1", "std");
+
+        let negative = inline_line_with_subtotal("l1", 1, -1, zones.clone());
+        assert_eq!(
+            price_single_line(&plan, SELLER, negative, ASSET, Some("US"), Some(&choice)),
+            Err(PricingError::Overflow)
+        );
+
+        let profile = ProfileTerms {
+            sha256: "a".repeat(64),
+            currency: "USD".into(),
+            exponent: 2,
+            excluded_countries: vec![],
+            zones,
+        };
+        let plan = ShippingPlan::off()
+            .with_shop(SELLER, ShopRead::Open)
+            .with_profile(SELLER, "p1", ProfileRead::Found(profile));
+        let lines = vec![
+            PricedLine {
+                listing_aggregate_id: "l1".into(),
+                quantity: 1,
+                subtotal_minor: marketplace_domain::money::MAX_SAFE_INTEGER,
+                shipping: LineShipping::Profile("p1".into()),
+            },
+            PricedLine {
+                listing_aggregate_id: "l2".into(),
+                quantity: 1,
+                subtotal_minor: 1,
+                shipping: LineShipping::Profile("p1".into()),
+            },
+        ];
+        let choices = [ShippingChoice {
+            seller_pubky: SELLER.into(),
+            profile_id: Some("p1".into()),
+            listing_aggregate_id: None,
+            rate_id: "std".into(),
+            profile_sha256: Some("a".repeat(64)),
+        }];
+        let mut book = ChoiceBook::new(&choices);
+        assert_eq!(
+            price_shipped_order(&plan, SELLER, &lines, ASSET, Some("US"), &mut book),
+            Err(PricingError::Overflow)
+        );
+    }
+
+    #[test]
+    fn v030_quote_error_variants_map_deterministically() {
+        assert_eq!(
+            PricingError::from(PubkyMarketShippingQuoteError::InvalidSubtotal),
+            PricingError::Overflow
+        );
+        assert_eq!(
+            PricingError::from(PubkyMarketShippingQuoteError::SubtotalRequired),
+            PricingError::Overflow
+        );
+        assert_eq!(
+            PricingError::from(PubkyMarketShippingQuoteError::InvalidRate),
+            PricingError::ZonesUnreadable
+        );
+    }
+
+    #[test]
+    fn settle_bid_shipping_quote_re_evaluates_thresholds_and_strips_rule() {
+        let zones = vec![zone(
+            "us",
+            &["US"],
+            false,
+            flat_free_over("auc_free", 1_200, 15_000),
+        )];
+        let plan = ShippingPlan::off().with_shop(SELLER, ShopRead::Open);
+        let choice = inline_choice("l1", "auc_free");
+        let priced = price_single_line(
+            &plan,
+            SELLER,
+            inline_line_with_subtotal("l1", 1, 0, zones),
+            ASSET,
+            Some("US"),
+            Some(&choice),
+        )
+        .expect("bid quote");
+        let stored_bid_quote = priced.quotes[0].to_bid_json();
+        assert_eq!(stored_bid_quote["amount_minor"], json!(1_200));
+        assert!(stored_bid_quote.get("settlement_rate").is_some());
+
+        // Clearing price below threshold: charges shipping and strips internal rule.
+        let (below_amount, below_quote) =
+            settle_bid_shipping_quote(Some(stored_bid_quote.clone()), Some("US"), 12_500, 999)
+                .expect("below threshold");
+        assert_eq!(below_amount, 1_200);
+        let below_quote = below_quote.expect("order quote");
+        assert_eq!(below_quote["amount_minor"], json!(1_200));
+        assert!(below_quote.get("settlement_rate").is_none());
+
+        // Clearing price at exact threshold: waives shipping to 0 and strips rule.
+        let (at_amount, at_quote) =
+            settle_bid_shipping_quote(Some(stored_bid_quote), Some("US"), 15_000, 999)
+                .expect("at threshold");
+        assert_eq!(at_amount, 0);
+        let at_quote = at_quote.expect("order quote");
+        assert_eq!(at_quote["amount_minor"], json!(0));
+        assert!(at_quote.get("settlement_rate").is_none());
+
+        // Legacy bid row without `settlement_rate`: preserves stored amount_minor.
+        let legacy = json!({
+            "seller_pubky": SELLER,
+            "listing_aggregate_id": "l1",
+            "zone_id": "us",
+            "rate_id": "std",
+            "label": "Standard",
+            "amount_minor": 500,
+            "units": 1,
+            "estimated_min_days": 3,
+            "estimated_max_days": 7,
+        });
+        let (legacy_amount, legacy_quote) =
+            settle_bid_shipping_quote(Some(legacy), Some("US"), 20_000, 999).expect("legacy");
+        assert_eq!(legacy_amount, 500);
+        assert_eq!(
+            legacy_quote.expect("legacy quote")["amount_minor"],
+            json!(500)
+        );
+
+        // Flat listing (no shipping quote on bid): uses fallback flat rate.
+        let (flat_amount, flat_quote) =
+            settle_bid_shipping_quote(None, Some("US"), 12_500, 450).expect("flat");
+        assert_eq!(flat_amount, 450);
+        assert!(flat_quote.is_none());
     }
 }

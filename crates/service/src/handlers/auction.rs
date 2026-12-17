@@ -163,9 +163,12 @@ pub async fn place_bid(
         )));
     }
 
-    // The bid carries the bidder's destination and the quote it was placed
-    // under: the winning bid's quote prices the order, so the bidder knows
-    // the shipping before bidding. An auction sells one unit.
+    // The bid carries the bidder's destination and the rate rule it was placed
+    // under. Threshold-based rates are evaluated at subtotal = 0 here so a
+    // bidder's secret proxy ceiling neither leaks into `bids.shipping_quote`
+    // nor freezes free shipping before the final clearing price is known;
+    // `close_locked_auction` re-runs `quote_shipping_v2` against
+    // `closed_auction.current_price.amount_minor`. An auction sells one unit.
     let line_shipping = match crate::shipping::LineShipping::from_row(&listing) {
         Ok(line_shipping) => line_shipping,
         Err(error) => return Ok(Err(error.failure())),
@@ -176,6 +179,7 @@ pub async fn place_bid(
         crate::shipping::PricedLine {
             listing_aggregate_id: listing.aggregate_id.clone(),
             quantity: 1,
+            subtotal_minor: 0,
             shipping: line_shipping,
         },
         crate::shipping::Asset {
@@ -188,7 +192,10 @@ pub async fn place_bid(
         Ok(priced) => priced,
         Err(error) => return Ok(Err(error.failure())),
     };
-    let bid_shipping_quote = priced_shipping.quotes.first().map(|quote| quote.to_json());
+    let bid_shipping_quote = priced_shipping
+        .quotes
+        .first()
+        .map(crate::shipping::GroupQuote::to_bid_json);
 
     let bid = BidRow {
         id: command.command_id,
@@ -547,12 +554,19 @@ pub async fn close_locked_auction(
         .bind(winner_pubky)
         .fetch_optional(&mut **tx)
         .await?;
-        let (destination_country, shipping_quote) = winning_bid.unwrap_or((None, None));
-        let shipping_minor = shipping_quote
-            .as_ref()
-            .and_then(|quote| quote["amount_minor"].as_i64())
-            .unwrap_or(listing.shipping_minor);
-        let total_minor = subtotal_minor + shipping_minor;
+        let (destination_country, raw_shipping_quote) = winning_bid.unwrap_or((None, None));
+        let (shipping_minor, shipping_quote) = crate::shipping::settle_bid_shipping_quote(
+            raw_shipping_quote,
+            destination_country.as_deref(),
+            subtotal_minor,
+            listing.shipping_minor,
+        )
+        .map_err(|_| {
+            sqlx::Error::Protocol("winning bid shipping quote could not be settled".to_string())
+        })?;
+        let total_minor = subtotal_minor
+            .checked_add(shipping_minor)
+            .ok_or_else(|| sqlx::Error::Protocol("auction order total overflow".to_string()))?;
         let order_id = Uuid::new_v4();
         let payment_id = Uuid::new_v4();
         let lines = json!([{
