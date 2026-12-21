@@ -2825,7 +2825,9 @@ impl FakePaykit {
     }
 
     /// Scripts the `/setup/status` answer (`ready`, `setup_required`,
-    /// `unavailable`, or any other string) for one seller (bare z32).
+    /// `reconnect_required`, `unavailable`, or any other string) for one
+    /// seller (bare z32). As on paykit-server, `reconnect_required` reads
+    /// `setup_required` when the question names an asset.
     pub fn set_setup_status(&self, seller_pubky: &str, status: &str) {
         self.state
             .lock()
@@ -3215,6 +3217,7 @@ async fn serve_paykit_setup_status(
             .and_then(Value::as_str)
             .map(|value| format!("{field}:{value}"))
     });
+    let names_an_asset = question.is_some();
     if let Some((status, body)) = guard.setup_replays.get(&(seller.to_string(), question)) {
         return (
             StatusCode::from_u16(*status).expect("captured status"),
@@ -3234,6 +3237,11 @@ async fn serve_paykit_setup_status(
                 "setup_required".to_string()
             }
         });
+    let status = if names_an_asset && status == "reconnect_required" {
+        "setup_required".to_string()
+    } else {
+        status
+    };
     (StatusCode::OK, axum::Json(json!({ "status": status }))).into_response()
 }
 
