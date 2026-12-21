@@ -4806,7 +4806,7 @@ async fn flag_second_rail(
 
 /// Records whether the polled request reached the buyer's wallet, for the
 /// attempt the claim polled (a re-bind since then is left alone). A final
-/// state (`delivered`, `failed`) is never moved back to `pending`.
+/// state (`delivered`, `failed`) is never moved back.
 async fn record_paykit_delivery(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -4816,7 +4816,8 @@ async fn record_paykit_delivery(
         "UPDATE orders SET paykit_delivery_state = $3 \
          WHERE id = $1 AND paykit_request_reference = $2 \
          AND paykit_delivery_state IS DISTINCT FROM $3 \
-         AND (paykit_delivery_state IS NULL OR paykit_delivery_state = 'pending')",
+         AND (paykit_delivery_state IS NULL \
+             OR paykit_delivery_state IN ('pending', 'waiting_for_buyer'))",
     )
     .bind(row.id)
     .bind(&row.paykit_request_reference)

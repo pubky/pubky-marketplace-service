@@ -1373,6 +1373,85 @@ async fn upstream_unpaid_order_releases_stock_when_its_request_expires(pool: PgP
     assert!(!stock_held);
 }
 
+/// The buyer has not added the seller in their wallet yet: the order says so,
+/// stays payable, and follows the request once it is delivered.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn upstream_request_waits_until_the_buyer_adds_the_seller(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let (_seller, buyer, order_id, invoice_id) = bind_upstream_order(&app, &paykit).await;
+    let (deadline, _hold) = activate_upstream_order(&app, order_id).await;
+    let mut status = producer_status_fixture();
+    status["invoice_id"] = json!(invoice_id);
+    status["payment_deadline"] = json!(deadline.to_rfc3339());
+    status["payment_state"] = json!("undetected");
+    status["bitcoin"] = Value::Null;
+    status["outcome"] = Value::Null;
+    status["resolved_at"] = Value::Null;
+
+    for (minutes_left, reported, request_state, shown) in [
+        (20, "pending", Value::Null, "pending"),
+        (19, "waiting_for_buyer", Value::Null, "waiting_for_buyer"),
+        (10, "delivered", json!("proposed"), "delivered"),
+        (9, "waiting_for_buyer", Value::Null, "delivered"),
+    ] {
+        status["proposal_delivery_state"] = json!(reported);
+        status["request_state"] = request_state;
+        paykit.set_marketplace_status(invoice_id, status.clone());
+        poll_now(&app, deadline - chrono::Duration::minutes(minutes_left)).await;
+        let (code, order) = send(
+            app.router.clone(),
+            "GET",
+            &format!("/v1/orders/{order_id}"),
+            Some(&buyer.token),
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{order}");
+        assert_eq!(order["paykit_delivery_state"], json!(shown), "{reported}");
+        assert_eq!(order["state"], json!("pending_payment"), "{reported}");
+    }
+}
+
+/// The buyer has no wallet that takes payment requests: nothing is bound, and
+/// the same order can be paid once they have one.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn upstream_buyer_without_a_wallet_is_told_to_connect_one(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    enable_bitcoin_for_review(&app, &paykit, &seller).await;
+    let order = create_sat_order(&app, &seller, &buyer).await;
+    let bind = async || {
+        send(
+            app.router.clone(),
+            "POST",
+            &format!("/v0/orders/{}/payment-method", order.order_id),
+            Some(&buyer.token),
+            &json!({"method":"bitcoin"}),
+        )
+        .await
+    };
+
+    paykit.fail_creation_with_status(409, "buyer_wallet_required");
+    let (status, body) = bind().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["reason"],
+        json!("buyer_paykit_wallet_required")
+    );
+    let payment_method: Option<String> =
+        sqlx::query_scalar("SELECT payment_method FROM orders WHERE id = $1")
+            .bind(uuid::Uuid::parse_str(&order.order_id).expect("order id"))
+            .fetch_one(&pool)
+            .await
+            .expect("order row");
+    assert_eq!(payment_method, None, "nothing is bound");
+
+    paykit.clear_creation_failure();
+    let (status, body) = bind().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn upstream_detected_payment_keeps_bind_hold_and_pays_after_request_deadline(pool: PgPool) {
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
