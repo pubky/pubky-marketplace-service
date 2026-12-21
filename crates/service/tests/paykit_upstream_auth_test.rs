@@ -1412,6 +1412,77 @@ async fn upstream_request_waits_until_the_buyer_adds_the_seller(pool: PgPool) {
     }
 }
 
+/// The request was canceled or rejected before anything was paid: the order
+/// stays open with its item, and the buyer starts a new request.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn upstream_refused_request_gives_the_buyer_the_choice_back(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let order_facts = async |order_id: uuid::Uuid| {
+        sqlx::query_as::<_, (String, Option<String>, Option<String>, bool)>(
+            "SELECT state, payment_method, paykit_request_state, stock_held FROM orders \
+             WHERE id = $1",
+        )
+        .bind(order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("order row")
+    };
+    let pending = "pending_payment".to_string();
+    for (request_state, pays_again) in [("canceled", true), ("rejected", false)] {
+        let (_seller, buyer, order_id, invoice_id) = bind_upstream_order(&app, &paykit).await;
+        let (deadline, hold) = activate_upstream_order(&app, order_id).await;
+        let mut status = producer_status_fixture();
+        status["invoice_id"] = json!(invoice_id);
+        status["payment_deadline"] = json!(deadline.to_rfc3339());
+        status["request_state"] = json!(request_state);
+        status["payment_state"] = json!("undetected");
+        status["bitcoin"] = Value::Null;
+        status["outcome"] = Value::Null;
+        status["resolved_at"] = Value::Null;
+        paykit.set_marketplace_status(invoice_id, status);
+        assert_eq!(
+            poll_now(&app, deadline - chrono::Duration::minutes(20)).await,
+            1
+        );
+        assert_eq!(
+            order_facts(order_id).await,
+            (pending.clone(), None, None, true),
+            "the item stays with the buyer"
+        );
+
+        if pays_again {
+            let (code, body) = send(
+                app.router.clone(),
+                "POST",
+                &format!("/v0/orders/{order_id}/payment-method"),
+                Some(&buyer.token),
+                &json!({"method":"bitcoin"}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            activate_upstream_order(&app, order_id).await;
+            assert_eq!(
+                order_facts(order_id).await,
+                (
+                    pending.clone(),
+                    Some("bitcoin".to_string()),
+                    Some("pending".to_string()),
+                    true
+                )
+            );
+        } else {
+            expire_due_payment_windows(&app.state, hold)
+                .await
+                .expect("expiry runs");
+            assert_eq!(
+                order_facts(order_id).await,
+                ("cancelled".to_string(), None, None, false),
+                "without a new choice the order ends with its hold"
+            );
+        }
+    }
+}
+
 /// The buyer has no wallet that takes payment requests: nothing is bound, and
 /// the same order can be paid once they have one.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

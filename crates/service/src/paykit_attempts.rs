@@ -338,6 +338,7 @@ async fn apply_attempt_status(
         }
         PaykitStatusOutcome::Undetected
         | PaykitStatusOutcome::ActiveUndetected { .. }
+        | PaykitStatusOutcome::Refused { .. }
         | PaykitStatusOutcome::NotFound => {
             let tail_ends = attempt.expires_at.unwrap_or(attempt.released_at)
                 + chrono::Duration::hours(OBSERVATION_TAIL_HOURS);

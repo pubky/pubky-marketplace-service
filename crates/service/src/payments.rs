@@ -460,6 +460,12 @@ pub enum PaykitStatusOutcome {
     ActiveUndetected {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
+    /// The request was rejected or canceled before its deadline and no payment
+    /// was seen. It is canceled when the seller disconnected Paykit and came
+    /// back.
+    Refused {
+        payment_deadline: chrono::DateTime<chrono::Utc>,
+    },
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -2255,6 +2261,14 @@ impl PaykitClient {
             None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected { payment_deadline },
             None => {
                 return match body.payment_state.as_deref() {
+                    Some("undetected")
+                        if matches!(
+                            body.request_state.as_deref(),
+                            Some("rejected" | "canceled")
+                        ) =>
+                    {
+                        (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
+                    }
                     Some("undetected" | "expired") => (
                         PaykitStatusOutcome::ActiveUndetected { payment_deadline },
                         delivery,
