@@ -1562,10 +1562,11 @@ async fn track_invoice_live_after_void(
 }
 
 /// Delivers one `paykit.void` row (the preparing-order hold-expiry hard
-/// bound, a buyer cancel of a `preparing` request, or an activation refused
-/// for an order that is no longer payable): an idempotent void retried
-/// under the ordinary lease until delivered or 24 h old, then stamped with
-/// a `gave_up` log.
+/// bound, a buyer cancel, or an activation refused for an order that is no
+/// longer payable): an idempotent void retried under the ordinary lease until
+/// delivered or 24 h old, then stamped with a `gave_up` log. A request that
+/// is already out can't be voided, so it is withdrawn from the buyer's wallet
+/// instead.
 async fn deliver_paykit_void(
     pool: &PgPool,
     paykit: &PaykitClient,
@@ -1613,10 +1614,36 @@ async fn deliver_paykit_void(
             stamp_delivered_only(pool, row.id, now).await?;
             Ok(true)
         }
-        // Paykit refuses to void a published invoice: the activation won
-        // the race. The order must keep watching it so any money reaching
-        // it takes the late-money fork.
+        // Paykit refuses to void a published invoice: the buyer canceled
+        // after the activation, or it won the race. The request is withdrawn,
+        // and the order keeps watching it so any money reaching it takes the
+        // late-money fork.
         Err(PaykitCommandError::InvoiceFinalized) => {
+            let withdrawn = match &target {
+                PaykitLifecycleTarget::Fork { .. } => false,
+                PaykitLifecycleTarget::Upstream { creator } => {
+                    match paykit.cancel_payment_request(creator, invoice_id).await {
+                        Ok(()) => true,
+                        Err(PaykitCommandError::Unavailable) => {
+                            tracing::warn!(
+                                row_id = row.id,
+                                invoice_id = %invoice_id,
+                                "paykit cancel unreachable; the row retries under its lease"
+                            );
+                            return Ok(false);
+                        }
+                        Err(refusal) => {
+                            tracing::warn!(
+                                row_id = row.id,
+                                invoice_id = %invoice_id,
+                                ?refusal,
+                                "paykit did not withdraw a request; its payment stays watched"
+                            );
+                            false
+                        }
+                    }
+                }
+            };
             let order_id: Option<Uuid> = row.payload["order_id"]
                 .as_str()
                 .and_then(|value| value.parse().ok());
@@ -1633,7 +1660,7 @@ async fn deliver_paykit_void(
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            if retracked {
+            if retracked && !withdrawn {
                 tracing::error!(
                     row_id = row.id,
                     invoice_id = %invoice_id,

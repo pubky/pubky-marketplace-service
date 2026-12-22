@@ -1907,6 +1907,40 @@ impl PaykitClient {
         Err(PaykitCommandError::from_status(status, code))
     }
 
+    /// Withdraws a request that is already out and unpaid, idempotently. The
+    /// server keeps watching its address, so money that crosses the cancel is
+    /// still reported. Once it has seen a payment it refuses with
+    /// `payment_detected`.
+    pub async fn cancel_payment_request(
+        &self,
+        creator: &str,
+        invoice_id: uuid::Uuid,
+    ) -> Result<(), PaykitCommandError> {
+        #[derive(Deserialize)]
+        struct Canceled {
+            invoice_id: uuid::Uuid,
+        }
+        let response = self
+            .post_signed_to(
+                PaykitApi::Upstream,
+                &self.base_url,
+                "/marketplace/payment-requests/cancel",
+                serde_json::json!({
+                    "creator": pubky_app_key(creator),
+                    "invoice_id": invoice_id,
+                }),
+            )
+            .await?;
+        if response.status().is_success() {
+            return match response.json::<Canceled>().await {
+                Ok(body) if body.invoice_id == invoice_id => Ok(()),
+                _ => Err(PaykitCommandError::Unavailable),
+            };
+        }
+        let (status, code) = Self::error_code(response).await;
+        Err(PaykitCommandError::from_status(status, code))
+    }
+
     /// §B.9 resolve: records the marketplace-authoritative money outcome on
     /// the issuing stack, idempotent on `(invoice_id, resolution)`. The
     /// canonical body is exactly `{invoice_id, resolution, resolved_at,

@@ -1532,9 +1532,11 @@ paykit before the void landed (activate `200 observing` after the local
 void, or void `409 invoice_finalized`) re-tracks the order as
 `active`/`pending` with alert `paykit_activated_after_cancel`, and the
 observation-tail poll keeps watching it. A request that was already
-published stays `pending` after the cancel for the same reason: paykit
-cannot retract a published request, and `resolve(abandoned)` would stop
-paykit observing it. Once money is observed (`detected`,
+published stays `pending` after the cancel for the same reason. On the
+upstream API the `paykit.void` row then withdraws it from the buyer's wallet
+(`POST /marketplace/payment-requests/cancel`), also after such a race, and
+paykit-server keeps watching its address. The retired fork API cannot retract
+a published request. Once money is observed (`detected`,
 `awaiting_seller_confirmation`, `confirmed`) the buyer's cancel is refused.
 
 ### `shared_manual` checkout and manual-review resolution (W1.15)

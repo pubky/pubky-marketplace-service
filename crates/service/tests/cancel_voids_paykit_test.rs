@@ -382,6 +382,90 @@ async fn cancel_after_activation_expires_the_payment_and_keeps_tail_observation(
     assert_eq!(reason.as_deref(), Some("refund_required"));
 }
 
+/// An upstream order whose request is out and unpaid.
+async fn sent_upstream_order(pool: &PgPool) -> (TestApp, FakePaykit, TestActor, String, Uuid) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let (order_id, invoice_id) = preparing_order(&app, &paykit, &seller, &buyer).await;
+    drain(&app).await;
+    assert_eq!(paykit.invoice(invoice_id).expect("invoice").state, "active");
+    (app, paykit, buyer, order_id, invoice_id)
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn cancel_withdraws_a_sent_request_and_keeps_watching_it(pool: PgPool) {
+    let (app, paykit, buyer, order_id, invoice_id) = sent_upstream_order(&pool).await;
+
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+
+    let withdrawn = calls_to(&paykit, "/marketplace/payment-requests/cancel");
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(withdrawn[0].body["invoice_id"], json!(invoice_id));
+    assert_eq!(
+        paykit.invoice(invoice_id).expect("invoice").state,
+        "canceled"
+    );
+    assert_eq!(
+        facts(&pool, &order_id).await,
+        (
+            "cancelled".to_string(),
+            "expired".to_string(),
+            Some("active".to_string()),
+            Some("pending".to_string())
+        ),
+        "money that crosses the cancel is still found"
+    );
+    app.clock.advance_seconds(60);
+    drain(&app).await;
+    assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+    assert_eq!(
+        calls_to(&paykit, "/marketplace/payment-requests/cancel").len(),
+        1
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn withdrawing_is_retried_until_paykit_answers(pool: PgPool) {
+    let (app, paykit, buyer, order_id, _) = sent_upstream_order(&pool).await;
+    paykit.set_cancel_failure(Some((503, "unavailable")));
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+    assert_eq!(undelivered(&pool, "paykit.void").await, 1);
+
+    // Paykit has seen a payment meanwhile: nothing is left to withdraw, and
+    // the status poll still watches the request.
+    paykit.set_cancel_failure(Some((409, "payment_detected")));
+    app.clock.advance_seconds(60);
+    drain(&app).await;
+    assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+    assert_eq!(facts(&pool, &order_id).await.3.as_deref(), Some("pending"));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn cancel_withdraws_a_request_whose_activation_won_the_race(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let (order_id, invoice_id) = preparing_order(&app, &paykit, &seller, &buyer).await;
+    paykit.set_invoice_state(invoice_id, "active");
+
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+    assert_eq!(
+        paykit.invoice(invoice_id).expect("invoice").state,
+        "canceled"
+    );
+    let (order_state, _, activation, request) = facts(&pool, &order_id).await;
+    assert_eq!(order_state, "cancelled");
+    assert_eq!(activation.as_deref(), Some("active"));
+    assert_eq!(request.as_deref(), Some("pending"));
+}
+
 // Rows 5 and 6 — money observed on the request: the buyer can no longer
 // cancel and the unit stays held.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
