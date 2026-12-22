@@ -28,7 +28,9 @@ use marketplace_service::payments::{
     attempt_reference, PaykitApi, PaykitClient, PaykitDeliveryState, PaykitStatusOutcome,
     PaykitStatusSource, PaymentsRuntime,
 };
-use marketplace_service::workers::{drain_outbox, verify_due_paykit_payments};
+use marketplace_service::workers::{
+    drain_outbox, expire_due_payment_windows, verify_due_paykit_payments,
+};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::future::Future;
@@ -2846,6 +2848,138 @@ async fn a_slow_delivery_report_after_a_refusal_is_dropped(pool: PgPool) {
         view.get("paykit_delivery_state").is_none_or(Value::is_null),
         "{view}"
     );
+}
+
+/// Bitcoin that still arrives on a refused request is found, whatever the
+/// buyer did next.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn late_bitcoin_on_a_refused_request_is_never_lost(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for (round, next, attempt_state, review_reason, payment) in [
+        (
+            0,
+            None,
+            "late_money",
+            None,
+            ("manual_review", Some("late_settlement")),
+        ),
+        (
+            1,
+            Some("paykit"),
+            "late_money",
+            None,
+            ("manual_review", Some("late_settlement")),
+        ),
+        (
+            2,
+            Some("paypal"),
+            "needs_review",
+            Some("other_rail"),
+            ("awaiting_entitlement", None),
+        ),
+    ] {
+        let active = active_order(&f).await;
+        assert_eq!(refuse(&f, &active, at(1)).await, 1, "round {round}");
+        let order_id = active.order.order_id.clone();
+        match next {
+            Some("paykit") => {
+                bind_again(&f, active.order).await;
+            }
+            Some(_) => {
+                bind_paypal_method(&f.app, &f.seller, &f.buyer, &order_id).await;
+            }
+            None => {}
+        }
+        let mut paid = status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: "confirmed",
+                bitcoin: Some(bitcoin_leg(3, true)),
+                usdt: None,
+                paid_asset: Some("BTC"),
+            },
+        );
+        paid["request_state"] = json!("rejected");
+        f.paykit.set_marketplace_status(active.invoice, paid);
+        assert_eq!(poll_now(&f.app, at(20)).await, 1, "round {round}");
+
+        let attempt: (String, Option<String>) = sqlx::query_as(
+            "SELECT state, review_reason FROM paykit_superseded_attempts \
+             WHERE order_id = $1 AND invoice_id = $2",
+        )
+        .bind(uuid(&order_id))
+        .bind(active.invoice)
+        .fetch_one(&pool)
+        .await
+        .expect("the refused request is recorded");
+        assert_eq!(
+            (attempt.0.as_str(), attempt.1.as_deref()),
+            (attempt_state, review_reason),
+            "round {round}"
+        );
+        let (state, amount, currency, exponent, reason) = payment_row(&pool, &order_id).await;
+        assert_eq!(
+            (state.as_str(), reason.as_deref()),
+            payment,
+            "round {round}"
+        );
+        let stored = facts(&pool, &order_id).await;
+        if next == Some("paypal") {
+            assert_eq!(stored.payment_method.as_deref(), Some("paypal"));
+            assert_eq!(
+                (amount, currency.as_str(), exponent),
+                (TOTAL_CENTS as i64, "USD", 2)
+            );
+        } else {
+            assert_eq!(stored.paykit_invoice_id, Some(active.invoice));
+            assert_eq!(stored.bitcoin_quoted_sats, Some(quoted_sats() as i64));
+            assert_eq!(
+                (amount, currency.as_str(), exponent),
+                (quoted_sats() as i64, "SAT", 0)
+            );
+        }
+    }
+}
+
+/// Once money was seen, or the order's time is over, a refusal changes nothing.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_refusal_after_money_was_seen_or_time_ran_out_gives_no_choice_back(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let detected = active_order(&f).await;
+    f.paykit.set_marketplace_status(
+        detected.invoice,
+        status_body(
+            detected.invoice,
+            detected.deadline,
+            StatusSpec {
+                payment_state: "detected",
+                bitcoin: Some(bitcoin_leg(0, true)),
+                usdt: None,
+                paid_asset: None,
+            },
+        ),
+    );
+    assert_eq!(poll_now(&f.app, at(1)).await, 0);
+    let order_id = &detected.order.order_id;
+    let before = facts(&pool, order_id).await;
+    assert_eq!(before.paykit_request_state.as_deref(), Some("detected"));
+    assert_eq!(refuse(&f, &detected, at(2)).await, 0);
+    let after = facts(&pool, order_id).await;
+    assert_eq!(after.payment_method.as_deref(), Some("paykit"));
+    assert_eq!(after.paykit_request_state.as_deref(), Some("detected"));
+    assert_eq!(after.revision, before.revision);
+
+    let over = active_order(&f).await;
+    let order_id = &over.order.order_id;
+    let hold = hold_expires_at(&pool, order_id).await.expect("a hold");
+    assert_eq!(refuse(&f, &over, hold).await, 0);
+    let stored = facts(&pool, order_id).await;
+    assert_eq!(stored.payment_method.as_deref(), Some("paykit"));
+    expire_due_payment_windows(&f.app.state, hold)
+        .await
+        .expect("expiry runs");
+    assert_eq!(facts(&pool, order_id).await.state, "cancelled");
 }
 
 /// A status body captured from paykit-server. Only what the capture itself
