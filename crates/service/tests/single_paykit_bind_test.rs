@@ -22,11 +22,13 @@ use common::*;
 use marketplace_service::bitcoin_review::{watch_manual_reviews, MANUAL_REVIEW_INACTIVITY_DAYS};
 use marketplace_service::clock::Clock;
 use marketplace_service::config::{Config, PaymentConfirmation};
+use marketplace_service::locks::LocksRuntime;
 use marketplace_service::payment_attempt::{MarketplaceAssets, MarketplaceContract};
 use marketplace_service::payments::{attempt_reference, PaykitApi};
 use marketplace_service::workers::drain_outbox;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::sync::Arc;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -2323,6 +2325,158 @@ async fn bitcoin_on_a_released_paykit_attempt_takes_the_late_money_path(pool: Pg
     let view = read_order(&f, &f.buyer.token, &order_id).await;
     assert_eq!(view["accepted_assets"], json!(["BTC"]));
     assert_eq!(view["payment_amounts"], json!({ "BTC": quoted_sats() }));
+}
+
+// ---------------------------------------------------------------------------
+// A request refused before anything was paid
+// ---------------------------------------------------------------------------
+
+/// The buyer refuses the order's request in their wallet, and the poll at
+/// `now` learns it. Returns what the poll applied.
+async fn refuse(f: &Fixture, active: &Active, now: DateTime<Utc>) -> u64 {
+    let mut status = nothing_observed(active.invoice, active.deadline);
+    status["request_state"] = json!("rejected");
+    f.paykit.set_marketplace_status(active.invoice, status);
+    poll_now(&f.app, now).await
+}
+
+/// Binds the order through `paykit` again and activates the new request.
+async fn bind_again(f: &Fixture, order: PendingOrder) -> Active {
+    let (status, body) = bind(f, &order.order_id, "paykit").await;
+    assert_eq!(status, StatusCode::OK, "the new request: {body}");
+    drain(f).await;
+    let stored = facts(&f.app.pool, &order.order_id).await;
+    assert_eq!(stored.paykit_request_state.as_deref(), Some("pending"));
+    Active {
+        invoice: stored.paykit_invoice_id.expect("invoice pinned"),
+        deadline: stored.paykit_expires_at.expect("deadline pinned"),
+        order,
+    }
+}
+
+/// The order's columns that describe one Paykit request and still have a value.
+async fn request_columns(pool: &PgPool, order_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT c.key FROM orders o, jsonb_each(to_jsonb(o)) c WHERE o.id = $1 \
+         AND c.value <> 'null'::jsonb \
+         AND (c.key LIKE 'paykit\\_%' OR c.key LIKE 'bitcoin\\_quote%' \
+              OR c.key LIKE 'usd\\_conversion%') \
+         AND c.key NOT IN ('paykit_bind_attempt', 'paykit_last_checked_at') ORDER BY c.key",
+    )
+    .bind(uuid(order_id))
+    .fetch_all(pool)
+    .await
+    .expect("order columns")
+}
+
+/// The next payment starts from the listing's price: nothing of the released
+/// request is left on the order or its payment, however it was released and
+/// whatever it was priced in.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_released_request_leaves_the_order_at_its_listing_price(pool: PgPool) {
+    let usdt_only = || Setup {
+        receivable: &["USDT"],
+        ..Setup::both()
+    };
+    let bitcoin_only = || Setup {
+        multi_asset: false,
+        usdt_flag: false,
+        usdt_listed: false,
+        ..Setup::both()
+    };
+    for (round, (setup, refused)) in [
+        (Setup::both(), true),
+        (Setup::both(), false),
+        (usdt_only(), true),
+        (bitcoin_only(), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = fixture(pool.clone(), setup).await;
+        let order_id = if refused {
+            let active = active_order(&f).await;
+            assert_eq!(refuse(&f, &active, at(1)).await, 1, "round {round}");
+            active.order.order_id
+        } else {
+            let order = checkout_usd(&f).await;
+            let (status, body) = bind(&f, &order.order_id, "paykit").await;
+            assert_eq!(status, StatusCode::OK, "round {round}: {body}");
+            f.paykit.fail_commands_with(409, "invoice_finalized");
+            drain(&f).await;
+            f.paykit.clear_command_failure();
+            order.order_id
+        };
+        assert_eq!(
+            payment_row(&pool, &order_id).await,
+            (
+                "awaiting_entitlement".to_string(),
+                TOTAL_CENTS as i64,
+                "USD".to_string(),
+                2,
+                None
+            ),
+            "round {round}"
+        );
+        assert_eq!(
+            request_columns(&pool, &order_id).await,
+            ["paykit_activation_state"],
+            "round {round}"
+        );
+
+        let total = bind_paypal_method(&f.app, &f.seller, &f.buyer, &order_id).await;
+        assert_eq!(
+            post_completed_ipn(&f.app, &order_id, &format!("TXN-REFUSED-{round}"), total).await,
+            StatusCode::OK
+        );
+        let receipt: (i64, String, i32) = sqlx::query_as(
+            "SELECT total_minor, currency, exponent FROM receipts WHERE order_id = $1",
+        )
+        .bind(uuid(&order_id))
+        .fetch_one(&pool)
+        .await
+        .expect("the PayPal payment's receipt");
+        assert_eq!(
+            receipt,
+            (TOTAL_CENTS as i64, "USD".to_string(), 2),
+            "round {round}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn locks_accepts_an_order_whose_request_was_refused(pool: PgPool) {
+    let mut f = fixture(
+        pool.clone(),
+        Setup {
+            usd_listing: false,
+            ..Setup::both()
+        },
+    )
+    .await;
+    f.app.state = f
+        .app
+        .state
+        .clone()
+        .with_locks(Some(Arc::new(LocksRuntime {
+            keys: test_locks_keys(),
+            client: Arc::new(FakeLocksClient::default()),
+        })))
+        .with_homeserver(Some(test_locks_homeserver()));
+    f.app.router = marketplace_service::http::build_router(f.app.state.clone());
+    let order = create_pending_locks_order(&f.app, &f.seller, &f.buyer).await;
+    let active = bind_again(&f, order).await;
+    assert_eq!(refuse(&f, &active, at(1)).await, 1);
+
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM payments WHERE order_id = $1")
+        .bind(uuid(&active.order.order_id))
+        .fetch_one(&pool)
+        .await
+        .expect("payment row");
+    let mut command = prepare_locks_command(&active.order.payment_id, 1);
+    command["expected_revision"] = json!(revision);
+    let (status, body) = execute(&f.app, &f.buyer.token, &command).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// A status body captured from paykit-server. Only what the capture itself

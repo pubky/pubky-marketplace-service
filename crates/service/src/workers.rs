@@ -969,7 +969,7 @@ async fn void_prepare_effects(
         tx.commit().await?;
         return Ok(());
     }
-    crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
+    crate::paykit_attempts::release_attempt(&mut tx, &order, now).await?;
     if order.stock_held {
         if let Err(failure) = crate::handlers::holds::release_lines(
             &mut tx,
@@ -1002,23 +1002,20 @@ async fn void_prepare_effects(
     Ok(())
 }
 
-/// The payment half of releasing an unpaid bind: the payment row starts
-/// clean and the buyer is told to choose again. The caller has cleared the
-/// order's payment method at `revision`.
+/// The payment half of releasing an unpaid bind: the payment has no rail
+/// again and the buyer is told to choose. The caller has released the attempt
+/// and cleared the order's payment method at `revision`.
 async fn reopen_payment_choice(
     tx: &mut Transaction<'_, Postgres>,
     order: &crate::model::OrderRow,
     revision: i64,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    // The payment row returns to its pre-bind state (sandbox adapter,
-    // listing-price amount), so a fresh bind starts clean.
     sqlx::query(
         "UPDATE payments SET revision = revision + 1, adapter = 'sandbox', \
-         amount_minor = $2, updated_at = $3 WHERE id = $1",
+         updated_at = $2 WHERE id = $1",
     )
     .bind(order.payment_id)
-    .bind(order.total_minor)
     .bind(now)
     .execute(&mut **tx)
     .await?;
@@ -1067,10 +1064,10 @@ async fn release_refused_request(
         tx.rollback().await?;
         return Ok(false);
     }
-    crate::paykit_attempts::record_released_attempt(&mut tx, order.id, now).await?;
+    crate::paykit_attempts::release_attempt(&mut tx, &order, now).await?;
     let (revision,): (i64,) = sqlx::query_as(
         "UPDATE orders SET revision = revision + 1, paykit_activation_state = 'voided', \
-         paykit_request_state = NULL, paykit_delivery_state = NULL, payment_method = NULL, \
+         paykit_request_state = NULL, payment_method = NULL, \
          updated_at = $2 WHERE id = $1 RETURNING revision",
     )
     .bind(order.id)

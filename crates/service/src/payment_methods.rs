@@ -2532,13 +2532,10 @@ async fn bind_payment_method_inner(
         None
     };
 
-    // Pins still on an unbound order belong to a released attempt; they are
-    // recorded (idempotently) before this bind overwrites them, so that
-    // attempt stays polled.
+    // A request still on an unbound order was released before releasing took
+    // it off the order.
     if order.paykit_invoice_id.is_some() {
-        if let Err(error) =
-            crate::paykit_attempts::record_released_attempt(&mut tx, order.id, now).await
-        {
+        if let Err(error) = crate::paykit_attempts::release_attempt(&mut tx, &order, now).await {
             return internal("released paykit attempt record", &error);
         }
     }
