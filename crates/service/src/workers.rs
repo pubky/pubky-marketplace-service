@@ -2650,6 +2650,29 @@ impl<'a> Settlement<'a> {
     }
 }
 
+/// The most confirmations a payment shows. Clients read 0 to 6 and refuse a
+/// payment with more, which a USDT transfer passes within seconds.
+const MAX_SHOWN_CONFIRMATIONS: u32 = 6;
+
+/// Shows both participants the confirmations Paykit reported for the money
+/// it saw. The caller holds the payment row lock.
+pub(crate) async fn record_confirmations(
+    tx: &mut Transaction<'_, Postgres>,
+    payment_id: Uuid,
+    observation: &crate::payments::PaykitObservation,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    if let Some(confirmations) = observation.confirmations {
+        sqlx::query("UPDATE payments SET confirmations = $2, updated_at = $3 WHERE id = $1")
+            .bind(payment_id)
+            .bind(i64::from(confirmations.min(MAX_SHOWN_CONFIRMATIONS)))
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Records the rail that paid an order bound through `paykit`: the S1 asset
 /// terms (`payment_asset`, network, amount, exponent, basis), the payment
 /// row retyped to that asset, and, for USDT, the finality of the transfer.
@@ -2878,6 +2901,7 @@ async fn apply_confirmed_paykit_payment(
     // routed to review) carries the paid asset and amount, and a refund
     // follows the rail that was paid.
     record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?;
+    record_confirmations(&mut tx, payment.id, observation, now).await?;
     // Materialize any overdue auction hold (already swept, expired-but-unswept,
     // or crossing `expires_at` under `reservations FOR UPDATE`) BEFORE checking
     // `amount_matched` so swept and unswept expired reservations behave
@@ -3311,6 +3335,7 @@ async fn apply_confirmed_paykit_payment(
             }
             let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
             record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?;
+            record_confirmations(&mut tx, payment.id, observation, fallback_now).await?;
             let lapsed_auction_hold = if payment.state == "awaiting_entitlement" {
                 Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
                     &mut tx,
@@ -3676,6 +3701,7 @@ async fn apply_shared_manual_observation(
         // confirmation, a review and a refund all follow it, and a USDT
         // transfer's finality keeps being tracked while the seller decides.
         record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?;
+        record_confirmations(&mut tx, row.payment_id, observation, now).await?;
         // The seller is the only exit to `paid`: tell them the payment was
         // seen and that it waits for their confirmation.
         let event_id = crate::executor::insert_event(
@@ -3761,14 +3787,7 @@ async fn refresh_seller_confirmation_facts(
     if refreshed.rows_affected() != 1 {
         return Ok(false);
     }
-    if let Some(confirmations) = observation.confirmations {
-        sqlx::query("UPDATE payments SET confirmations = $2, updated_at = $3 WHERE id = $1")
-            .bind(row.payment_id)
-            .bind(i32::try_from(confirmations).unwrap_or(i32::MAX))
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
-    }
+    record_confirmations(tx, row.payment_id, observation, now).await?;
     Ok(true)
 }
 
