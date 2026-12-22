@@ -5,7 +5,7 @@
 //! these with the exponent this registry assigns; anything else is refused
 //! with [`REASON_CURRENCY_UNSUPPORTED`] or [`REASON_CURRENCY_EXPONENT`].
 //!
-//! The Blocktank rate feed (`https://api1.blocktank.to/api/fx/rates/btc`)
+//! The Blocktank rate feed (`https://rates.bitkit.to/api/fx/rates/btc`)
 //! carries one `BTC<CCY>` ticker per fiat currency; [`Currency::feed_symbol`]
 //! names it.
 

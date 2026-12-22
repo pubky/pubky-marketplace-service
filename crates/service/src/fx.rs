@@ -44,7 +44,7 @@ pub const ENV_FX_FEED_URL: &str = "FX_FEED_URL";
 pub const ENV_FX_FEED_PROVIDER: &str = "FX_FEED_PROVIDER";
 
 pub const FX_SOURCE: &str = "blocktank";
-pub const FX_URL: &str = "https://api1.blocktank.to/api/fx/rates/btc";
+pub const FX_URL: &str = "https://rates.bitkit.to/api/fx/rates/btc";
 pub const KRAKEN_FX_URL: &str = "https://api.kraken.com/0/public/Trades";
 pub const COINBASE_FX_URL: &str = "https://api.coinbase.com/v2/exchange-rates?currency=BTC";
 pub const MEMPOOL_FX_URL: &str = "https://mempool.space/api/v1/prices";
@@ -1380,7 +1380,7 @@ fn normalized_host(url: &Url) -> Option<String> {
 }
 
 fn is_official_blocktank_host(url: &Url) -> bool {
-    normalized_host(url).as_deref() == Some("api1.blocktank.to")
+    normalized_host(url).as_deref() == Some("rates.bitkit.to")
 }
 
 fn is_official_coinbase_host(url: &Url) -> bool {
@@ -4086,9 +4086,9 @@ mod tests {
             assert_eq!(resolved.supported_currencies(), expected_fiat);
         }
         for bad_provider_url in [
-            "https://api1.blocktank.to/api/fx/rates/btc?cache=1",
-            "https://api1.blocktank.to/api/fx/rates/not-btc",
-            "https://api1.blocktank.to/not-an-rates-endpoint",
+            "https://rates.bitkit.to/api/fx/rates/btc?cache=1",
+            "https://rates.bitkit.to/api/fx/rates/not-btc",
+            "https://rates.bitkit.to/not-an-rates-endpoint",
             "https://mempool.space/api/v1/prices?foo=bar",
             "https://mempool.space/api/v1/not-prices",
             "https://mempool.space/not-the-prices-endpoint",
