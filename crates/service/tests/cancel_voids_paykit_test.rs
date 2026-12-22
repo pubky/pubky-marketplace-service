@@ -444,6 +444,18 @@ async fn withdrawing_is_retried_until_paykit_answers(pool: PgPool) {
     drain(&app).await;
     assert_eq!(undelivered(&pool, "paykit.void").await, 1);
 
+    // Paying the canceled order again starts no second request.
+    send(
+        app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{order_id}/payment-method"),
+        Some(&buyer.token),
+        &json!({ "method": "bitcoin" }),
+    )
+    .await;
+    assert_eq!(facts(&pool, &order_id).await.0, "cancelled");
+    assert_eq!(calls_to(&paykit, "/prepare").len(), 1);
+
     // Paykit has seen a payment meanwhile: nothing is left to withdraw, and
     // the status poll still watches the request.
     paykit.set_cancel_failure(Some((409, "payment_detected")));
@@ -526,6 +538,52 @@ async fn a_payment_that_follows_the_withdrawal_waits_for_the_seller(pool: PgPool
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_payment_paykit_saw_before_the_withdrawal_waits_for_the_seller(pool: PgPool) {
     payment_on_its_way_at_the_cancel(pool, Some((409, "payment_detected")), "accepted").await;
+}
+
+/// The activation never reached Paykit: the void ends the request, also when
+/// Paykit first takes it for active, and no activation follows.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn cancel_voids_a_request_that_was_never_activated(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    for taken_for_active in [false, true] {
+        let seller = new_actor(&app).await;
+        let buyer = new_actor(&app).await;
+        let (order_id, invoice_id) = preparing_order(&app, &paykit, &seller, &buyer).await;
+        let (status, body) = cancel(&app, &buyer, &order_id).await;
+        assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+
+        if taken_for_active {
+            paykit.set_invoice_state(invoice_id, "active");
+            paykit.set_cancel_failure(Some((409, "invoice_not_activated")));
+            drain(&app).await;
+            assert_eq!(undelivered(&pool, "paykit.void").await, 1);
+            paykit.set_invoice_state(invoice_id, "prepared");
+            app.clock.advance_seconds(60);
+        }
+        drain(&app).await;
+        assert_eq!(paykit.invoice(invoice_id).expect("invoice").state, "voided");
+        assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+
+        // A stale copy of the activate row is refused.
+        sqlx::query(
+            "UPDATE outbox SET delivered_at = NULL, lease_until = NULL \
+             WHERE kind = 'paykit.activate'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark reset");
+        drain(&app).await;
+        assert!(calls_to(&paykit, "/activate").is_empty());
+        assert_eq!(
+            facts(&pool, &order_id).await,
+            (
+                "cancelled".to_string(),
+                "expired".to_string(),
+                Some("voided".to_string()),
+                None
+            )
+        );
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

@@ -3860,10 +3860,11 @@ async fn serve_upstream_command(
                     &code,
                 );
             }
-            if !matches!(invoice.state.as_str(), "active" | "canceled") {
-                return paykit_error(StatusCode::CONFLICT, "lifecycle_terminal");
+            match invoice.state.as_str() {
+                "active" | "canceled" => invoice.state = "canceled".into(),
+                "prepared" => return paykit_error(StatusCode::CONFLICT, "invoice_not_activated"),
+                _ => return paykit_error(StatusCode::CONFLICT, "lifecycle_terminal"),
             }
-            invoice.state = "canceled".into();
             (
                 StatusCode::OK,
                 axum::Json(json!({

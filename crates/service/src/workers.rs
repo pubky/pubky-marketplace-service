@@ -1632,6 +1632,13 @@ async fn deliver_paykit_void(
                             );
                             return Ok(false);
                         }
+                        // Only prepared after all: the row stays open, and
+                        // its next try voids the invoice.
+                        Err(PaykitCommandError::UnexpectedRejection(code))
+                            if code == "invoice_not_activated" =>
+                        {
+                            return Ok(false);
+                        }
                         Err(refusal) => {
                             tracing::warn!(
                                 row_id = row.id,

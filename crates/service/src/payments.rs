@@ -1910,7 +1910,8 @@ impl PaykitClient {
     /// Withdraws a request that is already out and unpaid, idempotently. The
     /// server keeps watching its address, so money that crosses the cancel is
     /// still reported. Once it has seen a payment it refuses with
-    /// `payment_detected`.
+    /// `payment_detected`, and a request that is only prepared with
+    /// `invoice_not_activated`: that one is voided.
     pub async fn cancel_payment_request(
         &self,
         creator: &str,

@@ -20,8 +20,8 @@ use ed25519_dalek::{Signer, SigningKey, Verifier};
 use marketplace_service::clock::Clock;
 use marketplace_service::paykit_attempts::{resolve_needs_review, ReviewOutcome};
 use marketplace_service::payments::{
-    paykit_signature_preimage, PaykitApi, PaykitClient, PaykitLifecycleTarget, PaykitPrepared,
-    PaykitRequestError, PaykitStatusOutcome,
+    paykit_signature_preimage, upstream_attempt_reference, upstream_operation_id, PaykitApi,
+    PaykitClient, PaykitLifecycleTarget, PaykitPrepared, PaykitRequestError, PaykitStatusOutcome,
 };
 use marketplace_service::resolve_delivery::deliver_due_resolve_rows;
 use marketplace_service::workers::{drain_outbox, expire_due_payment_windows};
@@ -1470,6 +1470,25 @@ async fn upstream_refused_request_gives_the_buyer_the_choice_back(pool: PgPool) 
                     true
                 )
             );
+            // Nothing goes out again under the canceled request's reference.
+            let prepared: Vec<_> = paykit
+                .calls()
+                .into_iter()
+                .filter(|call| call.path == "/marketplace/payment-requests/prepare")
+                .map(|call| {
+                    (
+                        call.body["reference"].clone(),
+                        call.body["operation_id"].clone(),
+                    )
+                })
+                .collect();
+            let attempt = |number| {
+                let reference = upstream_attempt_reference(order_id, number);
+                let operation_id = upstream_operation_id(&reference, number);
+                (json!(reference), json!(operation_id))
+            };
+            assert_eq!(prepared, [attempt(1), attempt(2)]);
+            assert_ne!(prepared[0].0, prepared[1].0);
         } else {
             expire_due_payment_windows(&app.state, hold)
                 .await
