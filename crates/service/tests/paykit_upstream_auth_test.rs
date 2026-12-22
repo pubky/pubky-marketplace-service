@@ -2117,8 +2117,7 @@ async fn upstream_auction_order_without_a_bind_cancels_once_the_reservation_laps
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn upstream_auction_payment_window_is_capped_at_reservation_expiry(pool: PgPool) {
     use marketplace_service::payment_methods::{
-        AUCTION_ACTIVATION_SLACK_SECONDS, AUCTION_MIN_PAYMENT_WINDOW_SECONDS,
-        UPSTREAM_HOLD_CLOCK_SKEW_SECONDS,
+        ACTIVATION_SLACK_SECONDS, MIN_PAYMENT_WINDOW_SECONDS, UPSTREAM_HOLD_CLOCK_SKEW_SECONDS,
     };
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
     let seller = new_actor(&app).await;
@@ -2160,9 +2159,9 @@ async fn upstream_auction_payment_window_is_capped_at_reservation_expiry(pool: P
     // Less than the minimum useful window left: refused before any prepare.
     set_reservation_expiry(
         now + chrono::Duration::seconds(
-            AUCTION_MIN_PAYMENT_WINDOW_SECONDS
+            MIN_PAYMENT_WINDOW_SECONDS
                 + 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
-                + AUCTION_ACTIVATION_SLACK_SECONDS
+                + ACTIVATION_SLACK_SECONDS
                 - 1,
         ),
     )
@@ -2182,8 +2181,7 @@ async fn upstream_auction_payment_window_is_capped_at_reservation_expiry(pool: P
     // skew margins before the reservation, less the activation slack.
     let reservation_expires_at = now + chrono::Duration::seconds(1_200);
     set_reservation_expiry(reservation_expires_at).await;
-    let expected_window =
-        1_200 - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS - AUCTION_ACTIVATION_SLACK_SECONDS;
+    let expected_window = 1_200 - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS - ACTIVATION_SLACK_SECONDS;
     assert!(expected_window < app.state.config.bitcoin_payment_window_seconds);
     let (status, body) = bind().await;
     assert_eq!(status, StatusCode::OK, "capped bind: {body}");
@@ -2240,7 +2238,7 @@ async fn upstream_auction_payment_window_is_capped_at_reservation_expiry(pool: P
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn upstream_auction_activation_past_slack_voids_and_rebinds_with_less_time(pool: PgPool) {
     use marketplace_service::payment_methods::{
-        AUCTION_ACTIVATION_SLACK_SECONDS, UPSTREAM_HOLD_CLOCK_SKEW_SECONDS,
+        ACTIVATION_SLACK_SECONDS, UPSTREAM_HOLD_CLOCK_SKEW_SECONDS,
     };
     // A prepare TTL that outlasts the late drain below, so only the
     // reservation bound can refuse it; the accepted maximum matches it.
@@ -2282,7 +2280,7 @@ async fn upstream_auction_activation_past_slack_voids_and_rebinds_with_less_time
     let expected_window = |bind_at: chrono::DateTime<chrono::Utc>| {
         (reservation_expires_at - bind_at).num_seconds()
             - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
-            - AUCTION_ACTIVATION_SLACK_SECONDS
+            - ACTIVATION_SLACK_SECONDS
     };
 
     let first_bind_at = app.clock.now();
@@ -2303,7 +2301,7 @@ async fn upstream_auction_activation_past_slack_voids_and_rebinds_with_less_time
         .payments
         .as_ref()
         .and_then(|payments| payments.paykit.as_ref());
-    let late = first_bind_at + chrono::Duration::seconds(AUCTION_ACTIVATION_SLACK_SECONDS + 1);
+    let late = first_bind_at + chrono::Duration::seconds(ACTIVATION_SLACK_SECONDS + 1);
     drain_outbox(&pool, client, late, 30).await.unwrap();
     assert!(
         paykit
@@ -2354,7 +2352,7 @@ async fn upstream_auction_activation_past_slack_voids_and_rebinds_with_less_time
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn upstream_auction_activation_retry_within_slack_activates(pool: PgPool) {
     use marketplace_service::payment_methods::{
-        AUCTION_ACTIVATION_SLACK_SECONDS, UPSTREAM_HOLD_CLOCK_SKEW_SECONDS,
+        ACTIVATION_SLACK_SECONDS, UPSTREAM_HOLD_CLOCK_SKEW_SECONDS,
     };
     // A prepare TTL that outlasts the retry below, so only the
     // reservation bound can refuse it; the accepted maximum matches it.
@@ -2406,7 +2404,7 @@ async fn upstream_auction_activation_retry_within_slack_activates(pool: PgPool) 
     assert_ne!(activation.as_deref(), Some("voided"));
 
     // The retry lands on the last second of the slack: it activates.
-    let retry_at = first_bind_at + chrono::Duration::seconds(AUCTION_ACTIVATION_SLACK_SECONDS);
+    let retry_at = first_bind_at + chrono::Duration::seconds(ACTIVATION_SLACK_SECONDS);
     drain_outbox(&pool, client, retry_at, 30).await.unwrap();
     assert_eq!(activates(), 2, "the retry reached Paykit");
     let (activation, method): (Option<String>, Option<String>) =
