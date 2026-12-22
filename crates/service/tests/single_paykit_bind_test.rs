@@ -2602,6 +2602,61 @@ fn prepare_calls(paykit: &FakePaykit) -> usize {
         .count()
 }
 
+/// paykit-server activates one invoice per payment reference of a seller
+/// (`reference_in_use`), so every try of an order asks with its own: after an
+/// activation it refused, a prepare that failed and a request the buyer
+/// refused.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn every_try_of_an_order_has_its_own_payment_reference(pool: PgPool) {
+    for method in ["paykit", "bitcoin"] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let order = checkout_usd(&f).await;
+        let id = order.order_id.clone();
+        f.paykit.fail_commands_with(409, "reference_in_use");
+        let (status, body) = bind(&f, &id, method).await;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        drain(&f).await;
+        f.paykit.clear_command_failure();
+        assert_eq!(facts(&pool, &id).await.payment_method, None, "{method}");
+
+        f.paykit.fail_creation_with_status(503, "unavailable");
+        let (status, body) = bind(&f, &id, method).await;
+        assert_ne!(status, StatusCode::OK, "{method}: {body}");
+        f.paykit.clear_creation_failure();
+
+        let (status, body) = bind(&f, &id, method).await;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        drain(&f).await;
+        let stored = facts(&pool, &id).await;
+        let active = Active {
+            order,
+            invoice: stored.paykit_invoice_id.expect("invoice pinned"),
+            deadline: stored.paykit_expires_at.expect("deadline pinned"),
+        };
+        assert_eq!(refuse(&f, &active, at(1)).await, 1, "{method}");
+        let (status, body) = bind(&f, &id, method).await;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+
+        let sent: Vec<Uuid> = f
+            .paykit
+            .calls()
+            .iter()
+            .filter(|call| call.path == "/marketplace/payment-requests/prepare")
+            .map(|call| uuid(call.body["reference"].as_str().expect("a reference")))
+            .collect();
+        assert_eq!(sent.len(), 4, "{method}");
+        let own: std::collections::HashSet<_> = sent.iter().collect();
+        assert_eq!(own.len(), sent.len(), "{method}: {sent:?}");
+        let stored: Option<Uuid> =
+            sqlx::query_scalar("SELECT paykit_payment_reference FROM orders WHERE id = $1")
+                .bind(uuid(&id))
+                .fetch_one(&pool)
+                .await
+                .expect("order row");
+        assert_eq!(stored.as_ref(), sent.last(), "{method}");
+    }
+}
+
 /// Refusing and choosing again never holds the item longer than the first
 /// request did.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
