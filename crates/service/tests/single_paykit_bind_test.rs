@@ -24,11 +24,16 @@ use marketplace_service::clock::Clock;
 use marketplace_service::config::{Config, PaymentConfirmation};
 use marketplace_service::locks::LocksRuntime;
 use marketplace_service::payment_attempt::{MarketplaceAssets, MarketplaceContract};
-use marketplace_service::payments::{attempt_reference, PaykitApi};
-use marketplace_service::workers::drain_outbox;
+use marketplace_service::payments::{
+    attempt_reference, PaykitApi, PaykitClient, PaykitDeliveryState, PaykitStatusOutcome,
+    PaykitStatusSource, PaymentsRuntime,
+};
+use marketplace_service::workers::{drain_outbox, verify_due_paykit_payments};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -2477,6 +2482,240 @@ async fn locks_accepts_an_order_whose_request_was_refused(pool: PgPool) {
     command["expected_revision"] = json!(revision);
     let (status, body) = execute(&f.app, &f.buyer.token, &command).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+type Report = (PaykitStatusOutcome, Option<PaykitDeliveryState>);
+
+/// A status route that takes its time over one request: it says when it was
+/// asked and answers when told to. Every other request answers at once.
+struct SlowStatus {
+    payments: Arc<PaymentsRuntime>,
+    slow: Uuid,
+    report: Mutex<Option<Report>>,
+    asked: Arc<Notify>,
+    answer: Arc<Notify>,
+}
+
+impl SlowStatus {
+    fn paykit(&self) -> &PaykitClient {
+        self.payments.paykit.as_ref().expect("client")
+    }
+}
+
+impl PaykitStatusSource for SlowStatus {
+    fn status<'a>(
+        &'a self,
+        _seller_pubky: &'a str,
+        _reference: &'a str,
+    ) -> Pin<Box<dyn Future<Output = PaykitStatusOutcome> + Send + 'a>> {
+        unreachable!("upstream requests are polled by invoice")
+    }
+
+    fn status_for<'a>(
+        &'a self,
+        seller_pubky: &'a str,
+        reference: &'a str,
+        api: PaykitApi,
+        invoice_id: Uuid,
+        expected_deadline: Option<DateTime<Utc>>,
+    ) -> Pin<Box<dyn Future<Output = Report> + Send + 'a>> {
+        Box::pin(async move {
+            let report = if invoice_id == self.slow {
+                self.report.lock().expect("report lock").take()
+            } else {
+                None
+            };
+            match report {
+                Some(report) => {
+                    self.asked.notify_one();
+                    self.answer.notified().await;
+                    report
+                }
+                None => {
+                    self.paykit()
+                        .status_for(seller_pubky, reference, api, invoice_id, expected_deadline)
+                        .await
+                }
+            }
+        })
+    }
+}
+
+/// A report on a request that was refused while the poll was on its way
+/// changes nothing on the request that replaced it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_report_on_a_refused_request_leaves_the_new_one_alone(pool: PgPool) {
+    let confirmed = |bitcoin, usdt, paid_asset| StatusSpec {
+        payment_state: "confirmed",
+        bitcoin,
+        usdt,
+        paid_asset,
+    };
+    for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
+        let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+        for (name, spec) in [
+            (
+                "bitcoin detected",
+                Some(StatusSpec {
+                    payment_state: "detected",
+                    bitcoin: Some(bitcoin_leg(0, true)),
+                    usdt: None,
+                    paid_asset: None,
+                }),
+            ),
+            (
+                "bitcoin confirmed",
+                Some(confirmed(Some(bitcoin_leg(3, true)), None, Some("BTC"))),
+            ),
+            (
+                "another bitcoin amount",
+                Some(confirmed(Some(bitcoin_leg(3, false)), None, None)),
+            ),
+            (
+                "usdt detected",
+                Some(StatusSpec {
+                    payment_state: "detected",
+                    bitcoin: None,
+                    usdt: Some(usdt_leg(0, true, true, false)),
+                    paid_asset: None,
+                }),
+            ),
+            (
+                "usdt confirmed",
+                Some(confirmed(
+                    None,
+                    Some(usdt_leg(1, true, true, false)),
+                    Some("USDT"),
+                )),
+            ),
+            (
+                "both rails",
+                Some(confirmed(
+                    Some(bitcoin_leg(3, true)),
+                    Some(usdt_leg(1, true, true, false)),
+                    Some("BTC"),
+                )),
+            ),
+            ("a broken request", None),
+        ] {
+            let case = format!("{name}, confirmed by {}", confirmation.as_str());
+            let first = active_order(&f).await;
+            let payments = f.app.state.payments.clone().expect("payments runtime");
+            let report = match spec {
+                None => (
+                    PaykitStatusOutcome::ManualReview {
+                        reason: "recovery_required".to_string(),
+                        observation: None,
+                    },
+                    Some(PaykitDeliveryState::Delivered),
+                ),
+                Some(spec) => {
+                    f.paykit.set_marketplace_status(
+                        first.invoice,
+                        status_body(first.invoice, first.deadline, spec),
+                    );
+                    payments
+                        .paykit
+                        .as_ref()
+                        .expect("client")
+                        .status_for(
+                            &f.seller.pubky,
+                            "",
+                            PaykitApi::Upstream,
+                            first.invoice,
+                            Some(first.deadline),
+                        )
+                        .await
+                }
+            };
+            assert_ne!(report.0, PaykitStatusOutcome::Unavailable, "{case}");
+            let source = SlowStatus {
+                payments,
+                slow: first.invoice,
+                report: Mutex::new(Some(report)),
+                asked: Arc::new(Notify::new()),
+                answer: Arc::new(Notify::new()),
+            };
+            let (asked, answer) = (source.asked.clone(), source.answer.clone());
+            let slow_poll = verify_due_paykit_payments(&f.app.state, &source, at(1));
+            let meanwhile = async {
+                asked.notified().await;
+                assert_eq!(refuse(&f, &first, at(2)).await, 1, "{case}");
+                let second = bind_again(&f, first.order).await;
+                answer.notify_one();
+                second
+            };
+            let (applied, second) = tokio::join!(slow_poll, meanwhile);
+            assert_eq!(applied.expect("the slow poll runs"), 0, "{case}");
+
+            let order_id = &second.order.order_id;
+            let stored = facts(&pool, order_id).await;
+            assert_eq!(stored.state, "pending_payment", "{case}");
+            assert_eq!(
+                stored.paykit_request_state.as_deref(),
+                Some("pending"),
+                "{case}"
+            );
+            assert_eq!(stored.paykit_invoice_id, Some(second.invoice), "{case}");
+            assert_eq!(stored.payment_asset, None, "{case}");
+            assert_eq!(
+                payment_row(&pool, order_id).await,
+                (
+                    "awaiting_entitlement".to_string(),
+                    quoted_sats() as i64,
+                    "SAT".to_string(),
+                    0,
+                    None
+                ),
+                "{case}"
+            );
+            let seen: (Option<Value>, Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT paykit_observation, paykit_observed_sats, paykit_delivery_state \
+                 FROM orders WHERE id = $1",
+            )
+            .bind(uuid(order_id))
+            .fetch_one(&pool)
+            .await
+            .expect("order row");
+            assert_eq!(seen, (None, None, None), "{case}");
+            // The new request still answers for itself.
+            assert_eq!(refuse(&f, &second, at(4)).await, 1, "{case}");
+        }
+    }
+}
+
+/// The same late report after a refusal without a new choice.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_delivery_report_after_a_refusal_is_dropped(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = active_order(&f).await;
+    let source = SlowStatus {
+        payments: f.app.state.payments.clone().expect("payments runtime"),
+        slow: first.invoice,
+        report: Mutex::new(Some((
+            PaykitStatusOutcome::ActiveUndetected {
+                payment_deadline: first.deadline,
+            },
+            Some(PaykitDeliveryState::Delivered),
+        ))),
+        asked: Arc::new(Notify::new()),
+        answer: Arc::new(Notify::new()),
+    };
+    let (asked, answer) = (source.asked.clone(), source.answer.clone());
+    let slow_poll = verify_due_paykit_payments(&f.app.state, &source, at(1));
+    let meanwhile = async {
+        asked.notified().await;
+        assert_eq!(refuse(&f, &first, at(2)).await, 1);
+        answer.notify_one();
+    };
+    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
+    assert_eq!(applied.expect("the slow poll runs"), 0);
+    let view = read_order(&f, &f.buyer.token, &first.order.order_id).await;
+    assert_eq!(view["payment_method"], Value::Null, "{view}");
+    assert!(
+        view.get("paykit_delivery_state").is_none_or(Value::is_null),
+        "{view}"
+    );
 }
 
 /// A status body captured from paykit-server. Only what the capture itself
