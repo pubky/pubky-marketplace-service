@@ -14,9 +14,8 @@
 //!   any idempotency lookup — attests the payment. The audit facts
 //!   (`confirmed_txid`, `confirmed_amount_sats`, the frozen observation)
 //!   derive from the stored Paykit observation, never the body;
-//!   `confirmation_basis` is `seller_attestation` for a tap and
-//!   `seller_wallet_receipt` when the seller's wallet Receipt confirmed
-//!   (`workers.rs`), never a body field.
+//!   `confirmation_basis` is always `seller_attestation`, never a body
+//!   field.
 //! - **The 24-hour seller-window reaper**: CAS `awaiting_seller_confirmation
 //!   -> confirmed` on the order plus `manual_review` on the payment, hold
 //!   PRESERVED, starting the two-business-day SLA and the seven-day clock.
@@ -403,7 +402,6 @@ async fn confirm_bitcoin_payment_inner(
         order.clone(),
         &observation,
         body.reason.as_deref(),
-        None,
         state.confirm_keys(),
         now,
     ))
@@ -412,8 +410,8 @@ async fn confirm_bitcoin_payment_inner(
         Ok(confirmed) => confirmed,
         Err(failure) => {
             let _ = tx.rollback().await;
-            // Another confirmation (the seller's wallet Receipt, or a second
-            // tap) may have committed since the lookup above: replay it.
+            // A second tap may have committed since the lookup above: replay
+            // it.
             if matches!(failure, SellerConfirmFailure::NotAwaiting) {
                 if let Some(replay) =
                     replay_confirmation(&state, &actor.0, order_id, release_digital).await
@@ -469,10 +467,10 @@ async fn confirm_bitcoin_payment_inner(
 
 /// The recorded confirmation of an order, if one exists, as the reply to a
 /// repeated confirmation: the record is returned unchanged. When the seller
-/// asks for the release of instant lines still held for them (the wallet
-/// Receipt paid the order without one), the release happens here, in its own
-/// transaction; lines already released stay as they are. That reply carries
-/// the order projection, as the first confirmation's does.
+/// asks for the release of instant lines their first confirmation left held,
+/// the release happens here, in its own transaction; lines already released
+/// stay as they are. That reply carries the order projection, as the first
+/// confirmation's does.
 async fn replay_confirmation(
     state: &AppState,
     actor: &str,
@@ -591,10 +589,8 @@ impl SellerConfirmFailure {
 /// The seller's confirmation of an order inside
 /// `awaiting_seller_confirmation`, inside the caller's transaction: the
 /// conditional UPDATE out of the state, the fulfilment effects, the audit
-/// record and the pinned `paykit.resolve` outbox row. `wallet_receipt` is
-/// the Receipt the seller's wallet issued when the wallet, not the seller's
-/// tap, confirms; it is recorded on the audit row. On `Err` the caller rolls
-/// back. No network call happens here.
+/// record and the pinned `paykit.resolve` outbox row. On `Err` the caller
+/// rolls back. No network call happens here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn confirm_awaiting_payment(
     tx: &mut Transaction<'_, Postgres>,
@@ -603,7 +599,6 @@ pub(crate) async fn confirm_awaiting_payment(
     order: OrderRow,
     observation: &Value,
     reason: Option<&str>,
-    wallet_receipt: Option<&Value>,
     keys: crate::ConfirmKeys<'_>,
     now: DateTime<Utc>,
 ) -> Result<ConfirmedPayment, SellerConfirmFailure> {
@@ -756,21 +751,16 @@ pub(crate) async fn confirm_awaiting_payment(
     .await
     .map_err(|error| Failure::internal("confirmation notification", &error))?;
     // The audit row: observation-derived facts, the basis, the frozen
-    // observation and any wallet Receipt. Inserted in the SAME transaction,
-    // so an unauthorised or losing call leaves no audit row behind.
+    // observation. Inserted in the SAME transaction, so an unauthorised or
+    // losing call leaves no audit row behind.
     let txid = observation["txid"].as_str().map(str::to_owned);
     let amount_sats = observation["observed_sats"].as_i64();
-    let basis = if wallet_receipt.is_some() {
-        "seller_wallet_receipt"
-    } else {
-        "seller_attestation"
-    };
     sqlx::query(
         "INSERT INTO paykit_seller_confirmations (order_id, payment_id, confirmed_by_pubky, \
          confirmed_at, confirmed_txid, confirmed_amount_sats, confirmed_reason, \
          confirmation_source, confirmation_basis, paykit_observation, event_id, \
-         wallet_receipt, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'seller', $8, $9, $10, $11, $4)",
+         created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'seller', 'seller_attestation', $8, $9, $4)",
     )
     .bind(order_id)
     .bind(payment.id)
@@ -779,10 +769,8 @@ pub(crate) async fn confirm_awaiting_payment(
     .bind(&txid)
     .bind(amount_sats)
     .bind(reason)
-    .bind(basis)
     .bind(observation)
     .bind(receipt_event_id)
-    .bind(wallet_receipt)
     .execute(&mut **tx)
     .await
     .map_err(|error| Failure::internal("confirmation audit", &error))?;

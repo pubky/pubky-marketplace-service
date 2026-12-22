@@ -510,6 +510,9 @@ DELETE FROM _sqlx_migrations WHERE version = 91;
 `seller_wallet_receipt` (`paykit_seller_confirmations_wallet_receipt_basis`),
 with `lock_timeout` like 0091.
 
+The service no longer reads that Receipt and writes only `seller_attestation`
+rows. The basis and the column stay for the orders a Receipt has confirmed.
+
 **Deploy mode: rolling.** A binary from before 0098 writes only
 `seller_attestation` rows with no Receipt, which both constraints accept, and
 never reads the column.

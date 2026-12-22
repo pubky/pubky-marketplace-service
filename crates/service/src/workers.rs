@@ -64,7 +64,7 @@ use crate::model::{ListingRow, PaymentRow};
 use crate::payment_attempt::{AcceptedAsset, OfferedAssets, PaymentAsset, PaymentTerms};
 use crate::payments::{
     ActivationTerms, PaykitClient, PaykitCommandError, PaykitLifecycleTarget, PaykitStatusOutcome,
-    PaykitStatusSource, PaykitUsdtObservation, SellerReceiptOutcome,
+    PaykitStatusSource, PaykitUsdtObservation,
 };
 use crate::queries::PAYMENT_COLUMNS;
 use crate::{expiry, fx, AppState};
@@ -3735,9 +3735,9 @@ async fn refresh_seller_confirmation_facts(
     Ok(true)
 }
 
-/// Whether a seller-window report changed the order, and whether it is usable.
+/// Whether a seller-window report changed the order.
 type SellerWindowReport<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<(bool, bool)>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>;
 
 /// Applies one Paykit report to an order inside
 /// `awaiting_seller_confirmation`. Once the seller gate is armed no report
@@ -3750,10 +3750,8 @@ type SellerWindowReport<'a> =
 /// that finds the order already gone from the state changes nothing, and
 /// the next poll reads the order afresh.
 ///
-/// Returns whether the order changed and whether the report is usable: a
-/// detected or confirmed sighting on the order's own rail, the only report
-/// the seller's wallet Receipt may pay on. A USDT report for an order that
-/// entered on Bitcoin is judged, and applied, by its Bitcoin leg.
+/// Returns whether the order changed. A USDT report for an order that entered
+/// on Bitcoin is judged, and applied, by its Bitcoin leg.
 fn apply_report_inside_seller_window<'a>(
     pool: &'a PgPool,
     row: &'a ClaimedPaykitOrder,
@@ -3772,19 +3770,17 @@ fn apply_report_inside_seller_window<'a>(
             }
             PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
                 return match refresh_usdt_inside_seller_window(pool, row, usdt, now).await? {
-                    Some(changed) => Ok((changed, true)),
+                    Some(changed) => Ok(changed),
                     None => apply_report_inside_seller_window(pool, row, bitcoin, now).await,
                 };
             }
-            PaykitStatusOutcome::ManualReview { .. } => return Ok((false, false)),
+            PaykitStatusOutcome::ManualReview { .. } => return Ok(false),
             PaykitStatusOutcome::Undetected
             | PaykitStatusOutcome::ActiveUndetected { .. }
             | PaykitStatusOutcome::Refused { .. } => {
-                return Ok((mark_shared_manual_disappeared(pool, row, now).await?, false))
+                return mark_shared_manual_disappeared(pool, row, now).await
             }
-            PaykitStatusOutcome::NotFound | PaykitStatusOutcome::Unavailable => {
-                return Ok((false, false))
-            }
+            PaykitStatusOutcome::NotFound | PaykitStatusOutcome::Unavailable => return Ok(false),
         };
         if !matches!(
             facts.allocation_mode.as_str(),
@@ -3795,7 +3791,7 @@ fn apply_report_inside_seller_window<'a>(
                 allocation_mode = %facts.allocation_mode,
                 "paykit status reported an unknown allocation_mode; failing closed"
             );
-            return Ok((false, false));
+            return Ok(false);
         }
         refresh_inside_seller_window(
             pool,
@@ -3806,7 +3802,7 @@ fn apply_report_inside_seller_window<'a>(
             now,
         )
         .await?;
-        Ok((false, true))
+        Ok(false)
     })
 }
 
@@ -4131,161 +4127,9 @@ async fn apply_paykit_status_outcome(
         return apply_settled_status(state, row, &outcome, now).await;
     }
     if row.paykit_request_state == "awaiting_seller_confirmation" {
-        // Only a usable report lets the Receipt pay: paykit-server reporting
-        // the request as broken, gone or unreadable is no payment authority.
-        let (changed, usable) =
-            apply_report_inside_seller_window(&state.pool, row, &outcome, now).await?;
-        if usable
-            && row.seller_confirms_payment()
-            && Box::pin(confirm_with_seller_wallet_receipt(state, source, row, now)).await?
-        {
-            return Ok(true);
-        }
-        return Ok(changed);
+        return apply_report_inside_seller_window(&state.pool, row, &outcome, now).await;
     }
     Box::pin(apply_status_outcome(state, row, outcome, now)).await
-}
-
-/// Under `PAYMENT_CONFIRMATION=seller`, the Receipt the seller's wallet
-/// issued for the request is the seller's confirmation: it pays an order
-/// inside `awaiting_seller_confirmation` exactly as the seller's tap does,
-/// through the same conditional UPDATE, so the tap, the seller-window reaper
-/// and this path pay the order at most once. Without a Receipt (none yet, a
-/// paykit-server without the route, a failed read) the order keeps waiting
-/// for its seller. The Receipt pays only what the service's own observation
-/// already matched: an observation marked short or gone, or a Receipt whose
-/// amount differs from it, leaves the decision to the seller. Returns
-/// whether the order was paid.
-async fn confirm_with_seller_wallet_receipt(
-    state: &AppState,
-    source: &dyn PaykitStatusSource,
-    row: &ClaimedPaykitOrder,
-    now: DateTime<Utc>,
-) -> anyhow::Result<bool> {
-    let SellerReceiptOutcome::Issued(receipt) = source
-        .seller_receipt(&row.seller_pubky, row.paykit_invoice_id)
-        .await
-    else {
-        return Ok(false);
-    };
-    let mut tx = state.pool.begin().await?;
-    // Canonical lock order: payment, then order.
-    sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
-        .bind(row.payment_id)
-        .execute(&mut *tx)
-        .await?;
-    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
-        anyhow::bail!("paykit order {} is missing", row.id);
-    };
-    if order.paykit_request_state.as_deref() != Some("awaiting_seller_confirmation") {
-        tx.rollback().await?;
-        return Ok(false);
-    }
-    let observation = order
-        .paykit_observation
-        .clone()
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !wallet_receipt_matches_observation(&receipt, &observation) {
-        tx.rollback().await?;
-        tracing::warn!(
-            order_id = %row.id,
-            receipt_id = %receipt.receipt_id,
-            "a seller wallet receipt does not match the observed payment; the seller decides"
-        );
-        return Ok(false);
-    }
-    let receipt_doc = serde_json::to_value(&receipt)?;
-    let seller_pubky = order.seller_pubky.clone();
-    match Box::pin(crate::bitcoin_review::confirm_awaiting_payment(
-        &mut tx,
-        &seller_pubky,
-        row.id,
-        order,
-        &observation,
-        None,
-        Some(&receipt_doc),
-        state.confirm_keys(),
-        now,
-    ))
-    .await
-    {
-        Ok(_) => {
-            tx.commit().await?;
-            tracing::info!(
-                order_id = %row.id,
-                receipt_id = %receipt.receipt_id,
-                "the seller's wallet receipt confirmed the payment"
-            );
-            Ok(true)
-        }
-        Err(crate::bitcoin_review::SellerConfirmFailure::NotAwaiting) => {
-            tx.rollback().await?;
-            Ok(false)
-        }
-        Err(crate::bitcoin_review::SellerConfirmFailure::Effects(failure)) => {
-            tx.rollback().await?;
-            tracing::warn!(
-                order_id = %row.id,
-                reason = %failure.message(),
-                "a seller wallet receipt could not pay the order; the seller decides"
-            );
-            Ok(false)
-        }
-        Err(crate::bitcoin_review::SellerConfirmFailure::MissingPin) => {
-            tx.rollback().await?;
-            anyhow::bail!("paykit order {} has no resolution pin", row.id)
-        }
-        Err(crate::bitcoin_review::SellerConfirmFailure::Internal(context, error)) => {
-            tx.rollback().await?;
-            anyhow::bail!("seller wallet receipt {context}: {error}")
-        }
-    }
-}
-
-/// Whether a wallet Receipt agrees with the observation the order entered
-/// the seller window on. The window holds only matching, on-time money, so
-/// the Receipt may pay only that: not an observation marked short or gone,
-/// and not a Receipt stating a different amount on the observed rail
-/// (`btc`/`SAT` in satoshis, `usdt` in millionths). A Receipt that states no
-/// amount, or a rail whose observation carries no figure, defers to the
-/// observation's match; an amount that is not a whole number, in another
-/// currency or on the other rail pays nothing. A Receipt naming a txid must
-/// name the observed one, compared as hex without regard to case; a `txid`
-/// that is not a string pays nothing.
-pub(crate) fn wallet_receipt_matches_observation(
-    receipt: &crate::payments::SellerReceipt,
-    observation: &Value,
-) -> bool {
-    if observation["amount_matched"] == Value::Bool(false)
-        || observation["disappeared"] == Value::Bool(true)
-    {
-        return false;
-    }
-    match receipt.metadata.get("txid") {
-        None => {}
-        Some(Value::String(txid)) => match observation["txid"].as_str() {
-            Some(observed) if observed.eq_ignore_ascii_case(txid) => {}
-            _ => return false,
-        },
-        Some(_) => return false,
-    }
-    let Some(amount) = &receipt.amount else {
-        return true;
-    };
-    let observed = match amount.currency.to_ascii_lowercase().as_str() {
-        "btc" | "sat" if matches!(observation["asset"].as_str(), None | Some("BTC")) => {
-            &observation["observed_sats"]
-        }
-        "usdt" if observation["asset"].as_str() == Some("USDT") => &observation["observed_units"],
-        _ => return false,
-    };
-    let Ok(value) = amount.value.parse::<u64>() else {
-        return false;
-    };
-    match observed.as_u64() {
-        Some(observed) => value == observed,
-        None => observed.is_null(),
-    }
 }
 
 /// Applies one status to an order whose payment is still open.
@@ -7131,186 +6975,5 @@ mod tests {
             );
         }
         assert!(!SWEEPABLE_PAYMENT.contains("binding_mismatch"));
-    }
-
-    fn wallet_receipt(
-        amount: Option<(&str, &str)>,
-        txid: Option<&str>,
-    ) -> crate::payments::SellerReceipt {
-        let mut metadata = serde_json::Map::new();
-        if let Some(txid) = txid {
-            metadata.insert("txid".into(), serde_json::json!(txid));
-        }
-        crate::payments::SellerReceipt {
-            receipt_id: "r".into(),
-            app_id: "bitkit".into(),
-            payment_request_id: "p".into(),
-            payment_reference: "ref".into(),
-            payment_endpoint_identifier: None,
-            amount: amount.map(|(value, currency)| crate::payments::SellerReceiptAmount {
-                value: value.into(),
-                currency: currency.into(),
-            }),
-            metadata,
-            issued_at: "2026-11-14T10:00:00Z".into(),
-            stored_at: "2026-11-14T10:00:05Z".into(),
-        }
-    }
-
-    #[test]
-    fn a_wallet_receipt_pays_only_the_observed_money() {
-        use serde_json::json;
-        let btc =
-            json!({"asset": "BTC", "txid": "aa", "observed_sats": 50_000, "amount_matched": true});
-        let legacy = json!({"txid": "aa", "observed_sats": 50_000});
-        let usdt = json!({"asset": "USDT", "txid": "aa", "observed_units": 12_500_000, "amount_matched": true});
-        let no_figure = json!({"asset": "BTC", "txid": "aa", "observed_sats": null});
-        // (case, Receipt amount and currency, Receipt txid, observation, pays)
-        type Case<'a> = (
-            &'a str,
-            Option<(&'a str, &'a str)>,
-            Option<&'a str>,
-            &'a Value,
-            bool,
-        );
-        let cases: &[Case] = &[
-            ("same sats", Some(("50000", "SAT")), Some("aa"), &btc, true),
-            (
-                "same sats as btc",
-                Some(("50000", "btc")),
-                Some("aa"),
-                &btc,
-                true,
-            ),
-            (
-                "no asset reads as BTC",
-                Some(("50000", "SAT")),
-                None,
-                &legacy,
-                true,
-            ),
-            (
-                "different sats",
-                Some(("49000", "SAT")),
-                Some("aa"),
-                &btc,
-                false,
-            ),
-            ("no amount", None, Some("aa"), &btc, true),
-            (
-                "no txid in the Receipt",
-                Some(("50000", "SAT")),
-                None,
-                &btc,
-                true,
-            ),
-            (
-                "another txid",
-                Some(("50000", "SAT")),
-                Some("bb"),
-                &btc,
-                false,
-            ),
-            (
-                "the observed txid in upper case",
-                Some(("50000", "SAT")),
-                Some("AA"),
-                &btc,
-                true,
-            ),
-            (
-                "a txid the observation lacks",
-                Some(("50000", "SAT")),
-                Some("aa"),
-                &json!({"observed_sats": 50_000}),
-                false,
-            ),
-            (
-                "bitcoin as a decimal",
-                Some(("0.0005", "BTC")),
-                Some("aa"),
-                &btc,
-                false,
-            ),
-            (
-                "a decimal with no observed figure",
-                Some(("0.0005", "BTC")),
-                Some("aa"),
-                &no_figure,
-                false,
-            ),
-            (
-                "no observed figure",
-                Some(("50000", "SAT")),
-                Some("aa"),
-                &no_figure,
-                true,
-            ),
-            (
-                "sats against USDT money",
-                Some(("12500000", "SAT")),
-                Some("aa"),
-                &usdt,
-                false,
-            ),
-            (
-                "USDT against bitcoin money",
-                Some(("50000", "usdt")),
-                Some("aa"),
-                &btc,
-                false,
-            ),
-            (
-                "unknown currency",
-                Some(("50000", "EUR")),
-                Some("aa"),
-                &btc,
-                false,
-            ),
-            (
-                "same USDT millionths",
-                Some(("12500000", "usdt")),
-                Some("aa"),
-                &usdt,
-                true,
-            ),
-            (
-                "different USDT millionths",
-                Some(("12500001", "usdt")),
-                Some("aa"),
-                &usdt,
-                false,
-            ),
-            (
-                "amount not matched",
-                Some(("50000", "SAT")),
-                Some("aa"),
-                &json!({"asset": "BTC", "txid": "aa", "observed_sats": 50_000, "amount_matched": false}),
-                false,
-            ),
-            (
-                "disappeared",
-                Some(("50000", "SAT")),
-                Some("aa"),
-                &json!({"asset": "BTC", "txid": "aa", "observed_sats": 50_000, "disappeared": true}),
-                false,
-            ),
-        ];
-        for (name, amount, txid, observation, pays) in cases {
-            assert_eq!(
-                wallet_receipt_matches_observation(&wallet_receipt(*amount, *txid), observation),
-                *pays,
-                "{name}"
-            );
-        }
-        // A `txid` that is not a string pays nothing.
-        for txid in [json!(null), json!(170), json!({"value": "aa"})] {
-            let mut receipt = wallet_receipt(Some(("50000", "SAT")), None);
-            receipt.metadata.insert("txid".into(), txid.clone());
-            assert!(
-                !wallet_receipt_matches_observation(&receipt, &btc),
-                "txid {txid}"
-            );
-        }
     }
 }

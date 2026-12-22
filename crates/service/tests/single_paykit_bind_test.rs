@@ -3784,9 +3784,26 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
     );
     let seen = delivered_notifications(&f.app, &f.seller.token, "bitcoin_payment_seen").await;
     assert_eq!(seen.len(), 1);
+    // Later reports never confirm for the seller, and only the status is read.
+    for minute in 2..5 {
+        poll_now(&f.app, at(minute)).await;
+        assert_eq!(facts(&pool, &order_id).await.state, "pending_payment");
+    }
+    let asked: Vec<String> = f
+        .paykit
+        .calls()
+        .into_iter()
+        .map(|call| call.path)
+        .filter(|path| path.contains("receipt"))
+        .collect();
+    assert!(asked.is_empty(), "{asked:?}");
     let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["order"]["state"], json!("paid"));
+    assert_eq!(
+        body["confirmation"]["confirmation_basis"],
+        json!("seller_attestation")
+    );
     assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
 }
 

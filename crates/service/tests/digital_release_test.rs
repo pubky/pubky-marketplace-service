@@ -584,6 +584,66 @@ async fn the_sellers_bitcoin_confirmation_can_release_in_the_same_step(pool: PgP
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_repeated_bitcoin_confirmation_can_release_what_the_first_left_held(pool: PgPool) {
+    let (app, paykit) =
+        app_with(pool, PaymentConfirmation::Automatic, DigitalRelease::Seller).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    paykit.set_allocation_mode("shared_manual");
+    common::paykit_review::enable_bitcoin(&app, &paykit, &seller).await;
+    register(
+        &app,
+        &seller,
+        "guide_01",
+        json!({ "amount_minor": 50_000, "currency": "SAT", "exponent": 0 }),
+    )
+    .await;
+    set_delivery(
+        &app,
+        &seller,
+        "guide_01",
+        json!({ "kind": "text", "text": TEXT }),
+    )
+    .await;
+    let order_id = checkout(&app, &seller, &buyer, &["guide_01"], None).await;
+    bind(&app, &buyer, &order_id, "bitcoin").await;
+    let client = app
+        .state
+        .payments
+        .as_ref()
+        .and_then(|payments| payments.paykit.as_ref());
+    drain_outbox(&app.pool, client, app.clock.now(), 30)
+        .await
+        .expect("activation delivers");
+    let reference = attempt_reference(Uuid::parse_str(&order_id).expect("order uuid"), 1);
+    paykit.set_status(&reference, status_confirmed("shared_manual", true, 2));
+    assert!(poll_now(&app, app.clock.now()).await >= 1);
+    assert_eq!(facts(&app, &order_id).await.state, "pending_payment");
+
+    let (status, body) = confirm_call(&app, &seller.token, &order_id, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paid = facts(&app, &order_id).await;
+    assert_eq!((paid.state.as_str(), paid.released), ("paid", false));
+
+    // A plain repeat changes nothing; asking for the release delivers.
+    let (status, body) = confirm_call(&app, &seller.token, &order_id, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!facts(&app, &order_id).await.released);
+    let (status, body) = confirm_call(
+        &app,
+        &seller.token,
+        &order_id,
+        &json!({ "release_digital": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["order"]["state"], json!("delivered"));
+    assert_eq!(events(&app, &order_id, "receipt.issued").await, 1);
+    let (status, read) = read_line(&app, &buyer.token, &order_id, 0).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_mixed_order_is_delivered_once_both_the_release_and_the_email_are_done(pool: PgPool) {
     let (app, _paykit) =
         app_with(pool, PaymentConfirmation::Automatic, DigitalRelease::Seller).await;
