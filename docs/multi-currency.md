@@ -48,7 +48,7 @@ currency.
 ## Rates
 
 In marketplace mode the service reads the pinned Blocktank response
-(`https://api1.blocktank.to/api/fx/rates/btc`), carrying the seven `BTC<CCY>`
+(`https://rates.bitkit.to/api/fx/rates/btc`), carrying the seven `BTC<CCY>`
 tickers. In single-seller mode (`STORE_MODE=single_seller`, including claim
 mode, or `STORE_SELLER_PUBKY` set), the operator may configure `FX_FEED_URL` (a
 custom Blocktank-format URL or exchange endpoint) and `FX_FEED_PROVIDER`
