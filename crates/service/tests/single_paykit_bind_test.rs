@@ -3921,3 +3921,123 @@ async fn concurrent_usdt_confirmations_polls_and_the_window_reaper_pay_exactly_o
     .await;
     assert!(receipts <= 1, "at most one receipt: {receipts}");
 }
+
+// ---------------------------------------------------------------------------
+// Requests paykit-server no longer knows
+// ---------------------------------------------------------------------------
+
+async fn payment_and_reason(pool: &PgPool, order_id: &str) -> (String, Option<String>) {
+    let (state, _, _, _, reason) = payment_row(pool, order_id).await;
+    (state, reason)
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_request_paykit_no_longer_knows_goes_to_review_after_the_deadline(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+
+    // The double has no status for the invoice: paykit-server's own 404.
+    assert_eq!(
+        poll_now(&f.app, active.deadline - Duration::minutes(1)).await,
+        0
+    );
+    assert_eq!(
+        payment_and_reason(&pool, &order_id).await,
+        ("awaiting_entitlement".to_string(), None),
+        "until the deadline the service keeps asking"
+    );
+
+    assert_eq!(
+        poll_now(&f.app, active.deadline + Duration::minutes(5)).await,
+        1
+    );
+    assert_eq!(
+        payment_and_reason(&pool, &order_id).await,
+        (
+            "manual_review".to_string(),
+            Some("upstream_inconsistent".to_string())
+        )
+    );
+    assert_ne!(facts(&pool, &order_id).await.state, "paid");
+    let notices = delivered_notifications(&f.app, &f.seller.token, "bitcoin_manual_review").await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        poll_now(&f.app, active.deadline + Duration::minutes(10)).await,
+        0
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_404_that_is_not_paykits_own_moves_nothing(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    f.paykit.fail_marketplace_status_with(404, "no_such_route");
+    assert_eq!(
+        poll_now(&f.app, active.deadline + Duration::minutes(5)).await,
+        0
+    );
+    assert_eq!(
+        payment_and_reason(&pool, &active.order.order_id).await,
+        ("awaiting_entitlement".to_string(), None)
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn many_unknown_requests_in_one_pass_move_nothing(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let mut orders = Vec::new();
+    for _ in 0..11 {
+        orders.push(active_order(&f).await);
+    }
+    let after = orders.last().expect("orders").deadline + Duration::minutes(5);
+    assert_eq!(poll_now(&f.app, after).await, 0);
+    for active in &orders {
+        assert_eq!(
+            payment_and_reason(&pool, &active.order.order_id).await.0,
+            "awaiting_entitlement"
+        );
+    }
+
+    // One of them is known again: ten unknown ones go to review.
+    let known = &orders[0];
+    f.paykit.set_marketplace_status(
+        known.invoice,
+        nothing_observed(known.invoice, known.deadline),
+    );
+    assert_eq!(poll_now(&f.app, after + Duration::minutes(5)).await, 10);
+    assert_eq!(
+        payment_and_reason(&pool, &known.order.order_id).await.0,
+        "awaiting_entitlement"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn seen_money_keeps_waiting_for_the_seller_when_its_request_is_unknown(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    f.paykit.fail_marketplace_status_with(404, "not_found");
+    assert_eq!(
+        poll_now(&f.app, active.deadline + Duration::minutes(5)).await,
+        0
+    );
+    assert_eq!(
+        facts(&pool, &order_id)
+            .await
+            .paykit_request_state
+            .as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+    let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

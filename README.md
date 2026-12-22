@@ -1299,6 +1299,13 @@ working unchanged (Bitcoin only, its projection unchanged).
   `INVALID_STATE` and `error.reason: "payment_not_final"`. The poller keeps
   polling a paid `paykit` order for finality, and for money on the rail that
   did not pay it until the request's observation tail ends.
+- **Unknown requests.** Paykit-server may lose a request, for example when its
+  database comes back from a backup, and then answers `404 not_found`. The
+  poller keeps asking until the payment deadline. After it the buyer may have
+  paid, so the payment goes to `manual_review` (`upstream_inconsistent`) and
+  the seller decides. With more than ten unknown requests in one pass, or a 404
+  without paykit-server's own error, the address is probably wrong: the service
+  logs an alert and moves none of them.
 - **Both rails paid.** Money confirmed on both rails before the order settled
   routes the payment to the existing manual-review path (`amount_mismatch`,
   the seller notified, the hold kept): the rail paykit-server names as paid
