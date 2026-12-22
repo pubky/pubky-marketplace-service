@@ -2352,6 +2352,76 @@ async fn bitcoin_on_a_released_paykit_attempt_takes_the_late_money_path(pool: Pg
     assert_eq!(view["payment_amounts"], json!({ "BTC": quoted_sats() }));
 }
 
+/// The buyer pays and cancels before the service has seen it. paykit-server
+/// has, so it doesn't withdraw the request, and the payment is still found.
+/// Returns the order's state, the payment's state and its review reason.
+async fn cancel_after_paykit_saw_the_payment(
+    f: &Fixture,
+    paid: StatusSpec,
+) -> (String, String, Option<String>) {
+    let pool = &f.app.pool;
+    let active = active_order(f).await;
+    let order_id = active.order.order_id.clone();
+    f.paykit.set_cancel_failure(Some((409, "payment_detected")));
+    let view = read_order(f, &f.buyer.token, &order_id).await;
+    let command = order_command(
+        "order.cancel_request",
+        &order_id,
+        view["revision"].as_i64().expect("revision"),
+        json!({ "reason": "Changed mind" }),
+        (Uuid::new_v4().as_u128() % 1_000_000_000_000) as u64,
+    );
+    let (status, body) = execute(&f.app, &f.buyer.token, &command).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drain(f).await;
+    let refused = f.paykit.calls().into_iter().filter(|call| {
+        call.path == "/marketplace/payment-requests/cancel"
+            && call.body["invoice_id"] == json!(active.invoice)
+    });
+    assert_eq!(refused.count(), 1);
+    let open = "SELECT COUNT(*) FROM outbox WHERE kind = 'paykit.void' \
+                AND delivered_at IS NULL AND (payload->>'order_id')::uuid = $1";
+    assert_eq!(count(pool, open, &order_id).await, 0, "no second try");
+    let stored = facts(pool, &order_id).await;
+    assert_eq!(stored.state, "cancelled");
+    assert_eq!(stored.paykit_request_state.as_deref(), Some("pending"));
+
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        status_body(active.invoice, active.deadline, paid),
+    );
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    let (payment, _, _, _, reason) = payment_row(pool, &order_id).await;
+    (facts(pool, &order_id).await.state, payment, reason)
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_cancel_treats_usdt_paykit_already_saw_like_bitcoin(pool: PgPool) {
+    for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
+        let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+        let bitcoin = StatusSpec {
+            payment_state: "confirmed",
+            bitcoin: Some(bitcoin_leg(1, true)),
+            usdt: None,
+            paid_asset: Some("BTC"),
+        };
+        let bitcoin = cancel_after_paykit_saw_the_payment(&f, bitcoin).await;
+        let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+        let usdt = StatusSpec {
+            payment_state: "confirmed",
+            bitcoin: None,
+            usdt: Some(usdt_leg(1, true, true, false)),
+            paid_asset: Some("USDT"),
+        };
+        let usdt = cancel_after_paykit_saw_the_payment(&f, usdt).await;
+        assert_eq!(usdt, bitcoin, "{confirmation:?}");
+        if confirmation == PaymentConfirmation::Seller {
+            let review = Some("late_settlement".to_string());
+            assert_eq!(usdt, ("cancelled".into(), "manual_review".into(), review));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A request refused before anything was paid
 // ---------------------------------------------------------------------------
