@@ -11,7 +11,7 @@ mod common;
 use axum::http::StatusCode;
 use common::paykit_review::{bound_order, confirm_call, resolve_call};
 use common::{
-    exclusive_facts, new_actor, spawn_fake_homeserver, test_app_with_payments,
+    exclusive_facts, new_actor, send, spawn_fake_homeserver, test_app_with_payments,
     with_shop_homeserver, FakeHomeserver, FakePaykitStatus, TestActor, TestApp,
 };
 use marketplace_service::clock::Clock;
@@ -37,6 +37,22 @@ fn confirmed(late: bool) -> PaykitStatusOutcome {
             },
             ..exclusive_facts()
         },
+    }
+}
+
+/// The same report long after the block.
+fn confirmed_deep(confirmations: u32) -> PaykitStatusOutcome {
+    let PaykitStatusOutcome::Confirmed {
+        amount_matched,
+        mut facts,
+    } = confirmed(false)
+    else {
+        unreachable!("confirmed() builds a confirmed outcome");
+    };
+    facts.observation.confirmations = Some(confirmations);
+    PaykitStatusOutcome::Confirmed {
+        amount_matched,
+        facts,
     }
 }
 
@@ -167,6 +183,20 @@ async fn states(pool: &PgPool, order_id: &str) -> (String, String, String) {
     .expect("order and payment")
 }
 
+/// The payment as this participant reads it.
+async fn read_payment(app: &TestApp, token: &str, payment_id: &str) -> Value {
+    let (code, body) = send(
+        app.router.clone(),
+        "GET",
+        &format!("/v1/payments/{payment_id}"),
+        Some(token),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    body
+}
+
 async fn confirmed_events(pool: &PgPool, payment_id: &str) -> i64 {
     common::count(
         pool,
@@ -233,6 +263,12 @@ async fn an_opted_in_upstream_payment_waits_for_the_seller_who_then_pays_the_ord
         )
     );
     assert_eq!(confirmed_events(&fx.app.pool, &payment_id).await, 0);
+    let waiting = read_payment(&fx.app, &fx.buyer.token, &payment_id).await;
+    assert_eq!(
+        waiting["confirmations"],
+        json!(2),
+        "the report that opened the window already had them"
+    );
 
     // A later report changes nothing about who pays.
     fx.app.clock.advance_seconds(60);
@@ -272,6 +308,55 @@ async fn without_the_option_the_same_report_pays_the_order_by_itself(pool: PgPoo
     assert!(poll_now(&fx.app, &fx.status, fx.app.clock.now()).await >= 1);
     assert_eq!(states(&fx.app.pool, &order_id).await.0, "paid");
     assert_eq!(confirmed_events(&fx.app.pool, &payment_id).await, 1);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_the_service_settles_by_itself_shows_the_confirmations_it_saw(pool: PgPool) {
+    let fx = fixture(pool).await;
+    fx.homeserver
+        .put_shop_record(&fx.seller.pubky, shop_record(&fx.seller, json!({})));
+    let (_, payment_id, reference) = upstream_bound(&fx).await;
+    fx.status.set_outcome(&reference, confirmed(false));
+    assert!(poll_now(&fx.app, &fx.status, fx.app.clock.now()).await >= 1);
+    for participant in [&fx.buyer, &fx.seller] {
+        let payment = read_payment(&fx.app, &participant.token, &payment_id).await;
+        assert_eq!(payment["state"], json!("confirmed"));
+        assert_eq!(payment["confirmations"], json!(2));
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_shows_at_most_six_confirmations(pool: PgPool) {
+    let fx = fixture(pool).await;
+    // Settled by the service.
+    fx.homeserver
+        .put_shop_record(&fx.seller.pubky, shop_record(&fx.seller, json!({})));
+    let (_, payment_id, reference) = upstream_bound(&fx).await;
+    fx.status.set_outcome(&reference, confirmed_deep(220));
+    poll_now(&fx.app, &fx.status, fx.app.clock.now()).await;
+    let settled = read_payment(&fx.app, &fx.buyer.token, &payment_id).await;
+    assert_eq!(settled["state"], json!("confirmed"));
+    assert_eq!(settled["confirmations"], json!(6));
+
+    // Waiting for the seller while the blocks go on.
+    let other = new_actor(&fx.app).await;
+    let fx = Fixture {
+        seller: other,
+        ..fx
+    };
+    fx.homeserver.put_shop_record(
+        &fx.seller.pubky,
+        shop_record(&fx.seller, json!({ "bitcoinConfirmation": "seller" })),
+    );
+    let (_, payment_id, reference) = upstream_bound(&fx).await;
+    fx.status.set_outcome(&reference, confirmed(false));
+    poll_now(&fx.app, &fx.status, fx.app.clock.now()).await;
+    fx.status.set_outcome(&reference, confirmed_deep(220));
+    fx.app.clock.advance_seconds(60);
+    poll_now(&fx.app, &fx.status, fx.app.clock.now()).await;
+    let waiting = read_payment(&fx.app, &fx.buyer.token, &payment_id).await;
+    assert_eq!(waiting["state"], json!("awaiting_entitlement"));
+    assert_eq!(waiting["confirmations"], json!(6));
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -699,6 +784,8 @@ async fn in_automatic_mode_late_money_for_a_free_unit_still_completes_the_order(
     .await;
     assert_eq!(states(&fx.app.pool, &order_id).await.0, "paid");
     assert_eq!(confirmed_events(&fx.app.pool, &payment_id).await, 1);
+    let payment = read_payment(&fx.app, &fx.buyer.token, &payment_id).await;
+    assert_eq!(payment["confirmations"], json!(2));
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

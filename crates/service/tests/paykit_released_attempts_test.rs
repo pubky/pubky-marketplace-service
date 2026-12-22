@@ -173,6 +173,13 @@ async fn money_on_a_released_attempt_after_a_rebind_reaches_late_money(pool: PgP
         review_notices(&app, &seller, &buyer, order_id).await,
         vec![json!("late_settlement")]
     );
+    let confirmations: i32 =
+        sqlx::query_scalar("SELECT confirmations FROM payments WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("payment row");
+    assert_eq!(confirmations, 2, "the payment shows what Paykit saw");
     let (invoice, reference, request_state, method): (
         Uuid,
         String,
