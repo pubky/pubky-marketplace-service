@@ -39,15 +39,23 @@ so the order is released when its request expires, not up to `prepare_expires_at
 
 One exception keeps the original hold: an order whose payment Paykit has already seen (`paykit_request_state = 'detected'`). Bitcoin is on time by its first sighting, so a payment seen before the deadline can still confirm and pay after it. Marking the order `detected` restores its hold to `prepare_expires_at + payment_window_seconds + 60 seconds`, the original hold, recomputed from the persisted columns, so order reads show the time the sweep uses.
 
+## Choosing again after a refusal
+
+A sent request that is rejected or canceled before anything was paid gives the buyer the payment choice back. The order keeps its item until the end of the hold it has, and that deadline never moves later: a new payment, on any rail, gets only the time that is left. For another Paykit request the bind caps the window, with the activation slack described below:
+
+`payment_window_seconds = min(bitcoin_payment_window_seconds, hold_expires_at - bind time - 60 seconds - ACTIVATION_SLACK_SECONDS)`
+
+With less than `MIN_PAYMENT_WINDOW_SECONDS` (300) left the bind is refused (`hold_unavailable`), and the order ends with its hold. A refusal that is read after the hold ended gives no choice back.
+
 ## Auction orders
 
 An auction winner's hold is its reservation (`AUCTION_HOLD_SECONDS` from close), not a bind hold, and that deadline never extends. The bind therefore caps the requested window:
 
-`payment_window_seconds = min(bitcoin_payment_window_seconds, reservation expires_at - bind time - 2 × 60 seconds - AUCTION_ACTIVATION_SLACK_SECONDS)`
+`payment_window_seconds = min(bitcoin_payment_window_seconds, reservation expires_at - bind time - 2 × 60 seconds - ACTIVATION_SLACK_SECONDS)`
 
-`AUCTION_ACTIVATION_SLACK_SECONDS` (180) is the time the activation has to land after the bind, so one failed activate and its outbox lease retry fit.
+`ACTIVATION_SLACK_SECONDS` (180) is the time the activation has to land after the bind, so one failed activate and its outbox lease retry fit.
 
-It persists that window and caps the shown hold at `reservation expires_at - 60 seconds`. A winner with less than `AUCTION_MIN_PAYMENT_WINDOW_SECONDS` (300) left, or no active reservation, is refused the bitcoin bind (`auction_payment_window_too_short`). The activation guard requires the active reservation and `Marketplace time + persisted window + 2 × 60 seconds <= reservation expires_at`, so activation passes for the slack after the bind, and Paykit's deadline (its activation clock, at most 60 seconds ahead, plus the window) still fits inside the shown hold and never trips the activation-bounds alert. An activation that lands later is refused and the bind voided; the reservation stays active and the winner can bind again with the time left.
+It persists that window and caps the shown hold at `reservation expires_at - 60 seconds`. A winner with less than `MIN_PAYMENT_WINDOW_SECONDS` (300) left, or no active reservation, is refused the bitcoin bind (`auction_payment_window_too_short`). The activation guard requires the active reservation and `Marketplace time + persisted window + 2 × 60 seconds <= reservation expires_at`, so activation passes for the slack after the bind, and Paykit's deadline (its activation clock, at most 60 seconds ahead, plus the window) still fits inside the shown hold and never trips the activation-bounds alert. An activation that lands later is refused and the bind voided; the reservation stays active and the winner can bind again with the time left.
 
 Order reads project the activated request's deadline as `paykit_expires_at` (null until activation, and again after a voided activation is re-bound). Marketplace Shop shows it as an auction winner's "Pay by" once present, so the shown deadline equals the wallet's; before activation it shows the reservation-based `hold_expires_at`. `paykit_expires_at` never exceeds `hold_expires_at` for an auction order.
 
@@ -57,7 +65,7 @@ Before each signed upstream activation, worker locks payment then order and requ
 
 - order remains `pending_payment`;
 - activation remains `preparing`;
-- inventory remains held and the original hold has not elapsed (for an auction order: the active reservation outlasts the payment window plus 2 × 60 seconds);
+- inventory remains held, and the hold outlasts the payment window plus 60 seconds (for an auction order: the active reservation outlasts the payment window plus 2 × 60 seconds);
 - Marketplace time plus 60-second skew margin is before authoritative `prepare_expires_at`.
 
 A failed guard never sends activation. Existing prepared-invoice release handling records attempt for reconciliation, releases inventory atomically, and leaves producer prepare reaper/void handling to close unpublished invoice.
