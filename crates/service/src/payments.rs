@@ -632,7 +632,7 @@ pub enum PaykitRequestError {
     /// contract shape (missing field, a legacy 204).
     Rejected,
     /// The buyer has no Paykit wallet that takes payment requests
-    /// (`buyer_wallet_required`, `reader_not_payable` on the fork): they
+    /// (`buyer_wallet_required`, `reader_not_payable` before it): they
     /// must connect one such as Bitkit. Not retryable as is.
     ReaderNotPayable,
     /// The buyer has no Paykit App Registry yet (`503 reader_setup_pending`,
@@ -1713,7 +1713,10 @@ impl PaykitClient {
             (_, "creator_session_invalid" | "seller_setup_pending") => {
                 Err(PaykitRequestError::SellerAccountUnavailable)
             }
-            (_, "buyer_wallet_required") => Err(PaykitRequestError::ReaderNotPayable),
+            (_, "buyer_wallet_required" | "reader_not_payable") => {
+                Err(PaykitRequestError::ReaderNotPayable)
+            }
+            (_, "reader_setup_pending") => Err(PaykitRequestError::ReaderSetupPending),
             (_, "operation_conflict") => {
                 tracing::error!(
                     %status,
