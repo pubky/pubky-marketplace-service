@@ -1287,8 +1287,10 @@ working unchanged (Bitcoin only, its projection unchanged).
   `payment_quote_basis` name the observed rail (`BTC` / `bitcoin`, exponent 8,
   basis `native` or `fixed_rate`; `USDT` / `arbitrum-one`, exponent 6, basis
   `parity` or `fixed_rate`); they are absent until then. A USDT payment also
-  carries `payment_finality`. Legacy `bitcoin` and `usdt` orders keep their
-  projection.
+  carries `payment_finality`, and `payment_address`, the Arbitrum address it
+  came from, when Paykit names one. The buyer can choose that address for a
+  refund, but it is never used by itself: it can belong to an exchange. Legacy
+  `bitcoin` and `usdt` orders keep their projection.
 - **Public seller config** (flag on only). `paykit_available` (the seller can
   receive Bitcoin or USDT through Paykit) and
   `accepted_assets` beside the existing `bitcoin_available` and
@@ -1375,9 +1377,8 @@ USDT rail); every other order is unchanged. It is not gated by
   `refund.record_external`. The buyer may replace the address
   until a refund is recorded; every confirmation advances the order revision,
   appends the event `refund.destination_confirmed` and sends the seller the
-  `refund_destination_confirmed` notification. There is no way to ask for "the
-  address I paid from": paykit-server does not expose the payer address, so the
-  only source is `buyer_entered`.
+  `refund_destination_confirmed` notification. The only source is
+  `buyer_entered`, also when the buyer confirms the address they paid from.
 - **Projection.** A USDT order projects `refund_destination` to its
   participants on `GET /v1/orders` and `GET /v1/orders/{id}`, and on the
   `refund.confirm_destination` result: `null` until the buyer confirms, then

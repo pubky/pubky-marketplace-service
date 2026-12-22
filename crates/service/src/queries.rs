@@ -80,7 +80,7 @@ pub const ORDER_COLUMNS: &str =
      fulfillment, first_revealed_at, created_at, updated_at, offer_award_id, priced_from, \
      payment_asset, payment_network, payment_amount_minor, payment_exponent, \
      payment_quote_basis, paykit_amount_minor, paykit_accepted_assets, \
-     paykit_payment_amounts, payment_finality, payment_finality_at, \
+     paykit_payment_amounts, payment_finality, payment_finality_at, payment_address, \
      paykit_second_rail_at, usd_conversion_pair, usd_conversion_source, \
      usd_conversion_usd_rate, usd_conversion_currency_rate, usd_conversion_fetched_at, \
      usd_conversion_cents, payment_confirmation, gateway_payment_seen_at, digital_release, \

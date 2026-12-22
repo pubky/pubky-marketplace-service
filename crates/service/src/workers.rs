@@ -2616,7 +2616,8 @@ impl<'a> Settlement<'a> {
 
 /// Records the rail that paid an order bound through `paykit`: the S1 asset
 /// terms (`payment_asset`, network, amount, exponent, basis), the payment
-/// row retyped to that asset, and, for USDT, the finality of the transfer.
+/// row retyped to that asset, and, for USDT, the finality of the transfer and
+/// the address it came from.
 /// Written once, under the caller's payment and order locks, by the first
 /// settlement or review entry that sees money, so a later poll never moves
 /// it. An order bound through the legacy `bitcoin` bind keeps its legacy
@@ -2691,6 +2692,16 @@ async fn record_settlement_rail(
         .await?;
     }
     if let Some(usdt) = usdt {
+        if let Some(address) = &usdt.payment_address {
+            sqlx::query(
+                "UPDATE orders SET payment_address = $2 \
+                 WHERE id = $1 AND payment_asset = 'USDT' AND payment_address IS NULL",
+            )
+            .bind(order_id)
+            .bind(address)
+            .execute(&mut **tx)
+            .await?;
+        }
         set_payment_finality(tx, order_id, finality_of(usdt), now).await?;
     }
     Ok(())

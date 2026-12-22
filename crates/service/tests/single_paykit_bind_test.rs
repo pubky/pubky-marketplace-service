@@ -36,6 +36,7 @@ const TOTAL_CENTS: u64 = 13_700;
 const UNDERPAID_CENTS: u64 = TOTAL_CENTS - 100;
 const TOTAL_USDT_UNITS: u64 = 137_000_000;
 const TX_HASH: &str = "0x9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c";
+const PAYMENT_ADDRESS: &str = "0xd8da6bf26964af9d7eed9e03e53415d37aa96045";
 const BTC_TXID: &str = "00000000000000000000000000000000000000000000000000000000000000a1";
 
 fn quoted_sats() -> u64 {
@@ -1257,13 +1258,11 @@ async fn usdt_pays_at_inclusion_and_fulfilment_waits_for_finality(pool: PgPool) 
     let active = active_order(&f).await;
     let order_id = active.order.order_id.clone();
 
+    let mut leg = usdt_leg(1, true, true, false);
+    leg["payment_address"] = json!(PAYMENT_ADDRESS);
     f.paykit.set_marketplace_status(
         active.invoice,
-        usdt_status(
-            active.invoice,
-            active.deadline,
-            usdt_leg(1, true, true, false),
-        ),
+        usdt_status(active.invoice, active.deadline, leg),
     );
     assert_eq!(poll_now(&f.app, at(1)).await, 1);
 
@@ -1283,6 +1282,7 @@ async fn usdt_pays_at_inclusion_and_fulfilment_waits_for_finality(pool: PgPool) 
     assert_eq!(view["payment_exponent"], json!(6));
     assert_eq!(view["payment_quote_basis"], json!("parity"));
     assert_eq!(view["payment_finality"], json!("pending"));
+    assert_eq!(view["payment_address"], json!(PAYMENT_ADDRESS));
     assert_eq!(view["accepted_assets"], json!(["BTC", "USDT"]));
     let receipt: (String, i64, i32) =
         sqlx::query_as("SELECT currency, total_minor, exponent FROM receipts WHERE order_id = $1")
@@ -1336,6 +1336,24 @@ async fn usdt_pays_at_inclusion_and_fulfilment_waits_for_finality(pool: PgPool) 
         2,
         "pending, then final"
     );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_usdt_payment_settles_without_a_usable_payment_address(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let mut leg = usdt_leg(1, true, true, false);
+    leg["payment_address"] = json!("0x1234");
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, leg),
+    );
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+
+    let view = read_order(&f, &f.buyer.token, &active.order.order_id).await;
+    assert_eq!(view["state"], json!("paid"));
+    assert_eq!(view["payment_asset"], json!("USDT"));
+    assert!(view.get("payment_address").is_none(), "{view}");
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

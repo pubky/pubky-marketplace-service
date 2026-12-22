@@ -405,6 +405,8 @@ impl PaykitDeliveryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaykitUsdtObservation {
     pub tx_hash: String,
+    /// The address the transfer came from, when the status carries it.
+    pub payment_address: Option<String>,
     /// The USDT0 amount observed, in millionths, when the status carries it.
     pub observed_units: Option<u64>,
     pub confirmations: u32,
@@ -505,6 +507,9 @@ struct MarketplaceUsdtStatus {
     tx_hash: String,
     #[serde(default, alias = "observed_amount", alias = "observed_usdt_units")]
     observed_units: Option<serde_json::Value>,
+    /// Missing on payments seen before paykit-server kept it.
+    #[serde(default)]
+    payment_address: Option<String>,
     confirmations: u32,
     amount_matched: bool,
     paid_on_time: bool,
@@ -2376,6 +2381,13 @@ impl PaykitClient {
                 };
                 Ok(PaykitUsdtObservation {
                     tx_hash: usdt.tx_hash.clone(),
+                    // The address only helps a refund, so one that can't be
+                    // read never holds up the payment.
+                    payment_address: usdt
+                        .payment_address
+                        .as_deref()
+                        .filter(|address| crate::refund_destination::is_valid_address(address))
+                        .map(str::to_ascii_lowercase),
                     observed_units,
                     confirmations: usdt.confirmations,
                     amount_matched: usdt.amount_matched,
@@ -2835,6 +2847,7 @@ mod tests {
     fn a_usdt_observation_is_paid_only_when_included_matched_and_on_time() {
         let observation = |confirmations, amount_matched, paid_on_time| PaykitUsdtObservation {
             tx_hash: "0xab".to_string(),
+            payment_address: None,
             observed_units: Some(5),
             confirmations,
             amount_matched,
