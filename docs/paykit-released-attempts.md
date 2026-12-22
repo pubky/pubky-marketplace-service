@@ -3,8 +3,11 @@
 An order carries one set of Paykit pins: the Bitcoin attempt it is bound to. An attempt is released when:
 
 - the activation worker voids the bind;
+- a sent request is rejected or canceled before anything was paid;
 - a buyer cancels a preparing request; or
 - a preparing order's hold expires.
+
+In the first two cases the order stays payable: once the attempt is recorded, its request and quote are taken off the order, and the payment has the listing's amount and currency again.
 
 A released invoice can still receive money, for example when an activation committed at Paykit but its response was lost. Every released attempt is recorded in `paykit_superseded_attempts` (migration 0042) and polled by its own reference until it closes.
 

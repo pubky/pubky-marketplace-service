@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::bitcoin_review::{apply_late_money, observation_json};
 use crate::handlers::fetch_order_for_update;
-use crate::model::PaymentRow;
+use crate::model::{OrderRow, PaymentRow};
 use crate::payments::{
     legacy_order_reference, PaykitApi, PaykitObservation, PaykitStatusOutcome, PaykitStatusSource,
 };
@@ -90,6 +90,52 @@ pub(crate) async fn record_released_attempt(
     )
     .bind(order_id)
     .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Releases the unpaid Paykit attempt of an order that stays payable. The
+/// attempt is recorded with its request and quote, and the order and its
+/// payment return to the listing's price: nothing of the released request
+/// reaches the next payment. An attempt that could not be recorded stays on
+/// the order. The caller holds the payment and order locks.
+pub(crate) async fn release_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    record_released_attempt(tx, order.id, now).await?;
+    sqlx::query(
+        "UPDATE orders o SET paykit_invoice_id = NULL, paykit_api = NULL, \
+         paykit_request_reference = NULL, paykit_delivery_state = NULL, \
+         paykit_stack_id = NULL, paykit_stack_endpoint = NULL, \
+         paykit_payment_reference = NULL, paykit_operation_id = NULL, \
+         paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
+         paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
+         paykit_payment_amounts = NULL, paykit_total_sats = NULL, \
+         paykit_expires_at = NULL, paykit_prepare_expires_at = NULL, \
+         paykit_allocation_mode = NULL, paykit_address_fingerprint = NULL, \
+         bitcoin_quote_rate = NULL, bitcoin_quote_source = NULL, \
+         bitcoin_quote_fetched_at = NULL, bitcoin_quoted_sats = NULL, \
+         bitcoin_quote_expires_at = NULL, bitcoin_quote_currency = NULL, \
+         bitcoin_quote_exponent = NULL, bitcoin_quote_spread_bps = NULL, \
+         usd_conversion_pair = NULL, usd_conversion_source = NULL, \
+         usd_conversion_usd_rate = NULL, usd_conversion_currency_rate = NULL, \
+         usd_conversion_fetched_at = NULL, usd_conversion_cents = NULL \
+         WHERE o.id = $1 AND EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+             WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id)",
+    )
+    .bind(order.id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE payments SET amount_minor = $2, currency = $3, exponent = $4 WHERE id = $1",
+    )
+    .bind(order.payment_id)
+    .bind(order.total_minor)
+    .bind(&order.currency)
+    .bind(order.exponent)
     .execute(&mut **tx)
     .await?;
     Ok(())

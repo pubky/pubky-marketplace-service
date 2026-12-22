@@ -517,15 +517,21 @@ async fn a_bitcoin_amount_far_from_the_direct_quote_is_refused_voided_and_leaves
 async fn a_buyer_without_a_wallet_is_told_to_connect_one_and_nothing_is_bound(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both("EUR")).await;
     let order = checkout(&f).await;
-    f.paykit
-        .fail_creation_with_status(409, "buyer_wallet_required");
-    let (status, body) = bind(&f, &order.order_id, "paykit").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(
-        body["error"]["reason"],
-        json!("buyer_paykit_wallet_required")
-    );
-    assert_eq!(facts(&pool, &order.order_id).await.payment_method, None);
+    for (status, code, reason) in [
+        (409, "buyer_wallet_required", "buyer_paykit_wallet_required"),
+        (409, "reader_not_payable", "buyer_paykit_wallet_required"),
+        (
+            503,
+            "reader_setup_pending",
+            "buyer_paykit_wallet_setup_needed",
+        ),
+    ] {
+        f.paykit.fail_creation_with_status(status, code);
+        let (status, body) = bind(&f, &order.order_id, "paykit").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{code}: {body}");
+        assert_eq!(body["error"]["reason"], json!(reason), "{code}");
+        assert_eq!(facts(&pool, &order.order_id).await.payment_method, None);
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
