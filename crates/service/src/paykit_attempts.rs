@@ -746,6 +746,7 @@ async fn route_released_settlement(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    crate::workers::record_confirmations(&mut tx, payment.id, observation, now).await?;
     let payment: PaymentRow = sqlx::query_as(&format!(
         "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1"
     ))
