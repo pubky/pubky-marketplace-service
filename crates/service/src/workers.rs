@@ -1045,8 +1045,9 @@ async fn reopen_payment_choice(
 
 /// A request that was rejected or canceled before anything was paid: the order stays
 /// open, and the buyer can choose how to pay again. It keeps its item until
-/// the end of the hold it has. The released request stays watched, so a
-/// payment that still arrives reaches the late-payment paths.
+/// the end of the hold it has, and an order whose hold is over is left to the
+/// window sweep. The released request stays watched, so a payment that still
+/// arrives reaches the late-payment paths.
 async fn release_refused_request(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -1060,7 +1061,9 @@ async fn release_refused_request(
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
-    if order.state != "pending_payment" || order.paykit_request_state.as_deref() != Some("pending")
+    if order.state != "pending_payment"
+        || order.paykit_request_state.as_deref() != Some("pending")
+        || order.hold_expires_at.is_some_and(|hold| hold <= now)
     {
         tx.rollback().await?;
         return Ok(false);
@@ -1220,7 +1223,14 @@ async fn deliver_paykit_activation(
                 order.stock_held
                     && order
                         .hold_expires_at
-                        .is_some_and(|deadline| guard_now < deadline)
+                        .zip(order.paykit_payment_window_seconds)
+                        .is_some_and(|(deadline, seconds)| {
+                            crate::payment_methods::upstream_window_fits(
+                                deadline,
+                                guard_now,
+                                i64::from(seconds),
+                            )
+                        })
             };
             let activation_allowed =
                 hold_live && activation_cutoff.is_some_and(|deadline| guard_now < deadline);

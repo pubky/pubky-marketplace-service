@@ -2484,6 +2484,136 @@ async fn locks_accepts_an_order_whose_request_was_refused(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+async fn hold_expires_at(pool: &PgPool, order_id: &str) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT hold_expires_at FROM orders WHERE id = $1")
+        .bind(uuid(order_id))
+        .fetch_one(pool)
+        .await
+        .expect("order row")
+}
+
+/// Leaves `seconds` of the order's hold.
+async fn shorten_hold(f: &Fixture, order_id: &str, seconds: i64) -> DateTime<Utc> {
+    sqlx::query_scalar(
+        "UPDATE orders SET hold_expires_at = $2 WHERE id = $1 RETURNING hold_expires_at",
+    )
+    .bind(uuid(order_id))
+    .bind(f.app.clock.now() + Duration::seconds(seconds))
+    .fetch_one(&f.app.pool)
+    .await
+    .expect("order row")
+}
+
+fn prepare_calls(paykit: &FakePaykit) -> usize {
+    paykit
+        .calls()
+        .iter()
+        .filter(|call| call.path == "/marketplace/payment-requests/prepare")
+        .count()
+}
+
+/// Refusing and choosing again never holds the item longer than the first
+/// request did.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn choosing_again_never_holds_the_item_past_the_first_deadline(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let mut active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let first_deadline = active.deadline;
+    let mut hold = hold_expires_at(&pool, &order_id).await.expect("a hold");
+    for round in 1..=3 {
+        assert_eq!(refuse(&f, &active, at(round)).await, 1, "round {round}");
+        assert_eq!(hold_expires_at(&pool, &order_id).await, Some(hold));
+        let (status, body) = bind(&f, &order_id, "paykit").await;
+        assert_eq!(status, StatusCode::OK, "round {round}: {body}");
+        assert_eq!(hold_expires_at(&pool, &order_id).await, Some(hold));
+        drain(&f).await;
+        let stored = facts(&pool, &order_id).await;
+        assert_eq!(stored.paykit_request_state.as_deref(), Some("pending"));
+        let deadline = stored.paykit_expires_at.expect("deadline");
+        assert!(deadline <= first_deadline, "round {round}: {deadline}");
+        let shortened = hold_expires_at(&pool, &order_id).await.expect("a hold");
+        assert!(shortened <= hold, "round {round}: {shortened}");
+        hold = shortened;
+        active = Active {
+            invoice: stored.paykit_invoice_id.expect("invoice"),
+            deadline,
+            order: active.order,
+        };
+    }
+
+    // The hold also bounds a payment on another rail.
+    assert_eq!(refuse(&f, &active, at(4)).await, 1);
+    let left = shorten_hold(&f, &order_id, 600).await;
+    bind_paypal_method(&f.app, &f.seller, &f.buyer, &order_id).await;
+    assert_eq!(hold_expires_at(&pool, &order_id).await, Some(left));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn too_little_time_after_a_refusal_starts_no_payment(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    assert_eq!(refuse(&f, &active, at(1)).await, 1);
+    let prepared = prepare_calls(&f.paykit);
+    // A Paykit request needs time to be published on top of the payment.
+    for (method, seconds) in [
+        ("paykit", 535),
+        ("paykit", 0),
+        ("paypal", 295),
+        ("paypal", 0),
+    ] {
+        if method == "paypal" {
+            put_config(
+                &f.app,
+                &f.seller.token,
+                json!({ "bitcoin_enabled": true, "paypal_merchant_email": "merchant@example.com" }),
+            )
+            .await;
+        }
+        let left = shorten_hold(&f, &order_id, seconds).await;
+        let (status, body) = bind(&f, &order_id, method).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {seconds}: {body}");
+        assert_eq!(body["error"]["code"], json!("INVALID_STATE"));
+        assert_eq!(
+            body["error"]["reason"],
+            json!("hold_unavailable"),
+            "{method} {seconds}"
+        );
+        assert_eq!(facts(&pool, &order_id).await.payment_method, None);
+        assert_eq!(hold_expires_at(&pool, &order_id).await, Some(left));
+    }
+    assert_eq!(
+        prepare_calls(&f.paykit),
+        prepared,
+        "no request was prepared"
+    );
+}
+
+/// A request whose publication slipped would end after the hold: it is never
+/// published.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_new_request_published_too_late_for_the_hold_is_voided(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    assert_eq!(refuse(&f, &active, at(1)).await, 1);
+    let (status, body) = bind(&f, &order_id, "paykit").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let activations = |paykit: &FakePaykit| {
+        paykit
+            .calls()
+            .iter()
+            .filter(|call| call.path == "/marketplace/payment-requests/activate")
+            .count()
+    };
+    let before = activations(&f.paykit);
+    f.app.clock.advance_seconds(200);
+    drain(&f).await;
+    assert_eq!(activations(&f.paykit), before);
+    assert_eq!(facts(&pool, &order_id).await.payment_method, None);
+}
+
 type Report = (PaykitStatusOutcome, Option<PaykitDeliveryState>);
 
 /// A status route that takes its time over one request: it says when it was

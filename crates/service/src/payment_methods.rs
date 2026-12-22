@@ -71,15 +71,40 @@ const CONFIG_COLUMNS: &str =
 /// upstream two-phase binds. See `docs/paykit-upstream-inventory-hold.md`.
 pub const UPSTREAM_HOLD_CLOCK_SKEW_SECONDS: i64 = 60;
 
-/// The shortest upstream payment window an auction winner is offered. A
-/// winner whose reservation leaves less is refused the bitcoin bind.
-pub const AUCTION_MIN_PAYMENT_WINDOW_SECONDS: i64 = 300;
+/// The shortest payment window offered on a hold that cannot move: an auction
+/// winner's reservation, or a hold kept from a refused request. With less left
+/// the bind is refused.
+pub const MIN_PAYMENT_WINDOW_SECONDS: i64 = 300;
 
-/// Time an auction winner's upstream activation has to land after the bind,
-/// taken off the capped payment window on top of the skew margins, so one
+/// Time an upstream activation has to land after a bind on such a hold, taken
+/// off the capped payment window on top of the skew margins, so one
 /// failed activate and its outbox lease retry still fit before the guard
 /// refuses (`UPSTREAM_HOLD_CLOCK_SKEW_SECONDS` covers clocks, not retries).
-pub const AUCTION_ACTIVATION_SLACK_SECONDS: i64 = 180;
+pub const ACTIVATION_SLACK_SECONDS: i64 = 180;
+
+/// The longest payment window an upstream bind may open at `now` for a hold
+/// that ends at `hold_deadline`: it ends one skew margin before the hold and
+/// leaves [`ACTIVATION_SLACK_SECONDS`] for the activation to land. `None` when
+/// less than [`MIN_PAYMENT_WINDOW_SECONDS`] is left.
+fn upstream_window_within(hold_deadline: DateTime<Utc>, now: DateTime<Utc>) -> Option<i64> {
+    let remaining = (hold_deadline - now).num_seconds()
+        - UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
+        - ACTIVATION_SLACK_SECONDS;
+    (remaining >= MIN_PAYMENT_WINDOW_SECONDS).then_some(remaining)
+}
+
+/// Whether an upstream payment window of `payment_window_seconds`, started at
+/// `activation_at`, still ends inside the hold with Paykit's activation clock
+/// allowed one skew margin ahead.
+pub(crate) fn upstream_window_fits(
+    hold_deadline: DateTime<Utc>,
+    activation_at: DateTime<Utc>,
+    payment_window_seconds: i64,
+) -> bool {
+    activation_at
+        + chrono::Duration::seconds(payment_window_seconds + UPSTREAM_HOLD_CLOCK_SKEW_SECONDS)
+        <= hold_deadline
+}
 
 /// Where an upstream auction bind may end inside the winner's reservation.
 /// This is the one place the arithmetic lives: the bind caps the payment
@@ -95,34 +120,33 @@ pub struct UpstreamAuctionWindow {
 /// The window an upstream bitcoin bind may open at `now` for a winner whose
 /// reservation ends at `reservation_expires_at`: the payment window ends one
 /// skew margin before the shown hold (itself one margin before the
-/// reservation), leaving [`AUCTION_ACTIVATION_SLACK_SECONDS`] for the
+/// reservation), leaving [`ACTIVATION_SLACK_SECONDS`] for the
 /// activation to land. `None` when less than
-/// [`AUCTION_MIN_PAYMENT_WINDOW_SECONDS`] is left.
+/// [`MIN_PAYMENT_WINDOW_SECONDS`] is left.
 pub fn upstream_auction_window(
     reservation_expires_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<UpstreamAuctionWindow> {
-    let remaining = (reservation_expires_at - now).num_seconds()
-        - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
-        - AUCTION_ACTIVATION_SLACK_SECONDS;
-    (remaining >= AUCTION_MIN_PAYMENT_WINDOW_SECONDS).then(|| UpstreamAuctionWindow {
+    let hold_deadline =
+        reservation_expires_at - chrono::Duration::seconds(UPSTREAM_HOLD_CLOCK_SKEW_SECONDS);
+    upstream_window_within(hold_deadline, now).map(|remaining| UpstreamAuctionWindow {
         max_payment_window_seconds: remaining,
-        hold_deadline: reservation_expires_at
-            - chrono::Duration::seconds(UPSTREAM_HOLD_CLOCK_SKEW_SECONDS),
+        hold_deadline,
     })
 }
 
-/// Whether an upstream payment window of `payment_window_seconds`, started at
-/// `activation_at`, still ends inside the shown hold with Paykit's activation
-/// clock allowed one skew margin ahead.
+/// [`upstream_window_fits`] for an auction order's shown hold, one margin
+/// before its reservation ends.
 pub fn upstream_auction_window_fits(
     reservation_expires_at: DateTime<Utc>,
     activation_at: DateTime<Utc>,
     payment_window_seconds: i64,
 ) -> bool {
-    activation_at
-        + chrono::Duration::seconds(payment_window_seconds + 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS)
-        <= reservation_expires_at
+    upstream_window_fits(
+        reservation_expires_at - chrono::Duration::seconds(UPSTREAM_HOLD_CLOCK_SKEW_SECONDS),
+        activation_at,
+        payment_window_seconds,
+    )
 }
 
 #[derive(Clone)]
@@ -2248,6 +2272,7 @@ async fn bind_payment_method_inner(
             );
         }
     }
+    let kept_hold = crate::handlers::holds::kept_hold_deadline(&order);
     let order = match crate::handlers::holds::acquire_payment_hold(
         &mut tx,
         order,
@@ -2623,13 +2648,14 @@ async fn bind_payment_method_inner(
         // request has no satoshi amount of its own to send.
         let amount_sats = bitcoin_quote.as_ref().map(|(_, sats)| *sats);
         // An auction order's hold is the winner's reservation, which never
-        // extends (the auction deadline). Upstream fixes the window at
-        // prepare and starts it at activation, so cap it to end one skew
-        // margin before the shown hold (itself one margin before the
-        // reservation), leaving `AUCTION_ACTIVATION_SLACK_SECONDS` for the
-        // activation to land; the activation guard enforces the same bound.
+        // extends (the auction deadline), and neither does a hold kept from
+        // a refused request. Upstream fixes the window at prepare and starts
+        // it at activation, so cap it to end one skew margin before the shown
+        // hold (an auction's is one margin before the reservation), leaving
+        // `ACTIVATION_SLACK_SECONDS` for the activation to land; the
+        // activation guard enforces the same bound.
         let mut payment_window_seconds = state.config.bitcoin_payment_window_seconds;
-        let mut auction_hold_cap: Option<DateTime<Utc>> = None;
+        let mut hold_cap: Option<DateTime<Utc>> = None;
         if paykit.api() == PaykitApi::Upstream && order.auction_aggregate_id.is_some() {
             match upstream_auction_reservation_expires_at
                 .and_then(|deadline| upstream_auction_window(deadline, now))
@@ -2637,7 +2663,7 @@ async fn bind_payment_method_inner(
                 Some(window) => {
                     payment_window_seconds =
                         payment_window_seconds.min(window.max_payment_window_seconds);
-                    auction_hold_cap = Some(window.hold_deadline);
+                    hold_cap = Some(window.hold_deadline);
                 }
                 None => {
                     let _ = tx.rollback().await;
@@ -2648,6 +2674,17 @@ async fn bind_payment_method_inner(
                     );
                 }
             }
+        } else if let (PaykitApi::Upstream, Some(deadline)) = (paykit.api(), kept_hold) {
+            let Some(remaining) = upstream_window_within(deadline, now) else {
+                let _ = tx.rollback().await;
+                return method_error(
+                    ErrorCode::InvalidState,
+                    "hold_unavailable",
+                    crate::handlers::holds::TOO_LITTLE_TIME_COPY,
+                );
+            };
+            payment_window_seconds = payment_window_seconds.min(remaining);
+            hold_cap = Some(deadline);
         }
         let expires_at = updated_order
             .hold_expires_at
@@ -2920,7 +2957,7 @@ async fn bind_payment_method_inner(
             hold_extension_seconds
                 .and_then(chrono::Duration::try_seconds)
                 .and_then(|extension| prepare_expires_at.checked_add_signed(extension))
-                .map(|hold| auction_hold_cap.map_or(hold, |cap| hold.min(cap)))
+                .map(|hold| hold_cap.map_or(hold, |cap| hold.min(cap)))
         } else {
             None
         };
@@ -4772,7 +4809,7 @@ mod upstream_auction_window_tests {
         let window = upstream_auction_window(reservation, at(0)).expect("room to pay");
         assert_eq!(
             window.max_payment_window_seconds,
-            1_200 - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS - AUCTION_ACTIVATION_SLACK_SECONDS
+            1_200 - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS - ACTIVATION_SLACK_SECONDS
         );
         assert_eq!(
             window.hold_deadline,
@@ -4785,21 +4822,21 @@ mod upstream_auction_window_tests {
         ));
         assert!(upstream_auction_window_fits(
             reservation,
-            at(AUCTION_ACTIVATION_SLACK_SECONDS),
+            at(ACTIVATION_SLACK_SECONDS),
             window.max_payment_window_seconds
         ));
         assert!(!upstream_auction_window_fits(
             reservation,
-            at(AUCTION_ACTIVATION_SLACK_SECONDS + 1),
+            at(ACTIVATION_SLACK_SECONDS + 1),
             window.max_payment_window_seconds
         ));
     }
 
     #[test]
     fn a_reservation_with_less_than_the_minimum_window_left_offers_none() {
-        let shortest = AUCTION_MIN_PAYMENT_WINDOW_SECONDS
+        let shortest = MIN_PAYMENT_WINDOW_SECONDS
             + 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
-            + AUCTION_ACTIVATION_SLACK_SECONDS;
+            + ACTIVATION_SLACK_SECONDS;
         assert!(upstream_auction_window(at(shortest), at(0)).is_some());
         assert!(upstream_auction_window(at(shortest - 1), at(0)).is_none());
         assert!(upstream_auction_window(at(-10), at(0)).is_none());
