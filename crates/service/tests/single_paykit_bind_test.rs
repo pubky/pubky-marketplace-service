@@ -1931,6 +1931,35 @@ async fn an_unknown_not_credited_reason_is_reviewed_like_the_wrong_amount(pool: 
     }
 }
 
+/// The amount decides when only this service finds it wrong: the seller reads
+/// about the amount, whatever else paykit-server says about the transfer.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_late_transfer_of_another_amount_than_offered_is_reviewed_for_it(pool: PgPool) {
+    for over in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let mut now = at(1);
+        if over {
+            now = hold_expires_at(&pool, order_id).await.expect("a hold");
+            expire_due_payment_windows(&f.app.state, now)
+                .await
+                .expect("expiry runs");
+        }
+        let mut leg = usdt_leg(1, false, false, false);
+        leg["amount_matched"] = json!(true);
+        leg["not_credited"] = json!("late");
+        f.paykit
+            .set_marketplace_status(active.invoice, mismatched_usdt_status(&active, leg));
+        assert_eq!(poll_now(&f.app, now).await, 1, "over {over}");
+        assert_eq!(
+            payment_and_reason(&pool, order_id).await,
+            ("manual_review".into(), Some("amount_mismatch".into())),
+            "over {over}"
+        );
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn not_credited_never_decides_whether_usdt_pays(pool: PgPool) {
     for not_credited in [Value::Null, json!("late")] {

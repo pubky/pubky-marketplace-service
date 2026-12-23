@@ -2746,6 +2746,17 @@ impl<'a> Settlement<'a> {
             .and_then(|usdt| usdt.not_credited)
             .unwrap_or(BitcoinReviewNotice::AmountMismatch)
     }
+
+    /// Why late money does not settle `order`, if it doesn't. When only the
+    /// amount offered here says so, the amount is why.
+    fn not_credited(&self, order: &crate::model::OrderRow) -> Option<BitcoinReviewNotice> {
+        if self.amount_matched {
+            observed_differs_from_offer(order, self.observation)
+                .then_some(BitcoinReviewNotice::AmountMismatch)
+        } else {
+            Some(self.review_notice())
+        }
+    }
 }
 
 /// The most confirmations a payment shows. Clients read 0 to 6 and refuse a
@@ -3061,14 +3072,12 @@ async fn apply_confirmed_paykit_payment(
         let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
             anyhow::bail!("paykit order {} is missing", row.id);
         };
-        let not_credited = (!amount_matched || observed_differs_from_offer(&order, observation))
-            .then_some(review_notice);
         match Box::pin(apply_late_money(
             &mut tx,
             keys,
             &payment,
             &order,
-            not_credited,
+            facts.not_credited(&order),
             order.seller_confirms_paykit_payment(),
             row.id,
             &row.buyer_pubky,
@@ -3498,15 +3507,12 @@ async fn apply_confirmed_paykit_payment(
                     );
                     return Ok(false);
                 }
-                let not_credited = (!amount_matched
-                    || observed_differs_from_offer(&order, observation))
-                .then_some(review_notice);
                 match Box::pin(apply_late_money(
                     &mut tx,
                     keys,
                     &payment,
                     &order,
-                    not_credited,
+                    facts.not_credited(&order),
                     order.seller_confirms_paykit_payment(),
                     row.id,
                     &row.buyer_pubky,
