@@ -26,6 +26,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::clock::format_timestamp;
+use crate::handlers::BitcoinReviewNotice;
 use crate::model::OrderRow;
 use crate::payment_attempt::OfferedAssets;
 use crate::payments::PaykitUsdtObservation;
@@ -99,8 +100,8 @@ pub fn is_valid_address(input: &str) -> bool {
 }
 
 /// A USDT transfer as one order shows it.
-struct ShownTransfer<'a> {
-    tx_hash: &'a str,
+struct ShownTransfer {
+    tx_hash: String,
     observed_units: Option<u64>,
     /// Whether Paykit credited it to the order.
     credited: bool,
@@ -108,76 +109,157 @@ struct ShownTransfer<'a> {
     has_address: bool,
 }
 
-/// Whether a USDT transfer that paykit-server reports for an order already
-/// counts for another one here: Paykit credited it to that order, or the
-/// seller accepted or refunded it there. A buyer can report one transfer for
-/// several orders, and paykit-server knows nothing of what a seller decided.
-pub async fn transfer_counts_elsewhere(
-    executor: impl sqlx::PgExecutor<'_>,
-    order_id: Uuid,
-    usdt: &PaykitUsdtObservation,
-) -> Result<bool, sqlx::Error> {
-    let transfer = ShownTransfer {
-        tx_hash: &usdt.tx_hash,
-        observed_units: usdt.observed_units,
-        credited: usdt.amount_matched && usdt.paid_on_time,
-        has_address: usdt.payment_address.is_some(),
-    };
-    counts_elsewhere(executor, order_id, &transfer).await
+impl ShownTransfer {
+    fn reported(usdt: &PaykitUsdtObservation) -> Self {
+        Self {
+            tx_hash: usdt.tx_hash.clone(),
+            observed_units: usdt.observed_units,
+            credited: usdt.paid(),
+            has_address: usdt.payment_address.is_some(),
+        }
+    }
+
+    /// As it was last reported. `settled` says that the order was paid without
+    /// a review, which only a credit does. `None` if the order doesn't say what
+    /// Paykit said, as an order in review from before that was kept.
+    fn stored(order: &OrderRow, settled: bool) -> Option<Self> {
+        let observation = order.paykit_observation.as_ref()?;
+        Some(Self {
+            tx_hash: observation["txid"].as_str()?.to_ascii_lowercase(),
+            observed_units: observation["observed_units"].as_u64(),
+            credited: observation["credited"]
+                .as_bool()
+                .or(settled.then_some(true))?,
+            has_address: order.payment_address.is_some(),
+        })
+    }
 }
 
-/// [`transfer_counts_elsewhere`] for the transfer an order is refunded for,
-/// as it was last read. One that Paykit credited to the order paid it, so its
-/// refund is never owed elsewhere.
-pub async fn refund_counts_elsewhere(
-    executor: impl sqlx::PgExecutor<'_>,
-    order: &OrderRow,
+/// Reads a reported USDT transfer as `used_elsewhere` if it already counts for
+/// another order here. Returns whether that is news. A buyer can report one
+/// transfer for several orders, and Paykit knows nothing of what a seller
+/// decided.
+///
+/// Every transaction that settles an order with the transfer, or puts it in
+/// review, calls this once it holds the payment and order rows and before it
+/// takes any other lock. Until it ends, the transfer can count for no other
+/// order.
+pub async fn attribute_transfer(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    usdt: &mut PaykitUsdtObservation,
 ) -> Result<bool, sqlx::Error> {
-    let Some(observation) = &order.paykit_observation else {
-        return Ok(false);
-    };
-    let Some(tx_hash) = observation["txid"].as_str() else {
-        return Ok(false);
-    };
-    if observation["amount_matched"] == json!(true) {
+    if usdt.not_credited == Some(BitcoinReviewNotice::UsedElsewhere)
+        || !counts_elsewhere(tx, order_id, &ShownTransfer::reported(usdt)).await?
+    {
         return Ok(false);
     }
-    let transfer = ShownTransfer {
-        tx_hash,
-        observed_units: observation["observed_units"].as_u64(),
-        credited: false,
-        has_address: order.payment_address.is_some(),
-    };
-    counts_elsewhere(executor, order.id, &transfer).await
+    usdt.mark_used_elsewhere();
+    Ok(true)
 }
 
-/// One transaction can carry several transfers, and a status names only the
-/// hash and the amount. Paykit credits a transfer once and names its address
-/// on one order, so two orders that are both credited, or both have an
-/// address, have a transfer each. A credit moves the address to its order, so
-/// one that an earlier order kept doesn't tell a credited transfer apart.
-async fn counts_elsewhere(
-    executor: impl sqlx::PgExecutor<'_>,
-    order_id: Uuid,
-    transfer: &ShownTransfer<'_>,
+/// [`attribute_transfer`] for the transfer an order was paid with, before the
+/// seller accepts or refunds it: whether it counts for something else, or
+/// that can't be ruled out. The caller holds the order row as `order` shows it.
+pub async fn stored_transfer_counts_elsewhere(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
 ) -> Result<bool, sqlx::Error> {
+    if order.payment_method.as_deref() != Some("paykit")
+        || order.payment_asset.as_deref() != Some(REFUND_ASSET)
+    {
+        return Ok(false);
+    }
+    // Paykit can say it of something that is no order here.
+    let (told, settled): (bool, bool) = sqlx::query_as(
+        "SELECT review_reason IS NOT DISTINCT FROM 'used_elsewhere', \
+         state = 'confirmed' AND resolution_outcome IS NULL \
+         FROM payments WHERE order_id = $1",
+    )
+    .bind(order.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    match ShownTransfer::stored(order, settled) {
+        Some(transfer) if !told => counts_elsewhere(tx, order.id, &transfer).await,
+        _ => Ok(true),
+    }
+}
+
+/// Whether the transfer counts for another order: it was refunded there, its
+/// seller accepted it, or Paykit credited it and that order wasn't given up.
+/// What an order says once its transfer is `used_elsewhere` doesn't count.
+///
+/// One transaction can carry several transfers, and a status names only the
+/// hash and the amount. Paykit credits a transfer once, and names the address
+/// of one it didn't credit on one order only. So two credited orders have a
+/// transfer each, and so have two uncredited ones with an address. An address
+/// says nothing next to a credit: the transfer may have moved there since it
+/// was read.
+///
+/// Orders reviewed before the transfer was kept don't say which one they were
+/// paid with. They count by the amount, for orders the transfer can still pay:
+/// Paykit credits none that is more than two hours older than the request.
+async fn counts_elsewhere(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    transfer: &ShownTransfer,
+) -> Result<bool, sqlx::Error> {
+    // Orders with the same transfer lock different rows, so they wait for each
+    // other here, and each sees what the one before it decided.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('usdt-transfer|' || $1, 0))")
+        .bind(&transfer.tx_hash)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
-         WHERE o.id <> $1 AND o.payment_asset = 'USDT' \
-         AND o.paykit_observation->>'txid' = $2 \
-         AND o.paykit_observation->'observed_units' = $3 \
-         AND CASE WHEN o.paykit_observation->'amount_matched' = 'true' THEN NOT $4 \
-             ELSE o.external_refund IS NOT NULL OR (p.state = 'confirmed' \
-                  AND p.review_reason IS DISTINCT FROM 'used_elsewhere') END \
-         AND ($4 OR NOT $5 OR o.payment_address IS NULL))",
+         WHERE o.id <> $1 AND o.payment_asset = 'USDT' AND o.payment_method = 'paykit' \
+         AND ((lower(o.paykit_observation->>'txid') = $2 \
+               AND COALESCE((o.paykit_observation->>'observed_units')::bigint = $3, TRUE)) \
+              OR (lower(o.paykit_observation->>'txid') IS NULL \
+                  AND COALESCE(o.payment_amount_minor = $3, TRUE) \
+                  AND COALESCE(COALESCE(p.manual_review_entered_at, p.resolved_at) \
+                      + INTERVAL '1 day' > (SELECT created_at FROM orders WHERE id = $1), TRUE))) \
+         AND (o.external_refund IS NOT NULL \
+              OR (p.review_reason IS DISTINCT FROM 'used_elsewhere' \
+                  AND (p.state = 'confirmed' \
+                       OR (p.resolution_outcome IS DISTINCT FROM 'abandoned' \
+                           AND COALESCE(o.paykit_observation->'credited', \
+                                        o.paykit_observation->'amount_matched') = 'true')))) \
+         AND NOT COALESCE(CASE WHEN $4 \
+                          THEN COALESCE(o.paykit_observation->'credited' = 'true', \
+                               p.state = 'confirmed' AND p.resolution_outcome IS NULL) \
+                          ELSE $5 AND o.payment_address IS NOT NULL \
+                               AND o.paykit_observation->'credited' = 'false' END, FALSE))",
     )
     .bind(order_id)
-    .bind(transfer.tx_hash)
-    .bind(json!(transfer.observed_units))
+    .bind(&transfer.tx_hash)
+    .bind(
+        transfer
+            .observed_units
+            .and_then(|units| i64::try_from(units).ok()),
+    )
     .bind(transfer.credited)
     .bind(transfer.has_address)
-    .fetch_one(executor)
+    .fetch_one(&mut **tx)
     .await
+}
+
+/// Whether a report is about the transfer the order was paid with. A request
+/// can get a second one, which says nothing about the first.
+pub fn is_transfer_of(order: &OrderRow, usdt: &PaykitUsdtObservation) -> bool {
+    let observation = order.paykit_observation.as_ref();
+    match observation.and_then(|observation| Some((observation, observation["txid"].as_str()?))) {
+        Some((observation, txid)) => {
+            txid.eq_ignore_ascii_case(&usdt.tx_hash)
+                && observation["observed_units"].as_u64() == usdt.observed_units
+        }
+        None => {
+            usdt.observed_units
+                == order
+                    .payment_amount_minor
+                    .and_then(|units| u64::try_from(units).ok())
+        }
+    }
 }
 
 /// Whether `input` is an Arbitrum transaction hash: `0x` and 64 lower-case

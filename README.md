@@ -1304,12 +1304,23 @@ working unchanged (Bitcoin only, its projection unchanged).
   more than one order, and Paykit can credit one that was too late for an
   earlier order to a later one. It counts once here: as soon as it is credited
   to an order, or a seller has accepted or refunded it on one, it is
-  `used_elsewhere` on every other. An order already in review, or closed as
-  `abandoned` without a refund, takes that reason and the seller is told again,
-  and a refund for the transfer is refused there with that reason (409). One
-  transaction can carry several transfers: orders that show the same hash count
-  as having one each if the amounts differ, if Paykit has credited both, or if
-  neither is credited and Paykit names an address on both.
+  `used_elsewhere` on every other. An order closed as `abandoned` without a
+  refund doesn't count. The order keeps what Paykit said of the transfer
+  (`paykit_observation`: its hash, its amount and `credited`), and the check
+  runs in the transaction that settles, resolves or refunds an order, one at a
+  time for each transfer. An order already in review, or closed as `abandoned`
+  without a refund, takes the reason and the seller is told again. A refund is
+  refused there with that reason (409), and so is accepting the transfer while
+  the order doesn't show the reason yet; a seller who was told can still
+  resolve as `paid` to give the item away. A seller can't confirm such an order
+  either (`confirmation_observation_mismatch`): it goes to review. An order from
+  before the service kept Paykit's word is refused in the same way until the
+  next report brings it. One transaction can carry several transfers: orders
+  that show the same hash count as having one each if the amounts differ, if
+  Paykit has credited both, or if neither is credited and Paykit names an
+  address on both. In any other case only one of them counts: money that did
+  arrive twice is returned from the wallet and the order resolved as
+  `abandoned`.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`

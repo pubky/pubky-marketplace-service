@@ -262,6 +262,10 @@ pub struct PaykitObservation {
     /// The USDT0 amount observed, in millionths (USDT legs only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_units: Option<u64>,
+    /// Whether Paykit credited the transfer to the request (USDT legs only).
+    /// A matching amount alone doesn't say so: a late transfer can have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credited: Option<bool>,
 }
 
 /// The validated per-poll facts: the creator's CURRENT allocation mode —
@@ -385,6 +389,7 @@ impl PaykitUsdtObservation {
             confirmations: Some(self.confirmations),
             asset: Some(AcceptedAsset::Usdt),
             observed_units: self.observed_units,
+            credited: Some(self.paid()),
         }
     }
 }

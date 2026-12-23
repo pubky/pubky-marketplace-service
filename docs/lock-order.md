@@ -27,6 +27,20 @@ one seller therefore serialize at the lock: `eu_fence_test` pays eight open
 orders at the last slot concurrently, and `annual_cap_at_payment_test` polls two
 settled Bitcoin payments at once.
 
+## A USDT transfer after its order
+
+A buyer can report one USDT transfer for several orders. Every transaction that
+settles such an order or puts it in review, and every one that accepts or
+refunds it, locks the payment and order rows (`refund.record_external` only the
+order row), then takes `pg_advisory_xact_lock(hashtextextended('usdt-transfer|'
+|| hash, 0))` with the hash in lower case, and only then checks whether the
+transfer counts for another order (`refund_destination::counts_elsewhere`). It
+comes before the refund hash, the seller lock and every reservation, drop,
+listing and variant row. Two orders with one transfer hold different rows and
+serialize at this lock; the second sees what the first decided. Nothing waits
+for another order's row while holding it. `single_paykit_bind_test` runs two
+refunds, and a refund and a settlement, over one transfer at once.
+
 ## A refund hash after its order
 
 `refund.record_external` on a USDT order locks the order row, then takes

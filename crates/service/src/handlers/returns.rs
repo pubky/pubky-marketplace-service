@@ -522,11 +522,11 @@ pub async fn record_external_refund(
     // by its Arbitrum transaction hash. The address is copied into the
     // record, so a later change cannot rewrite what was recorded.
     let usdt_destination = if is_usdt_order(&order) {
-        if refund_destination::refund_counts_elsewhere(&mut **tx, &order).await? {
+        if refund_destination::stored_transfer_counts_elsewhere(tx, &order).await? {
             return Ok(Err(CommandFailure::refused_with_reason(
                 crate::refusal_audit::RefusalKind::InvalidState,
                 ErrorCode::InvalidState,
-                "The buyer's transfer already counts for another order.",
+                "The buyer's transfer already counts for something else, or that can't be ruled out yet.",
                 REASON_USED_ELSEWHERE,
             )));
         }

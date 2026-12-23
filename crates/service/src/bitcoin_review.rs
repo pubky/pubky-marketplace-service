@@ -129,11 +129,12 @@ pub fn observation_json(
         "observed_at": format_timestamp(now),
         "disappeared": disappeared,
     });
-    // Only a USDT leg names its rail and amount, so every Bitcoin
-    // observation document stays byte for byte what it was.
+    // Only a USDT leg names its rail and amount, and whether Paykit credited
+    // it, so every Bitcoin observation document stays byte for byte what it was.
     if let Some(asset) = observation.asset {
         document["asset"] = json!(asset);
         document["observed_units"] = json!(observation.observed_units);
+        document["credited"] = json!(observation.credited);
     }
     document
 }
@@ -552,6 +553,8 @@ enum SellerConfirmFailure {
     /// The order is not inside `awaiting_seller_confirmation` (never was, or
     /// the reaper or another confirmation won).
     NotAwaiting,
+    /// The USDT transfer the order waits with counts for something else.
+    UsedElsewhere,
     /// The fulfilment effects refused the payment.
     Effects(crate::result::CommandFailure),
     /// The order has no bind-time pin to resolve against.
@@ -570,6 +573,12 @@ impl SellerConfirmFailure {
                 ErrorCode::InvalidState,
                 review_reason(ReviewReason::OrderNotAwaitingConfirmation),
                 "This order is not awaiting seller confirmation.",
+            ),
+            Self::UsedElsewhere => review_error(
+                ErrorCode::InvalidState,
+                review_reason(ReviewReason::ConfirmationObservationMismatch),
+                "The buyer's transfer already counts for something else, or that can't be ruled \
+                 out yet, so it can't be confirmed as paid. It goes to review.",
             ),
             Self::Effects(failure) => review_error(
                 failure.code(),
@@ -644,6 +653,17 @@ async fn confirm_awaiting_payment(
             "payment confirmation",
             &"payment left awaiting_entitlement mid-confirm",
         ));
+    }
+    // `order` was read before the locks, and a report may have come since.
+    let current = fetch_order_for_update(tx, order_id)
+        .await
+        .map_err(|error| Failure::internal("order re-read", &error))?
+        .ok_or_else(|| Failure::internal("order re-read", &"order row missing"))?;
+    if refund_destination::stored_transfer_counts_elsewhere(tx, &current)
+        .await
+        .map_err(|error| Failure::internal("transfer check", &error))?
+    {
+        return Err(Failure::UsedElsewhere);
     }
     sqlx::query(
         "UPDATE orders SET paykit_observed_sats = COALESCE(\
@@ -1255,8 +1275,8 @@ async fn resolve_bitcoin_payment_inner(
             Some(resolution_id),
             ErrorCode::InvalidState,
             ReviewReason::UsedElsewhere,
-            "The buyer's transfer already counts for another order, so it cannot be refunded on \
-             this one. Resolve this order as abandoned.",
+            "The buyer's transfer already counts for something else, or that can't be ruled out \
+             yet, so it can't be accepted or refunded on this order. Resolve it as abandoned.",
         ),
         Err(ResolutionFailure::StockUnavailable) => audited_resolve_refusal(
             &state,
@@ -1306,7 +1326,8 @@ pub(crate) enum ResolutionFailure {
     RefundRequired,
     /// No amount received was recorded, so a refund has none to follow.
     RefundPaymentUnknown,
-    /// The USDT transfer already counts for another order.
+    /// The USDT transfer already counts for something else, or that can't be
+    /// ruled out yet.
     UsedElsewhere,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
@@ -1363,6 +1384,23 @@ pub(crate) async fn apply_manual_review_resolution(
     if input.outcome == "paid" && payment.review_reason.as_deref() == Some("refund_required") {
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::RefundRequired);
+    }
+    // A seller who was told that the transfer counts for something else can
+    // still give the item away.
+    let takes_transfer = match input.outcome {
+        "refunded" => true,
+        "paid" => {
+            payment.review_reason.as_deref() != Some(BitcoinReviewNotice::UsedElsewhere.as_str())
+        }
+        _ => false,
+    };
+    if takes_transfer
+        && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("transfer check".into(), e.to_string()))?
+    {
+        let _ = tx.rollback().await;
+        return Err(ResolutionFailure::UsedElsewhere);
     }
     let exit_state = match input.outcome {
         "paid" | "refunded" => "confirmed",
@@ -2744,12 +2782,6 @@ async fn apply_refunded_effects(
     // is the USDT amount received in order units, sent to the address the
     // buyer confirmed, which is copied into the record.
     let usdt_destination = if is_usdt_order(order) {
-        if refund_destination::refund_counts_elsewhere(&mut **tx, order)
-            .await
-            .map_err(|e| ResolutionFailure::Internal("refund transfer".into(), e.to_string()))?
-        {
-            return Err(ResolutionFailure::UsedElsewhere);
-        }
         let destination = refund_destination::fetch(tx, order.id)
             .await
             .map_err(|e| ResolutionFailure::Internal("refund destination".into(), e.to_string()))?
