@@ -1315,8 +1315,7 @@ pub const fn refusal_kind_for_review_reason(
         | ReviewReason::RefundDestinationRequired
         | ReviewReason::RefundRailUnknown
         | ReviewReason::RefundPaymentUnknown
-        | ReviewReason::RefundAmountUnrecordable
-        | ReviewReason::UsedElsewhere => Some(RefusalKind::InvalidState),
+        | ReviewReason::RefundAmountUnrecordable => Some(RefusalKind::InvalidState),
     }
 }
 

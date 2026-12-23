@@ -2652,7 +2652,6 @@ async fn claim_due_paykit_orders(
                   OR ((p.state = 'manual_review' OR p.resolution_outcome = 'abandoned') \
                       AND o.payment_asset = 'USDT' AND o.paykit_request_state = 'confirmed' \
                       AND o.paykit_api = 'upstream' AND o.external_refund IS NULL \
-                      AND p.review_reason IS DISTINCT FROM 'used_elsewhere' \
                       AND COALESCE(p.manual_review_entered_at, p.resolved_at) \
                           + INTERVAL '14 days' > $1)) \
              AND o.paykit_request_reference IS NOT NULL \
@@ -2997,15 +2996,12 @@ async fn apply_confirmed_paykit_payment(
         );
         return Ok(false);
     }
-    let mut transfer = facts.usdt.cloned();
-    if let Some(usdt) = &mut transfer {
-        refund_destination::attribute_transfer(&mut tx, row.id, usdt).await?;
+    if let Some(usdt) = facts.usdt {
+        if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
     }
-    let shown = transfer.as_ref().map(PaykitUsdtObservation::as_observation);
-    let facts = match (&transfer, &shown) {
-        (Some(usdt), Some(observation)) => Settlement::usdt(usdt, observation),
-        _ => facts,
-    };
     let review_notice = facts.review_notice();
     let Settlement {
         amount_matched,
@@ -3463,10 +3459,7 @@ async fn apply_confirmed_paykit_payment(
                 return Ok(false);
             }
             if let Some(usdt) = usdt {
-                let mut usdt = usdt.clone();
-                if refund_destination::attribute_transfer(&mut tx, row.id, &mut usdt).await? {
-                    // Another order took the transfer since the first try. The
-                    // next poll reads this one afresh.
+                if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
                     tx.rollback().await?;
                     return Ok(false);
                 }
@@ -3834,12 +3827,9 @@ async fn apply_shared_manual_observation(
         anyhow::bail!("paykit order {} is missing", row.id);
     };
     if let Some(usdt) = usdt {
-        let mut usdt = usdt.clone();
-        if refund_destination::attribute_transfer(&mut tx, row.id, &mut usdt).await? {
+        if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
             tx.rollback().await?;
-            let observation = usdt.as_observation();
-            let facts = Settlement::usdt(&usdt, &observation);
-            return Box::pin(apply_confirmed_paykit_payment(pool, row, facts, keys, now)).await;
+            return Ok(false);
         }
     }
     // A USDT amount that differs from what paykit-server offered is never
@@ -4653,8 +4643,8 @@ async fn apply_status_outcome(
 /// A USDT0 transfer is in a block while Bitcoin shows no confirmed money:
 /// the order settles on USDT. With confirmed money on both rails the order
 /// takes the manual-review path instead and nothing settles on its own. A
-/// USDT leg that is not in a block yet pays nothing and the Bitcoin leg
-/// decides as a Bitcoin-only status would.
+/// USDT leg that is not in a block yet, or that counts for another order, pays
+/// nothing and the Bitcoin leg decides as a Bitcoin-only status would.
 async fn apply_usdt_observation(
     state: &AppState,
     row: &ClaimedPaykitOrder,
@@ -4663,7 +4653,12 @@ async fn apply_usdt_observation(
     paid_asset: Option<AcceptedAsset>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    if usdt.included() && bitcoin_holds_money(&bitcoin) {
+    if usdt.included()
+        && refund_destination::reported_transfer_counts_elsewhere(&state.pool, row.id, usdt).await?
+    {
+        return Box::pin(apply_status_outcome(state, row, bitcoin, now)).await;
+    }
+    if usdt.included() && bitcoin_money(&bitcoin).is_some() {
         return apply_dual_rail_review(state, row, usdt, &bitcoin, paid_asset, now).await;
     }
     if usdt.included() {
@@ -4696,12 +4691,13 @@ async fn apply_usdt_observation(
     Box::pin(apply_status_outcome(state, row, bitcoin, now)).await
 }
 
-/// Whether the Bitcoin leg of a status holds money on chain.
-fn bitcoin_holds_money(bitcoin: &PaykitStatusOutcome) -> bool {
-    matches!(
-        bitcoin,
-        PaykitStatusOutcome::Confirmed { .. } | PaykitStatusOutcome::AcceptancePending { .. }
-    )
+/// The money the Bitcoin leg of a status holds on chain.
+fn bitcoin_money(bitcoin: &PaykitStatusOutcome) -> Option<&crate::payments::PaykitObservation> {
+    match bitcoin {
+        PaykitStatusOutcome::Confirmed { facts, .. }
+        | PaykitStatusOutcome::AcceptancePending { facts } => Some(&facts.observation),
+        _ => None,
+    }
 }
 
 /// The observation document of an order with money on both rails: the rail
@@ -4771,10 +4767,10 @@ async fn apply_dual_rail_review(
         tx.rollback().await?;
         return Ok(false);
     }
-    let mut usdt = usdt.clone();
-    let elsewhere = refund_destination::attribute_transfer(&mut tx, row.id, &mut usdt).await?;
-    // A transfer that counts for another order is not what paid this one first.
-    let paid_asset = paid_asset.filter(|asset| !(elsewhere && *asset == AcceptedAsset::Usdt));
+    if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let usdt_observation = usdt.as_observation();
     let rail_known = paid_asset.is_some();
     let first_is_usdt = paid_asset == Some(AcceptedAsset::Usdt);
@@ -4784,7 +4780,7 @@ async fn apply_dual_rail_review(
         (&facts.observation, bitcoin_matched, &usdt_observation)
     };
     if rail_known {
-        record_settlement_rail(&mut tx, row.id, first, first_is_usdt.then_some(&usdt), now).await?;
+        record_settlement_rail(&mut tx, row.id, first, first_is_usdt.then_some(usdt), now).await?;
     }
     let (revision,): (i64,) = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
@@ -4984,9 +4980,7 @@ async fn follow_payment_address(
 }
 
 /// Keeps what a USDT refund relies on current until one is recorded: whether
-/// Paykit credited the transfer, the address it names for a refund, and
-/// whether the transfer has come to count for something else, which the seller
-/// is told.
+/// Paykit has credited the transfer, and the address it names for a refund.
 async fn refresh_unrefunded_transfer(
     tx: &mut Transaction<'_, Postgres>,
     row: &ClaimedPaykitOrder,
@@ -4994,76 +4988,136 @@ async fn refresh_unrefunded_transfer(
     usdt: Option<&PaykitUsdtObservation>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    let mut usdt = usdt
-        .filter(|usdt| refund_destination::is_transfer_of(order, usdt))
-        .cloned();
-    let mut refreshed = false;
-    if let Some(usdt) = &mut usdt {
-        refund_destination::attribute_transfer(tx, row.id, usdt).await?;
-        let said = crate::bitcoin_review::observation_json(
+    let own = usdt.filter(|usdt| refund_destination::is_transfer_of(order, usdt));
+    let said = match own {
+        Some(usdt) => crate::bitcoin_review::observation_json(
             "confirmed",
             usdt.amount_matched,
             &usdt.as_observation(),
             now,
             false,
-        );
-        let stored = order.paykit_observation.as_ref();
-        refreshed = ["txid", "credited"]
-            .iter()
-            .any(|key| stored.and_then(|stored| stored.get(key)) != said.get(key));
-        if refreshed {
-            sqlx::query(
-                "UPDATE orders SET updated_at = $3, \
-                 paykit_observation = COALESCE(paykit_observation, '{}') || $2 WHERE id = $1",
-            )
-            .bind(row.id)
-            .bind(said)
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
-        }
+        ),
+        None => serde_json::json!({}),
+    };
+    let stored = order.paykit_observation.as_ref();
+    let mut refreshed = ["txid", "credited"].iter().any(|key| {
+        said.get(key)
+            .is_some_and(|value| stored.and_then(|stored| stored.get(key)) != Some(value))
+    });
+    if refreshed {
+        sqlx::query(
+            "UPDATE orders SET updated_at = $3, \
+             paykit_observation = COALESCE(paykit_observation, '{}') || $2 WHERE id = $1",
+        )
+        .bind(row.id)
+        .bind(said)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
     }
-    let address = usdt
-        .as_ref()
-        .and_then(|usdt| usdt.payment_address.as_deref());
+    let address = own.and_then(|usdt| usdt.payment_address.as_deref());
     refreshed |= follow_payment_address(tx, row.id, address, now).await?;
-    let used_elsewhere = BitcoinReviewNotice::UsedElsewhere;
-    if usdt.and_then(|usdt| usdt.not_credited) != Some(used_elsewhere) {
-        return Ok(refreshed);
-    }
-    let revision: i64 = sqlx::query_scalar(
-        "UPDATE payments SET review_reason = $2, revision = revision + 1, updated_at = $3 \
-         WHERE id = $1 RETURNING revision",
+    Ok(refreshed)
+}
+
+/// Ends the review of a USDT transfer that counts for another order. Nothing
+/// paid this one, so there is nothing to decide and nobody is told: the order
+/// waits for a payment again, or is expired if it has ended, and shows no
+/// transfer. The same when the seller has closed the review as `abandoned`:
+/// they owe nothing.
+///
+/// Bitcoin that came beside the transfer counts from the next poll as if it had
+/// come alone. It stays an operator's if one has it already, and becomes one's
+/// if the seller has closed the review, since no order is resolved twice.
+async fn end_review_without_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    payment: &PaymentRow,
+    order: &crate::model::OrderRow,
+    bitcoin: Option<&crate::payments::PaykitObservation>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let with_operator: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND invoice_id = $2)",
     )
-    .bind(row.payment_id)
-    .bind(used_elsewhere.as_str())
+    .bind(order.id)
+    .bind(order.paykit_invoice_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let bitcoin_is_handled = with_operator || payment.state != "manual_review";
+    let request_state = match bitcoin {
+        _ if bitcoin_is_handled => "confirmed",
+        Some(_) => "detected",
+        None => "pending",
+    };
+    let order_revision: i64 = sqlx::query_scalar(
+        "UPDATE orders SET payment_asset = NULL, payment_network = NULL, \
+         payment_amount_minor = NULL, payment_exponent = NULL, payment_quote_basis = NULL, \
+         payment_address = NULL, payment_finality = NULL, payment_finality_at = NULL, \
+         paykit_observation = NULL, paykit_second_rail_at = NULL, paykit_request_state = $2, \
+         revision = revision + 1, updated_at = $3 WHERE id = $1 RETURNING revision",
+    )
+    .bind(order.id)
+    .bind(request_state)
     .bind(now)
     .fetch_one(&mut **tx)
     .await?;
-    let event_id = crate::executor::insert_event(
-        tx,
-        Uuid::new_v4(),
-        &ids::payment_aggregate_id(row.payment_id),
-        revision,
-        SYSTEM_ACTOR,
-        "payment.review_reason_changed",
-        now,
+    // The amount goes back to what the bind asked for: satoshis if the request
+    // offers Bitcoin, otherwise USDT.
+    let usdt_units = order
+        .paykit_payment_amounts
+        .as_ref()
+        .and_then(OfferedAssets::from_json)
+        .and_then(|offered| i64::try_from(offered.usdt_units?).ok());
+    let (amount, currency, exponent) = match (order.paykit_total_sats, usdt_units) {
+        (Some(sats), _) => (sats, "SAT", 0),
+        (None, Some(units)) => (units, "USDT", 6),
+        (None, None) => anyhow::bail!("order {} has no amount to wait for", order.id),
+    };
+    let state = if order.state == "pending_payment" {
+        "awaiting_entitlement"
+    } else {
+        "expired"
+    };
+    let payment_revision: i64 = sqlx::query_scalar(
+        "UPDATE payments SET state = $2, amount_minor = $3, currency = $4, exponent = $5, \
+         confirmations = 0, review_reason = NULL, manual_review_entered_at = NULL, \
+         manual_review_sla_alerted_at = NULL, resolution_id = NULL, resolution_outcome = NULL, \
+         resolution_basis = NULL, resolved_at = NULL, resolved_by_pubky = NULL, \
+         revision = revision + 1, updated_at = $6 WHERE id = $1 RETURNING revision",
     )
+    .bind(payment.id)
+    .bind(state)
+    .bind(amount)
+    .bind(currency)
+    .bind(exponent)
+    .bind(now)
+    .fetch_one(&mut **tx)
     .await?;
-    crate::handlers::insert_bitcoin_manual_review_intent(
-        tx,
-        event_id,
-        &row.seller_pubky,
-        row.id,
-        used_elsewhere,
-        now,
-    )
-    .await?;
-    tracing::warn!(
-        order_id = %row.id,
-        "a USDT transfer waiting for its seller now counts for something else"
+    let command_id = Uuid::new_v4();
+    for (aggregate_id, revision) in [
+        (ids::order_aggregate_id(order.id), order_revision),
+        (ids::payment_aggregate_id(payment.id), payment_revision),
+    ] {
+        crate::executor::insert_event(
+            tx,
+            command_id,
+            &aggregate_id,
+            revision,
+            SYSTEM_ACTOR,
+            "payment.review_ended",
+            now,
+        )
+        .await?;
+    }
+    if let Some(observation) = bitcoin.filter(|_| bitcoin_is_handled) {
+        flag_second_rail(tx, order, observation, now).await?;
+    }
+    tracing::info!(
+        order_id = %order.id,
+        "ended the review of a USDT transfer that counts for another order"
     );
-    Ok(true)
+    Ok(())
 }
 
 /// Applies one status to an order bound through `paykit` whose payment is
@@ -5078,7 +5132,8 @@ async fn refresh_unrefunded_transfer(
 ///   taken, is held for review exactly like money on a released attempt of a
 ///   settled order;
 /// - what a refund relies on, while the payment isn't settled
-///   ([`refresh_unrefunded_transfer`]).
+///   ([`refresh_unrefunded_transfer`]). Once the transfer counts for another
+///   order, the review ends ([`end_review_without_payment`]).
 async fn apply_settled_status(
     state: &AppState,
     row: &ClaimedPaykitOrder,
@@ -5120,12 +5175,17 @@ async fn apply_settled_status(
     let settled = payment.state == "confirmed";
     let unrefunded = order.payment_asset.as_deref() == Some("USDT")
         && order.external_refund.is_none()
-        && payment.review_reason.as_deref() != Some("used_elsewhere")
         && (payment.state == "manual_review"
             || payment.resolution_outcome.as_deref() == Some("abandoned"));
     if order.payment_method.as_deref() != Some("paykit") || !(settled || unrefunded) {
         tx.rollback().await?;
         return Ok(false);
+    }
+    if unrefunded && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await? {
+        let bitcoin = bitcoin.and_then(bitcoin_money);
+        end_review_without_payment(&mut tx, &payment, &order, bitcoin, now).await?;
+        tx.commit().await?;
+        return Ok(true);
     }
     let paid_on = order.payment_asset.as_deref();
     let mut changed = false;
@@ -5148,16 +5208,12 @@ async fn apply_settled_status(
         }
     }
     let other_rail = match (paid_on, usdt, bitcoin) {
-        (Some("USDT"), _, Some(bitcoin)) if bitcoin_holds_money(bitcoin) => {
-            let (PaykitStatusOutcome::Confirmed { facts, .. }
-            | PaykitStatusOutcome::AcceptancePending { facts }) = bitcoin
-            else {
-                anyhow::bail!("a Bitcoin leg holding money carries facts");
-            };
-            Some(facts.observation.clone())
+        (Some("USDT"), _, bitcoin) => bitcoin.and_then(bitcoin_money).cloned(),
+        (_, Some(usdt), _) if usdt.included() => {
+            let elsewhere =
+                refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await?;
+            (!elsewhere).then(|| usdt.as_observation())
         }
-        (Some("USDT"), _, _) => None,
-        (_, Some(usdt), _) if usdt.included() => Some(usdt.as_observation()),
         _ => None,
     };
     if unrefunded {

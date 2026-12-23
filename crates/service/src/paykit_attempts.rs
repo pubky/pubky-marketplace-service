@@ -42,6 +42,7 @@ use crate::payments::{
     legacy_order_reference, PaykitApi, PaykitObservation, PaykitStatusOutcome, PaykitStatusSource,
 };
 use crate::queries::PAYMENT_COLUMNS;
+use crate::refund_destination;
 use crate::AppState;
 
 /// How long after its expiry a released attempt with no detection stays
@@ -308,10 +309,17 @@ async fn apply_attempt_status(
     // USDT money on a released attempt is never routed automatically: the
     // released path restores Bitcoin pins and settles in satoshis. A USDT
     // transfer in a block waits for an operator; one that is not in a block
-    // yet leaves the Bitcoin leg to decide.
+    // yet, or that counts for another order, leaves the Bitcoin leg to decide.
     let outcome = match outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
-            if usdt.included() {
+            let elsewhere = usdt.included()
+                && refund_destination::reported_transfer_counts_elsewhere(
+                    &state.pool,
+                    attempt.order_id,
+                    &usdt,
+                )
+                .await?;
+            if usdt.included() && !elsewhere {
                 return hold_released_usdt_for_review(state, attempt, &usdt, now).await;
             }
             *bitcoin

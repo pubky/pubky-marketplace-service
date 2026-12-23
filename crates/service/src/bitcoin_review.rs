@@ -553,7 +553,7 @@ enum SellerConfirmFailure {
     /// The order is not inside `awaiting_seller_confirmation` (never was, or
     /// the reaper or another confirmation won).
     NotAwaiting,
-    /// The USDT transfer the order waits with counts for something else.
+    /// The USDT transfer the order waits with counts for another order.
     UsedElsewhere,
     /// The fulfilment effects refused the payment.
     Effects(crate::result::CommandFailure),
@@ -577,8 +577,8 @@ impl SellerConfirmFailure {
             Self::UsedElsewhere => review_error(
                 ErrorCode::InvalidState,
                 review_reason(ReviewReason::ConfirmationObservationMismatch),
-                "The buyer's transfer already counts for something else, or that can't be ruled \
-                 out yet, so it can't be confirmed as paid. It goes to review.",
+                "The buyer's transfer already counts for another order, so it can't be confirmed \
+                 as paid.",
             ),
             Self::Effects(failure) => review_error(
                 failure.code(),
@@ -1269,15 +1269,6 @@ async fn resolve_bitcoin_payment_inner(
              here. Return a payment you received from your own wallet and resolve this order as \
              abandoned.",
         ),
-        Err(ResolutionFailure::UsedElsewhere) => audited_resolve_refusal(
-            &state,
-            &actor.0,
-            Some(resolution_id),
-            ErrorCode::InvalidState,
-            ReviewReason::UsedElsewhere,
-            "The buyer's transfer already counts for something else, or that can't be ruled out \
-             yet, so it can't be accepted or refunded on this order. Resolve it as abandoned.",
-        ),
         Err(ResolutionFailure::StockUnavailable) => audited_resolve_refusal(
             &state,
             &actor.0,
@@ -1316,8 +1307,8 @@ pub(crate) enum ResolutionFailure {
     /// The CAS affected zero rows because a resolution already committed.
     AlreadyResolved,
     /// The payment is not an unresolved `manual_review` row (and no
-    /// resolution exists): the precondition failure, distinct from the
-    /// race loss above.
+    /// resolution exists), or its USDT transfer counts for another order: the
+    /// precondition failure, distinct from the race loss above.
     NotInManualReview,
     /// The `paid` branch could not hold or reacquire the inventory
     /// (sold-out / drop / auction late cases): named 409, nothing changed.
@@ -1326,9 +1317,6 @@ pub(crate) enum ResolutionFailure {
     RefundRequired,
     /// No amount received was recorded, so a refund has none to follow.
     RefundPaymentUnknown,
-    /// The USDT transfer already counts for something else, or that can't be
-    /// ruled out yet.
-    UsedElsewhere,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
     Internal(String, String),
@@ -1385,22 +1373,15 @@ pub(crate) async fn apply_manual_review_resolution(
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::RefundRequired);
     }
-    // A seller who was told that the transfer counts for something else can
-    // still give the item away.
-    let takes_transfer = match input.outcome {
-        "refunded" => true,
-        "paid" => {
-            payment.review_reason.as_deref() != Some(BitcoinReviewNotice::UsedElsewhere.as_str())
-        }
-        _ => false,
-    };
-    if takes_transfer
+    // A transfer that counts for another order is no payment of this one, and
+    // the next poll ends the review.
+    if matches!(input.outcome, "paid" | "refunded")
         && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order)
             .await
             .map_err(|e| ResolutionFailure::Internal("transfer check".into(), e.to_string()))?
     {
         let _ = tx.rollback().await;
-        return Err(ResolutionFailure::UsedElsewhere);
+        return Err(ResolutionFailure::NotInManualReview);
     }
     let exit_state = match input.outcome {
         "paid" | "refunded" => "confirmed",

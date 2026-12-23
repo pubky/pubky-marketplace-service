@@ -415,23 +415,21 @@ pub async fn insert_notification_intent(
 }
 
 /// Why a Bitcoin payment waits for the seller's decision (the
-/// `notifications_review_reason_check` vocabulary, migration 0119).
+/// `notifications_review_reason_check` vocabulary, migration 0119, which also
+/// allows `used_elsewhere`; the service doesn't write it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitcoinReviewNotice {
     LateSettlement,
     AmountMismatch,
-    /// The USDT transfer already paid for something else.
-    UsedElsewhere,
     ConfirmationFailed,
     SellerConfirmationWindowElapsed,
     SellerResponseOverdue,
 }
 
 impl BitcoinReviewNotice {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::LateSettlement,
         Self::AmountMismatch,
-        Self::UsedElsewhere,
         Self::ConfirmationFailed,
         Self::SellerConfirmationWindowElapsed,
         Self::SellerResponseOverdue,
@@ -447,7 +445,6 @@ impl BitcoinReviewNotice {
         match self {
             Self::LateSettlement => "late_settlement",
             Self::AmountMismatch => "amount_mismatch",
-            Self::UsedElsewhere => "used_elsewhere",
             Self::ConfirmationFailed => "confirmation_failed",
             Self::SellerConfirmationWindowElapsed => "seller_confirmation_window_elapsed",
             Self::SellerResponseOverdue => "seller_response_overdue",
