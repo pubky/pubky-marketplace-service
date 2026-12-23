@@ -4689,9 +4689,7 @@ async fn apply_usdt_observation(
     paid_asset: Option<AcceptedAsset>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    if usdt.included()
-        && refund_destination::reported_transfer_counts_elsewhere(&state.pool, row.id, usdt).await?
-    {
+    if refund_destination::reported_transfer_counts_elsewhere(&state.pool, row.id, usdt).await? {
         return Box::pin(apply_status_outcome(state, row, bitcoin, now)).await;
     }
     if usdt.included() && bitcoin_money(&bitcoin).is_some() {

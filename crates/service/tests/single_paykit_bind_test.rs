@@ -2283,6 +2283,29 @@ async fn a_transfer_the_seller_refunded_or_accepted_pays_no_second_order(pool: P
     }
 }
 
+/// Paykit shows no confirmations of a transfer that waits for its credit. If it
+/// already counts for another order, that is no payment on its way: the order
+/// isn't marked, and the buyer can still cancel it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_that_waits_for_its_credit_marks_no_second_order(pool: PgPool) {
+    for outcome in ["refunded", "paid"] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = late_transfer_in_review(&f).await;
+        resolve_review(&f, &first.order.order_id, outcome).await;
+        let second = active_order(&f).await;
+        let mut leg = usdt_leg(0, true, true, false);
+        leg["tx_hash"] = json!(transfer_for(&first));
+        f.paykit
+            .set_marketplace_status(second.invoice, mismatched_usdt_status(&second, leg));
+        poll_now(&f.app, at(2)).await;
+        let state = facts(&pool, &second.order.order_id)
+            .await
+            .paykit_request_state;
+        assert_eq!(state.as_deref(), Some("pending"), "{outcome}");
+        cancel_order(&f, &second).await;
+    }
+}
+
 /// One transaction can carry a transfer for each of several orders. Paykit
 /// credits a transfer once and names its address on one order, so orders that
 /// show the same hash can still have a transfer each. A transfer that wasn't
