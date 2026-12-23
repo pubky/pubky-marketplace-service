@@ -4748,6 +4748,53 @@ async fn the_seller_ends_the_review_of_a_request_paykit_lost(pool: PgPool) {
     }
 }
 
+/// Money can be seen while an older poll is still waiting for its answer.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_old_answer_never_takes_an_order_from_its_seller(pool: PgPool) {
+    let broken = PaykitStatusOutcome::ManualReview {
+        reason: "recovery_required".to_string(),
+        observation: None,
+    };
+    for old in [PaykitStatusOutcome::NotFound, broken] {
+        let f = seller_fixture(pool.clone()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(
+                active.invoice,
+                active.deadline,
+                usdt_leg(1, true, true, false),
+            ),
+        );
+        let source = SlowStatus {
+            payments: f.app.state.payments.clone().expect("payments runtime"),
+            slow: active.invoice,
+            report: Mutex::new(Some((old.clone(), None))),
+            asked: Arc::new(Notify::new()),
+            answer: Arc::new(Notify::new()),
+        };
+        let after = active.deadline + Duration::minutes(5);
+        let old_poll = verify_due_paykit_payments(&f.app.state, &source, after);
+        let meanwhile = async {
+            source.asked.notified().await;
+            let applied = poll_now(&f.app, after + Duration::minutes(5)).await;
+            source.answer.notify_one();
+            applied
+        };
+        let (old_applied, applied) = tokio::join!(old_poll, meanwhile);
+        assert_eq!(applied, 1, "{old:?}");
+        assert_eq!(old_applied.expect("the old poll runs"), 0, "{old:?}");
+        assert_eq!(
+            facts(&pool, order_id).await.paykit_request_state.as_deref(),
+            Some("awaiting_seller_confirmation"),
+            "{old:?}"
+        );
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{old:?}: {body}");
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_404_that_is_not_paykits_own_moves_nothing(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;

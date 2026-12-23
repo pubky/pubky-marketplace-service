@@ -4023,6 +4023,18 @@ async fn apply_upstream_manual_review(
         tx.rollback().await?;
         return Ok(false);
     }
+    // Another poll may have seen money since this one was claimed.
+    let still_open: bool = sqlx::query_scalar(
+        "SELECT COALESCE(paykit_request_state IN ('pending', 'detected'), FALSE) \
+         FROM orders WHERE id = $1",
+    )
+    .bind(row.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !still_open {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
          review_reason = 'upstream_inconsistent', manual_review_entered_at = $2, updated_at = $2 \
