@@ -38,7 +38,7 @@ use marketplace_service::config::Config;
 use marketplace_service::grant;
 use marketplace_service::grant::test_support::GrantTestAuthority;
 use marketplace_service::grant_exchange::GrantExchange;
-use marketplace_service::homeserver_transport::{EndpointPolicy, RecordCheck};
+use marketplace_service::homeserver_transport::{is_public, EndpointPolicy, RecordCheck};
 use pubky_common::auth::grant_session_responses::{GrantSessionInfo, GrantSessionResponse};
 use pubky_common::auth::jws::{ClientId, GrantId};
 use pubky_testnet::pubky::pkarr::dns::rdata::SVCB;
@@ -854,7 +854,9 @@ fn a_record_mixing_refused_and_allowed_addresses_is_connected_only_at_the_allowe
         let endpoint = address_listener().await;
         // Refused addresses that would otherwise reach the listener, listed
         // before the allowed one so an unfiltered connector tries them first.
+        // A machine whose own address is public may be connected there.
         let refused: Vec<IpAddr> = host_address()
+            .filter(|ip| !is_public(*ip))
             .into_iter()
             .chain([IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped())])
             .collect();
