@@ -445,8 +445,8 @@ struct OwnPaykitView {
     bitcoin_setup: BitcoinSetup,
     /// `bitcoin_setup_action`: `None` leaves the key out (no upstream
     /// Paykit, so no reconnect flow), `Some(None)` is a `null` (nothing to
-    /// do, or paykit-server did not say what), `Some(Some(_))` names the flow
-    /// for a `setup_required` seller.
+    /// do, or `unavailable`), `Some(Some(_))` names the flow for a
+    /// `setup_required` seller.
     bitcoin_action: Option<Option<SetupAction>>,
     usdt: Option<UsdtOwnView>,
 }
@@ -454,7 +454,8 @@ struct OwnPaykitView {
 /// Asks paykit-server, uncached, whether the seller can receive Bitcoin and,
 /// while the USDT flag is on, USDT. For a seller who has to set up one of them
 /// it asks once more without an asset, which tells a new seller from one it
-/// holds. Only the upstream API answers per asset and without one.
+/// holds; without that answer the asset is `unavailable`. Only the upstream
+/// API answers per asset and without one.
 async fn own_paykit_view(
     state: &AppState,
     seller_pubky: &str,
@@ -482,6 +483,12 @@ async fn own_paykit_view(
             SetupAction::from_authority(paykit.upstream_setup_status(seller_pubky, None).await.ok())
         }
         _ => None,
+    };
+    // Without a flow to name, Bitcoin is `unavailable` like USDT: the Shop
+    // offers a first setup for a plain `setup_required`.
+    let bitcoin_setup = match (bitcoin_setup, upstream, action) {
+        (BitcoinSetup::SetupRequired, Some(_), None) => BitcoinSetup::Unavailable,
+        (setup, _, _) => setup,
     };
     let bitcoin_action =
         upstream.map(|_| action.filter(|_| bitcoin_setup == BitcoinSetup::SetupRequired));
