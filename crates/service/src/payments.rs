@@ -364,6 +364,15 @@ impl PaykitUsdtObservation {
         self.included() && self.amount_matched && self.paid_on_time
     }
 
+    /// Reads the transfer as paykit-server reports one that it credited to
+    /// something else: it doesn't pay the order and names no refund address.
+    pub fn mark_used_elsewhere(&mut self) {
+        self.payment_address = None;
+        self.amount_matched = false;
+        self.paid_on_time = false;
+        self.not_credited = Some(BitcoinReviewNotice::UsedElsewhere);
+    }
+
     /// The observation as the shared observation facts carry it.
     pub fn as_observation(&self) -> PaykitObservation {
         PaykitObservation {

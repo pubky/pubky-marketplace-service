@@ -1734,6 +1734,229 @@ async fn not_credited_never_decides_whether_usdt_pays(pool: PgPool) {
     }
 }
 
+/// The transaction of a transfer the buyer sent for this order.
+fn transfer_for(active: &Active) -> String {
+    format!("0x{0}{0}", active.invoice.simple())
+}
+
+/// Reports the order's transfer as too late, with the address paykit-server
+/// names for a refund, if any.
+fn report_late_transfer(f: &Fixture, active: &Active, address: Option<&str>) {
+    let mut leg = not_credited_leg("late", false);
+    leg["tx_hash"] = json!(transfer_for(active));
+    leg["payment_address"] = json!(address);
+    f.paykit
+        .set_marketplace_status(active.invoice, mismatched_usdt_status(active, leg));
+}
+
+/// Reports the transfer sent for `first` as the payment of `second`, on time.
+fn report_paid_by_the_transfer_for(f: &Fixture, first: &Active, second: &Active) {
+    let mut leg = usdt_leg(1, true, true, false);
+    leg["tx_hash"] = json!(transfer_for(first));
+    leg["payment_address"] = json!(PAYMENT_ADDRESS);
+    f.paykit.set_marketplace_status(
+        second.invoice,
+        usdt_status(second.invoice, second.deadline, leg),
+    );
+}
+
+/// An order whose late transfer waits for its seller, with the buyer's refund
+/// address confirmed.
+async fn late_transfer_in_review(f: &Fixture) -> Active {
+    let active = active_order(f).await;
+    report_late_transfer(f, &active, Some(PAYMENT_ADDRESS));
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    let order_id = &active.order.order_id;
+    let review = ("manual_review".into(), Some("late_settlement".into()));
+    assert_eq!(payment_and_reason(&f.app.pool, order_id).await, review);
+    assert_eq!(
+        read_order(f, &f.buyer.token, order_id).await["payment_address"],
+        json!(PAYMENT_ADDRESS)
+    );
+    let (status, body) = confirm_refund_address(f, order_id, 41).await;
+    assert_eq!(status, StatusCode::OK, "address: {body}");
+    active
+}
+
+async fn resolve_review(f: &Fixture, order_id: &str, outcome: &str) {
+    let mut resolution = json!({ "outcome": outcome, "reason": "checked in my wallet" });
+    if outcome == "refunded" {
+        resolution["external_refund_reference"] =
+            json!(format!("0x{0}{0}", Uuid::new_v4().simple()));
+    }
+    let (status, body) = resolve_call(
+        &f.app,
+        &f.seller.token,
+        order_id,
+        Some(Uuid::new_v4()),
+        &resolution,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}: {body}");
+}
+
+/// A buyer can report one transfer for two orders. Once it has paid the
+/// second, the first owes no refund: its seller reads why, and the address is
+/// no longer offered, also after the review was closed.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_late_transfer_that_pays_a_second_order_is_not_refunded_on_the_first(pool: PgPool) {
+    for abandoned in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = late_transfer_in_review(&f).await;
+        let order_id = &first.order.order_id;
+        if abandoned {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+        let second = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        report_late_transfer(&f, &first, None);
+        poll_now(&f.app, at(2)).await;
+        poll_now(&f.app, at(3)).await;
+
+        assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+        let expected = if abandoned {
+            "expired"
+        } else {
+            "manual_review"
+        };
+        assert_eq!(
+            payment_and_reason(&pool, order_id).await,
+            (expected.into(), Some("used_elsewhere".into())),
+            "abandoned {abandoned}"
+        );
+        let view = read_order(&f, &f.buyer.token, order_id).await;
+        assert!(view.get("payment_address").is_none(), "{view}");
+        let notices =
+            delivered_notifications(&f.app, &f.seller.token, "bitcoin_manual_review").await;
+        let reasons: Vec<_> = notices.iter().map(|n| &n["review_reason"]).collect();
+        assert_eq!(notices.len(), 2, "told once more: {reasons:?}");
+        assert!(reasons.contains(&&json!("used_elsewhere")), "{reasons:?}");
+    }
+}
+
+/// The transfer already counts for the second order while that one waits for
+/// its seller's confirmation.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_late_transfer_that_waits_at_a_second_orders_seller_is_not_refunded_on_the_first(
+    pool: PgPool,
+) {
+    let f = seller_fixture(pool.clone()).await;
+    let first = late_transfer_in_review(&f).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    report_late_transfer(&f, &first, None);
+    poll_now(&f.app, at(2)).await;
+    poll_now(&f.app, at(3)).await;
+    assert_eq!(
+        facts(&pool, &second.order.order_id)
+            .await
+            .paykit_request_state
+            .as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+    assert_eq!(
+        payment_and_reason(&pool, &first.order.order_id).await,
+        ("manual_review".into(), Some("used_elsewhere".into()))
+    );
+}
+
+/// The other way round: the seller gave the transfer back, or took it as the
+/// payment of the first order, and only then it is reported for a second one.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_the_seller_refunded_or_accepted_pays_no_second_order(pool: PgPool) {
+    for (outcome, confirms) in [("refunded", false), ("paid", false), ("refunded", true)] {
+        let case = format!("{outcome}, seller confirms {confirms}");
+        let f = if confirms {
+            seller_fixture(pool.clone()).await
+        } else {
+            fixture(pool.clone(), Setup::both()).await
+        };
+        let first = late_transfer_in_review(&f).await;
+        resolve_review(&f, &first.order.order_id, outcome).await;
+
+        let second = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        poll_now(&f.app, at(2)).await;
+        let order_id = &second.order.order_id;
+        assert_eq!(
+            facts(&pool, order_id).await.state,
+            "pending_payment",
+            "{case}"
+        );
+        assert_eq!(
+            payment_and_reason(&pool, order_id).await,
+            ("manual_review".into(), Some("used_elsewhere".into())),
+            "{case}"
+        );
+        let view = read_order(&f, &f.buyer.token, order_id).await;
+        assert!(view.get("payment_address").is_none(), "{case}: {view}");
+    }
+}
+
+/// paykit-server names the address only without a doubt, so it can come after
+/// the review has started, and go again.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_refund_address_follows_paykit_until_the_refund_is_recorded(pool: PgPool) {
+    for abandoned in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        report_late_transfer(&f, &active, None);
+        assert_eq!(poll_now(&f.app, at(1)).await, 1);
+        if abandoned {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+        for (poll, address) in [(2, Some(PAYMENT_ADDRESS)), (3, None)] {
+            let before = facts(&pool, order_id).await.revision;
+            report_late_transfer(&f, &active, address);
+            assert_eq!(poll_now(&f.app, at(poll)).await, 1, "poll {poll}");
+            let view = read_order(&f, &f.buyer.token, order_id).await;
+            assert_eq!(view["payment_address"], json!(address), "poll {poll}");
+            assert_eq!(facts(&pool, order_id).await.revision, before + 1);
+        }
+        assert_eq!(poll_now(&f.app, at(4)).await, 0, "nothing new");
+        // The seller connected Paykit again, which now tries to credit it.
+        let mut leg = usdt_leg(0, true, true, false);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        f.paykit
+            .set_marketplace_status(active.invoice, mismatched_usdt_status(&active, leg));
+        assert_eq!(poll_now(&f.app, at(5)).await, 0, "still in its block");
+        let stored = facts(&pool, order_id).await;
+        assert_eq!(stored.payment_finality.as_deref(), Some("pending"));
+        let (_, reason) = payment_and_reason(&pool, order_id).await;
+        assert_eq!(reason.as_deref(), Some("late_settlement"));
+    }
+}
+
+/// What was recorded stays, whatever paykit-server says about the transfer.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_recorded_refund_is_not_changed_by_a_later_report(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    let order_id = &first.order.order_id;
+    resolve_review(&f, order_id, "refunded").await;
+    let before = read_order(&f, &f.buyer.token, order_id).await;
+    assert_eq!(before["state"], json!("refunded_external"));
+
+    report_paid_by_the_transfer_for(&f, &first, &active_order(&f).await);
+    report_late_transfer(&f, &first, None);
+    poll_now(&f.app, at(2)).await;
+    poll_now(&f.app, at(3)).await;
+    let after = read_order(&f, &f.buyer.token, order_id).await;
+    for field in [
+        "state",
+        "external_refund",
+        "refund_destination",
+        "payment_address",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(
+        payment_and_reason(&pool, order_id).await,
+        ("confirmed".into(), Some("late_settlement".into()))
+    );
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_matched_usdt_transfer_for_another_amount_than_offered_goes_to_review(pool: PgPool) {
     // paykit-server says matched, but the amount it reports is not the one

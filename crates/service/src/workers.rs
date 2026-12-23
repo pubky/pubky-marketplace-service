@@ -2623,7 +2623,10 @@ async fn claim_due_paykit_orders(
     // the poll refreshes facts and can never transition them to `paid`.
     // An order bound through `paykit` that is already paid keeps polling for
     // its USDT finality and, until the request's observation tail ends, for
-    // money on the rail that did not pay it.
+    // money on the rail that did not pay it. A USDT payment that waits for its
+    // seller, or whose review was closed without a refund, is polled too: the
+    // refund address can still change, and the transfer can still pay another
+    // order. paykit-server settles that within about seven days.
     sqlx::query_as(&format!(
         "UPDATE orders o SET paykit_last_checked_at = $1, updated_at = updated_at \
          WHERE id IN (\
@@ -2641,7 +2644,13 @@ async fn claim_due_paykit_orders(
                             AND o.payment_finality_at + INTERVAL '7 days' > $1) \
                            OR (o.paykit_second_rail_at IS NULL \
                                AND o.paykit_expires_at IS NOT NULL \
-                               AND o.paykit_expires_at + INTERVAL '24 hours' > $1)))) \
+                               AND o.paykit_expires_at + INTERVAL '24 hours' > $1))) \
+                  OR ((p.state = 'manual_review' OR p.resolution_outcome = 'abandoned') \
+                      AND o.payment_asset = 'USDT' AND o.paykit_request_state = 'confirmed' \
+                      AND o.paykit_api = 'upstream' AND o.external_refund IS NULL \
+                      AND p.review_reason IS DISTINCT FROM 'used_elsewhere' \
+                      AND COALESCE(p.manual_review_entered_at, p.resolved_at) \
+                          + INTERVAL '14 days' > $1)) \
              AND o.paykit_request_reference IS NOT NULL \
              AND (o.paykit_last_checked_at IS NULL OR o.paykit_last_checked_at <= $2) \
              ORDER BY o.paykit_last_checked_at ASC NULLS FIRST LIMIT $3 \
@@ -4311,6 +4320,28 @@ async fn apply_paykit_status_outcome<'a>(
     Box::pin(apply_status_outcome(state, row, outcome, now)).await
 }
 
+/// Whether a USDT transfer already counts for another order here: Paykit
+/// credited it to that order, or the seller accepted or refunded it there. A
+/// buyer can report one transfer for several orders, and paykit-server knows
+/// nothing of what a seller decided.
+async fn transfer_counts_elsewhere(
+    executor: impl sqlx::PgExecutor<'_>,
+    order_id: Uuid,
+    tx_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
+         WHERE o.id <> $1 AND o.payment_asset = 'USDT' \
+         AND o.paykit_observation->>'txid' = $2 \
+         AND (o.paykit_observation->'amount_matched' = 'true' \
+              OR p.state = 'confirmed' OR o.external_refund IS NOT NULL))",
+    )
+    .bind(order_id)
+    .bind(tx_hash)
+    .fetch_one(executor)
+    .await
+}
+
 /// Applies one status to an order whose payment is still open.
 async fn apply_status_outcome(
     state: &AppState,
@@ -4320,11 +4351,18 @@ async fn apply_status_outcome(
 ) -> anyhow::Result<bool> {
     match outcome {
         PaykitStatusOutcome::UsdtObserved {
-            usdt,
+            mut usdt,
             bitcoin,
             paid_asset,
             ..
-        } => apply_usdt_observation(state, row, &usdt, *bitcoin, paid_asset, now).await,
+        } => {
+            if usdt.included()
+                && transfer_counts_elsewhere(&state.pool, row.id, &usdt.tx_hash).await?
+            {
+                usdt.mark_used_elsewhere();
+            }
+            apply_usdt_observation(state, row, &usdt, *bitcoin, paid_asset, now).await
+        }
         PaykitStatusOutcome::Confirmed {
             amount_matched,
             facts,
@@ -4765,8 +4803,88 @@ pub async fn escalate_stale_usdt_finality(
     Ok(escalated)
 }
 
+/// Keeps what a USDT refund relies on current until one is recorded: the
+/// address paykit-server names for it, and whether the transfer has come to
+/// count for something else, which the seller is told.
+async fn refresh_unrefunded_transfer(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &ClaimedPaykitOrder,
+    usdt: Option<&PaykitUsdtObservation>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let mut usdt = usdt.cloned();
+    if let Some(usdt) = &mut usdt {
+        if transfer_counts_elsewhere(&mut **tx, row.id, &usdt.tx_hash).await? {
+            usdt.mark_used_elsewhere();
+        }
+    }
+    let changed: Option<i64> = sqlx::query_scalar(
+        "UPDATE orders SET payment_address = $2, revision = revision + 1, updated_at = $3 \
+         WHERE id = $1 AND payment_asset = 'USDT' AND payment_address IS DISTINCT FROM $2 \
+         RETURNING revision",
+    )
+    .bind(row.id)
+    .bind(
+        usdt.as_ref()
+            .and_then(|usdt| usdt.payment_address.as_deref()),
+    )
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(revision) = changed {
+        crate::executor::insert_event(
+            tx,
+            Uuid::new_v4(),
+            &ids::order_aggregate_id(row.id),
+            revision,
+            SYSTEM_ACTOR,
+            "payment.address_changed",
+            now,
+        )
+        .await?;
+    }
+    let used_elsewhere = BitcoinReviewNotice::UsedElsewhere;
+    if usdt.and_then(|usdt| usdt.not_credited) != Some(used_elsewhere) {
+        return Ok(changed.is_some());
+    }
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE payments SET review_reason = $2, revision = revision + 1, updated_at = $3 \
+         WHERE id = $1 RETURNING revision",
+    )
+    .bind(row.payment_id)
+    .bind(used_elsewhere.as_str())
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    let event_id = crate::executor::insert_event(
+        tx,
+        Uuid::new_v4(),
+        &ids::payment_aggregate_id(row.payment_id),
+        revision,
+        SYSTEM_ACTOR,
+        "payment.review_reason_changed",
+        now,
+    )
+    .await?;
+    crate::handlers::insert_bitcoin_manual_review_intent(
+        tx,
+        event_id,
+        &row.seller_pubky,
+        row.id,
+        used_elsewhere,
+        now,
+    )
+    .await?;
+    tracing::warn!(
+        order_id = %row.id,
+        "a USDT transfer waiting for its seller now counts for something else"
+    );
+    Ok(true)
+}
+
 /// Applies one status to an order bound through `paykit` whose payment is
-/// already settled. It keeps two facts current and never un-pays the order:
+/// already settled, or is in review or closed without a refund on the USDT
+/// rail. It keeps these facts current and never un-pays the order:
 ///
 /// - the finality of a USDT payment: `pending` until paykit-server reports
 ///   the transfer finalized, `reverted` if an included transfer disappears
@@ -4774,7 +4892,9 @@ pub async fn escalate_stale_usdt_finality(
 ///   terminal;
 /// - money on the rail that did not pay the order, which can no longer be
 ///   taken, is held for review exactly like money on a released attempt of a
-///   settled order.
+///   settled order;
+/// - what a refund relies on, while the payment isn't settled
+///   ([`refresh_unrefunded_transfer`]).
 async fn apply_settled_status(
     state: &AppState,
     row: &ClaimedPaykitOrder,
@@ -4801,19 +4921,25 @@ async fn apply_settled_status(
         tx.rollback().await?;
         return Ok(false);
     }
-    let payment_state: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
-            .bind(row.payment_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("confirmed") {
-        tx.rollback().await?;
-        return Ok(false);
-    }
+    let payment: Option<PaymentRow> = sqlx::query_as(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(row.payment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(payment) = payment else {
+        anyhow::bail!("paykit order {} references a missing payment", row.id);
+    };
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
-    if order.payment_method.as_deref() != Some("paykit") {
+    let settled = payment.state == "confirmed";
+    let unrefunded = order.payment_asset.as_deref() == Some("USDT")
+        && order.external_refund.is_none()
+        && payment.review_reason.as_deref() != Some("used_elsewhere")
+        && (payment.state == "manual_review"
+            || payment.resolution_outcome.as_deref() == Some("abandoned"));
+    if order.payment_method.as_deref() != Some("paykit") || !(settled || unrefunded) {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -4827,6 +4953,9 @@ async fn apply_settled_status(
             Some(usdt) if usdt.included() => {
                 changed |= set_payment_finality(&mut tx, row.id, "pending", now).await?;
             }
+            // Paykit shows no confirmations while it can still credit the
+            // transfer, as after the seller connected it again.
+            Some(_) if unrefunded => {}
             // An included transfer that the status no longer carries was
             // reorganised away. Only a definitive answer reverts it.
             _ => {
@@ -4847,7 +4976,9 @@ async fn apply_settled_status(
         (_, Some(usdt), _) if usdt.included() => Some(usdt.as_observation()),
         _ => None,
     };
-    if let Some(observation) = other_rail {
+    if unrefunded {
+        changed |= refresh_unrefunded_transfer(&mut tx, row, usdt, now).await?;
+    } else if let Some(observation) = other_rail {
         changed |= flag_second_rail(&mut tx, &order, &observation, now).await?;
     }
     if changed {

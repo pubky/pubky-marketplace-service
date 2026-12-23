@@ -1276,8 +1276,10 @@ working unchanged (Bitcoin only, its projection unchanged).
   `parity` or `fixed_rate`); they are absent until then. A USDT payment also
   carries `payment_finality`, and `payment_address`, the Arbitrum address it
   came from, when Paykit names one. The buyer can choose that address for a
-  refund, but it is never used by itself: it can belong to an exchange. Legacy
-  `bitcoin` and `usdt` orders keep their projection.
+  refund, but it is never used by itself: it can belong to an exchange. While
+  the payment is in review, or its review was closed as `abandoned`, the
+  address follows Paykit until a refund is recorded: it can come later and go
+  again. Legacy `bitcoin` and `usdt` orders keep their projection.
 - **Public seller config** (flag on only). `paykit_available` (the seller can
   receive Bitcoin or USDT through Paykit) and
   `accepted_assets` beside the existing `bitcoin_available` and
@@ -1298,6 +1300,12 @@ working unchanged (Bitcoin only, its projection unchanged).
   `review_reason` of its own. `late`, `request_ended` and
   `seller_disconnected` are reviewed as `late_settlement`, and an unknown value
   as `amount_mismatch`.
+- **One transfer for several orders.** A buyer can report the same transfer for
+  more than one order, and Paykit can credit one that was too late for an
+  earlier order to a later one. It counts once here: as soon as it is credited
+  to an order, or a seller has accepted or refunded it on one, it is
+  `used_elsewhere` on every other. An order already in review, or closed as
+  `abandoned` without a refund, takes that reason and the seller is told again.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`
