@@ -2548,6 +2548,38 @@ async fn a_transfer_is_recognized_whatever_the_case_of_its_hash(pool: PgPool) {
     );
 }
 
+/// Bitcoin came too, and the transfer that Paykit names as first counts for
+/// another order: a refund can't follow it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_that_counts_elsewhere_is_no_first_rail(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    resolve_review(&f, &first.order.order_id, "refunded").await;
+    let second = active_order(&f).await;
+    let mut leg = usdt_leg(1, true, true, false);
+    leg["tx_hash"] = json!(transfer_for(&first));
+    f.paykit.set_marketplace_status(
+        second.invoice,
+        status_body(
+            second.invoice,
+            second.deadline,
+            StatusSpec {
+                payment_state: "confirmed",
+                bitcoin: Some(bitcoin_leg(3, true)),
+                usdt: Some(leg),
+                paid_asset: Some("USDT"),
+            },
+        ),
+    );
+    poll_now(&f.app, at(2)).await;
+    let order_id = &second.order.order_id;
+    assert_eq!(payment_row(&pool, order_id).await.0, "manual_review");
+    assert_eq!(facts(&pool, order_id).await.payment_asset, None);
+    let (status, body) = try_resolve_review(&f, order_id, "refunded").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["reason"], json!("refund_rail_unknown"));
+}
+
 /// Bitcoin that is confirmed while the seller still owes the USDT is held for an
 /// operator, as after a settled payment.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

@@ -1342,7 +1342,8 @@ working unchanged (Bitcoin only, its projection unchanged).
 - **Both rails paid.** Money confirmed on both rails before the order settled
   routes the payment to the existing manual-review path (`amount_mismatch`,
   the seller notified, the hold kept): the rail paykit-server names as paid
-  first is the order's paid rail, the other rail is named beside it in the
+  first is the order's paid rail (none if that is a transfer that counts for
+  another order), the other rail is named beside it in the
   seller's `paykit_observation` (`other_rail_asset`, `other_rail_amount`,
   `other_rail_reference`), and nothing is refunded or settled automatically.
   Money on the other rail after the order settled, or while a USDT payment

@@ -4767,7 +4767,9 @@ async fn apply_dual_rail_review(
         return Ok(false);
     }
     let mut usdt = usdt.clone();
-    refund_destination::attribute_transfer(&mut tx, row.id, &mut usdt).await?;
+    let elsewhere = refund_destination::attribute_transfer(&mut tx, row.id, &mut usdt).await?;
+    // A transfer that counts for another order is not what paid this one first.
+    let paid_asset = paid_asset.filter(|asset| !(elsewhere && *asset == AcceptedAsset::Usdt));
     let usdt_observation = usdt.as_observation();
     let rail_known = paid_asset.is_some();
     let first_is_usdt = paid_asset == Some(AcceptedAsset::Usdt);
