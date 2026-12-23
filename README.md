@@ -1299,6 +1299,15 @@ working unchanged (Bitcoin only, its projection unchanged).
   `INVALID_STATE` and `error.reason: "payment_not_final"`. The poller keeps
   polling a paid `paykit` order for finality, and for money on the rail that
   did not pay it until the request's observation tail ends.
+- **Unknown requests.** Paykit-server may lose a request, for example when its
+  database comes back from a backup, and then answers `404 not_found`. The
+  poller keeps asking until the payment deadline. After it the buyer may have
+  paid, so the payment goes to `manual_review` (`upstream_inconsistent`) and
+  the seller decides. A paid order, or one that already waits for its seller,
+  stays as it is. With more than ten unknown requests of unpaid orders in one
+  pass, or a 404 without paykit-server's own error, the address is probably
+  wrong: the service logs an alert and moves none of them. It also logs one
+  when paykit-server knows none of the requests in a pass, however few.
 - **Both rails paid.** Money confirmed on both rails before the order settled
   routes the payment to the existing manual-review path (`amount_mismatch`,
   the seller notified, the hold kept): the rail paykit-server names as paid
@@ -1313,7 +1322,10 @@ working unchanged (Bitcoin only, its projection unchanged).
   `error.reason`): `refund_rail_unknown` (both rails were paid and
   paykit-server named no first one, so no rail was recorded and a refund has
   none to follow: resolve as `paid` or `abandoned` and return each payment
-  from the seller's wallet) and `refund_amount_unrecordable` (a USD order
+  from the seller's wallet), `refund_payment_unknown` (paykit-server recorded
+  no amount for the order, for example because it lost the request: return a
+  payment that did arrive from the wallet and resolve as `abandoned`, or
+  resolve as `paid`) and `refund_amount_unrecordable` (a USD order
   whose USDT terms carry no paid exponent that converts to cents, or that
   received less than one cent, so the amount cannot be recorded as a refund:
   return it from the wallet and resolve as `abandoned`). A USDT amount between

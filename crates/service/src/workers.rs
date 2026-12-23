@@ -116,6 +116,9 @@ const OUTBOX_BATCH_SIZE: i64 = 100;
 const AUCTION_CLOSE_BATCH_SIZE: i64 = 100;
 const LOCKS_VERIFY_BATCH_SIZE: i64 = 25;
 const PAYKIT_VERIFY_BATCH_SIZE: i64 = 25;
+/// More requests than this that paykit-server doesn't know in one pass point
+/// to a wrong address, not to lost requests.
+const PAYKIT_UNKNOWN_REQUEST_LIMIT: usize = 10;
 const FX_SAMPLE_INTERVAL_SECONDS: i64 = 60;
 
 /// Stat attestation cadence (ratified D3: weekly) and window (trailing 90
@@ -4020,6 +4023,18 @@ async fn apply_upstream_manual_review(
         tx.rollback().await?;
         return Ok(false);
     }
+    // Another poll may have seen money since this one was claimed.
+    let still_open: bool = sqlx::query_scalar(
+        "SELECT COALESCE(paykit_request_state IN ('pending', 'detected'), FALSE) \
+         FROM orders WHERE id = $1",
+    )
+    .bind(row.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !still_open {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
          review_reason = 'upstream_inconsistent', manual_review_entered_at = $2, updated_at = $2 \
@@ -4154,11 +4169,14 @@ fn waits_for_seller(row: &ClaimedPaykitOrder) -> bool {
 
 /// Applies the polled paykit status for ONE claimed order. Errors
 /// propagate to the caller's per-item handler — one bad row must never
-/// stall the rest of the claimed batch.
-async fn apply_paykit_status_outcome(
+/// stall the rest of the claimed batch. A request paykit-server doesn't know
+/// changes nothing here: it is added to `unknown`, which the pass looks at as
+/// a whole ([`review_unknown_requests`]).
+async fn apply_paykit_status_outcome<'a>(
     state: &AppState,
     source: &dyn PaykitStatusSource,
-    row: &ClaimedPaykitOrder,
+    row: &'a ClaimedPaykitOrder,
+    unknown: &mut Vec<&'a ClaimedPaykitOrder>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let api = match row.paykit_api.as_str() {
@@ -4175,6 +4193,10 @@ async fn apply_paykit_status_outcome(
             row.paykit_expires_at,
         )
         .await;
+    if matches!(outcome, PaykitStatusOutcome::NotFound) && row.paykit_api == "upstream" {
+        unknown.push(row);
+        return Ok(false);
+    }
     let outcome = with_seller_confirmation(outcome, row);
     let recovered_deadline = match &outcome {
         PaykitStatusOutcome::Confirmed { facts, .. }
@@ -4832,6 +4854,55 @@ async fn record_paykit_delivery(
     Ok(())
 }
 
+/// Requests paykit-server took and no longer knows, for example because its
+/// database came back from a backup. Before the payment deadline the order
+/// keeps asking. After it the buyer may have paid, so the seller decides in
+/// review. An order that is paid, or whose seen money waits for the seller,
+/// stays as it is. With more than [`PAYKIT_UNKNOWN_REQUEST_LIMIT`] open ones
+/// the address is probably wrong, and none moves. A wrong address also shows
+/// when none of the `asked` requests is known, however few. Returns how many
+/// moved.
+async fn review_unknown_requests(
+    pool: &PgPool,
+    unknown: &[&ClaimedPaykitOrder],
+    asked: usize,
+    now: DateTime<Utc>,
+) -> u64 {
+    let open: Vec<_> = unknown
+        .iter()
+        .filter(|row| matches!(row.paykit_request_state.as_str(), "pending" | "detected"))
+        .collect();
+    let too_many = open.len() > PAYKIT_UNKNOWN_REQUEST_LIMIT;
+    if too_many || (asked > 0 && unknown.len() == asked) {
+        tracing::error!(
+            asked,
+            unknown = unknown.len(),
+            open = open.len(),
+            "ALERT paykit-server doesn't know many or any of the requests; check its address"
+        );
+    }
+    if too_many {
+        return 0;
+    }
+    let mut routed = 0u64;
+    for row in open {
+        if row.paykit_expires_at.is_none_or(|deadline| deadline > now) {
+            continue;
+        }
+        match apply_upstream_manual_review(pool, row, "unknown_request", None, now).await {
+            Ok(true) => routed += 1,
+            Ok(false) => {}
+            Err(error) => tracing::error!(
+                order_id = %row.id,
+                payment_id = %row.payment_id,
+                error = %error,
+                "an unknown paykit request could not go to review; continuing the batch"
+            ),
+        }
+    }
+    routed
+}
+
 /// One paykit verification pass: claims due bitcoin orders, polls the
 /// paykit-server status for each, and applies the outcome. Returns the
 /// number of payments advanced (confirmed or manual review). A per-item
@@ -4849,8 +4920,17 @@ pub async fn verify_due_paykit_payments(
     let claimed =
         claim_due_paykit_orders(&state.pool, now, state.config.paykit_poll_seconds).await?;
     let mut applied = 0u64;
+    let mut unknown = Vec::new();
     for row in &claimed {
-        match Box::pin(apply_paykit_status_outcome(state, source, row, now)).await {
+        match Box::pin(apply_paykit_status_outcome(
+            state,
+            source,
+            row,
+            &mut unknown,
+            now,
+        ))
+        .await
+        {
             Ok(true) => applied += 1,
             Ok(false) => {}
             Err(error) => {
@@ -4863,6 +4943,7 @@ pub async fn verify_due_paykit_payments(
             }
         }
     }
+    applied += review_unknown_requests(&state.pool, &unknown, claimed.len(), now).await;
     match Box::pin(crate::paykit_attempts::verify_due_released_attempts(
         state, source, now,
     ))

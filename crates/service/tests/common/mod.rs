@@ -2709,6 +2709,7 @@ struct FakePaykitState {
     status_bodies: HashMap<String, Value>,
     /// Exact Marketplace status bodies by server-issued invoice id.
     marketplace_status_bodies: HashMap<uuid::Uuid, Value>,
+    /// The HTTP status and the raw body.
     marketplace_status_failure: Option<(u16, String)>,
     /// Holds the Marketplace status answers for one invoice at a barrier:
     /// the answers are released together once `parties` requests arrived.
@@ -3108,7 +3109,15 @@ impl FakePaykit {
         self.state
             .lock()
             .expect("fake paykit lock")
-            .marketplace_status_failure = Some((status, code.to_string()));
+            .marketplace_status_failure = Some((status, paykit_status_error(code)));
+    }
+
+    /// An answer that need not be paykit-server's own.
+    pub fn fail_marketplace_status_with_body(&self, status: u16, body: &str) {
+        self.state
+            .lock()
+            .expect("fake paykit lock")
+            .marketplace_status_failure = Some((status, body.to_string()));
     }
 
     /// Force every transaction-status call to answer `status` (e.g. 503).
@@ -3290,20 +3299,17 @@ fn paykit_error(status: StatusCode, code: &str) -> axum::response::Response {
     (status, axum::Json(json!({ "error": { "code": code } }))).into_response()
 }
 
-fn paykit_status_error(status: StatusCode, code: &str) -> axum::response::Response {
-    use axum::response::IntoResponse;
+/// The error body of paykit-server's status route.
+fn paykit_status_error(code: &str) -> String {
     let message = match code {
+        "not_found" => "requested resource was not found",
         "recovery_required" => "payment request requires recovery",
         "invalid_conflict" => "payment request lifecycle is inconsistent",
         "conflict" => "request conflicts with persisted payment state",
         "unavailable" => "payment request state is unavailable",
         _ => "fake paykit status error",
     };
-    (
-        status,
-        axum::Json(json!({ "error": { "code": code, "message": message } })),
-    )
-        .into_response()
+    json!({ "error": { "code": code, "message": message } }).to_string()
 }
 
 fn paykit_record_call(
@@ -4296,8 +4302,8 @@ async fn serve_marketplace_status(
     paykit_record_call(&state, "POST", PATH, &host, &parsed);
     let response = {
         let guard = state.lock().expect("fake paykit lock");
-        if let Some((status, code)) = &guard.marketplace_status_failure {
-            return paykit_status_error(StatusCode::from_u16(*status).unwrap(), code);
+        if let Some((status, body)) = guard.marketplace_status_failure.clone() {
+            return (StatusCode::from_u16(status).unwrap(), body).into_response();
         }
         guard.marketplace_status_bodies.get(&invoice_id).cloned()
     };
@@ -4319,7 +4325,7 @@ async fn serve_marketplace_status(
     }
     match response {
         Some(response) => (StatusCode::OK, axum::Json(response)).into_response(),
-        None => paykit_error(StatusCode::NOT_FOUND, "not_found"),
+        None => (StatusCode::NOT_FOUND, paykit_status_error("not_found")).into_response(),
     }
 }
 

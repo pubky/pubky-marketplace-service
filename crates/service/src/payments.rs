@@ -2063,7 +2063,18 @@ impl PaykitClient {
             return (PaykitStatusOutcome::Unavailable, None);
         };
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return (PaykitStatusOutcome::NotFound, None);
+            // Only paykit-server's own answer says that it doesn't know the
+            // request. Any other 404 comes from a wrong address.
+            let envelope = response.json::<MarketplaceStatusErrorEnvelope>().await;
+            if envelope.is_ok_and(|envelope| envelope.error.code == "not_found") {
+                return (PaykitStatusOutcome::NotFound, None);
+            }
+            tracing::error!(
+                %invoice_id,
+                "ALERT the paykit status route answered 404 without paykit-server's own error; \
+                 check the paykit-server address"
+            );
+            return (PaykitStatusOutcome::Unavailable, None);
         }
         if !response.status().is_success() {
             let status = response.status();
