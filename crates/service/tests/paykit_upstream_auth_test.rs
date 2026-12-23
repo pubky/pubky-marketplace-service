@@ -631,6 +631,56 @@ async fn upstream_lifecycle_uses_the_closed_four_command_contract() {
         void.body,
         json!({"creator": format!("pubky{SELLER}"), "invoice_id": second_invoice})
     );
+    paykit.set_invoice_state(second_invoice, "active");
+    client
+        .cancel_payment_request(SELLER, second_invoice)
+        .await
+        .expect("cancel accepted");
+    let cancel = &paykit.calls()[5];
+    assert_eq!(cancel.path, "/marketplace/payment-requests/cancel");
+    assert_eq!(cancel.body, void.body);
+}
+
+/// Only paykit-server's own answer counts as a withdrawal. Any other is
+/// asked again.
+#[tokio::test]
+async fn a_cancel_needs_the_servers_whole_answer() {
+    use marketplace_service::payments::PaykitCommandError;
+    let invoice_id = uuid::Uuid::new_v4();
+    let canceled_at = "2026-12-22T10:00:00Z";
+    for (withdrawn, answer) in [
+        (
+            true,
+            json!({ "invoice_id": invoice_id, "canceled_at": canceled_at }),
+        ),
+        (false, json!({ "invoice_id": invoice_id })),
+        (
+            false,
+            json!({ "invoice_id": invoice_id, "canceled_at": "today" }),
+        ),
+        (
+            false,
+            json!({ "invoice_id": uuid::Uuid::new_v4(), "canceled_at": canceled_at }),
+        ),
+        (
+            false,
+            json!({ "invoice_id": invoice_id, "canceled_at": canceled_at, "state": "active" }),
+        ),
+    ] {
+        let paykit = upstream_paykit().await;
+        paykit.answer_cancels_with(answer.clone());
+        let result = upstream_client(&paykit)
+            .cancel_payment_request(SELLER, invoice_id)
+            .await;
+        if withdrawn {
+            assert!(result.is_ok(), "{answer}: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(PaykitCommandError::Unavailable)),
+                "{answer}: {result:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

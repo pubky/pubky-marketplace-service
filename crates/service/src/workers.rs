@@ -1673,6 +1673,12 @@ async fn deliver_paykit_void(
                         Err(PaykitCommandError::UnexpectedRejection(code))
                             if code == "invoice_not_activated" =>
                         {
+                            tracing::warn!(
+                                row_id = row.id,
+                                invoice_id = %invoice_id,
+                                "paykit refused to void a request as active and to cancel it as \
+                                 not activated; the row retries under its lease"
+                            );
                             return Ok(false);
                         }
                         Err(refusal) => {

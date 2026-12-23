@@ -2686,6 +2686,8 @@ struct FakePaykitState {
     command_failure: Option<(u16, String)>,
     /// The answer to every cancel of a sent request, when set.
     cancel_failure: Option<(u16, String)>,
+    /// The body of a `200` to every cancel, when set.
+    cancel_answer: Option<Value>,
     create_shape: FakePaykitCreateShape,
     /// Upstream preparation lifetime returned by the fake producer.
     upstream_prepare_ttl_seconds: i64,
@@ -2929,6 +2931,11 @@ impl FakePaykit {
     pub fn set_cancel_failure(&self, failure: Option<(u16, &str)>) {
         self.state.lock().expect("fake paykit lock").cancel_failure =
             failure.map(|(status, code)| (status, code.to_string()));
+    }
+
+    /// Makes every cancel answer `200` with this body.
+    pub fn answer_cancels_with(&self, body: Value) {
+        self.state.lock().expect("fake paykit lock").cancel_answer = Some(body);
     }
 
     pub fn set_create_shape(&self, shape: FakePaykitCreateShape) {
@@ -3811,6 +3818,9 @@ async fn serve_upstream_command(
         )
             .into_response();
     }
+    if let (Some(answer), "cancel") = (&guard.cancel_answer, command) {
+        return (StatusCode::OK, axum::Json(answer.clone())).into_response();
+    }
     let cancel_failure = guard.cancel_failure.clone();
     let Some(invoice) = guard.invoices.get_mut(&invoice_id) else {
         return paykit_error(StatusCode::NOT_FOUND, "not_found");
@@ -4375,6 +4385,7 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
         create_error_status: 409,
         command_failure: None,
         cancel_failure: None,
+        cancel_answer: None,
         create_shape: FakePaykitCreateShape::Full,
         upstream_prepare_ttl_seconds: 15 * 60,
         nonce_sats: 437,

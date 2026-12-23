@@ -437,6 +437,37 @@ async fn cancel_withdraws_a_sent_request_and_keeps_watching_it(pool: PgPool) {
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn withdrawing_is_retried_until_paykit_answers(pool: PgPool) {
+    let not_now = [
+        (503, "unavailable"),
+        (429, "rate_limited"),
+        (408, "request_timeout"),
+        (425, "too_early"),
+    ];
+    for (status, code) in not_now {
+        let (app, paykit, buyer, order_id, invoice_id) = sent_upstream_order(&pool).await;
+        let (canceled, body) = cancel(&app, &buyer, &order_id).await;
+        assert_eq!(canceled, StatusCode::OK, "cancel failed: {body}");
+        // First the void isn't answered, then the cancel that follows it.
+        paykit.fail_commands_with(status, code);
+        drain(&app).await;
+        assert_eq!(undelivered(&pool, "paykit.void").await, 1, "void {status}");
+        paykit.clear_command_failure();
+        paykit.set_cancel_failure(Some((status, code)));
+        app.clock.advance_seconds(60);
+        drain(&app).await;
+        assert_eq!(undelivered(&pool, "paykit.void").await, 1, "{status}");
+
+        paykit.set_cancel_failure(None);
+        app.clock.advance_seconds(60);
+        drain(&app).await;
+        assert_eq!(undelivered(&pool, "paykit.void").await, 0, "{status}");
+        assert_eq!(
+            paykit.invoice(invoice_id).expect("invoice").state,
+            "canceled",
+            "{status}"
+        );
+    }
+
     let (app, paykit, buyer, order_id, _) = sent_upstream_order(&pool).await;
     paykit.set_cancel_failure(Some((503, "unavailable")));
     let (status, body) = cancel(&app, &buyer, &order_id).await;
@@ -444,8 +475,9 @@ async fn withdrawing_is_retried_until_paykit_answers(pool: PgPool) {
     drain(&app).await;
     assert_eq!(undelivered(&pool, "paykit.void").await, 1);
 
-    // Paying the canceled order again starts no second request.
-    send(
+    // Picking the same method again answers with the canceled order and
+    // starts no second request.
+    let (status, body) = send(
         app.router.clone(),
         "POST",
         &format!("/v0/orders/{order_id}/payment-method"),
@@ -453,7 +485,8 @@ async fn withdrawing_is_retried_until_paykit_answers(pool: PgPool) {
         &json!({ "method": "bitcoin" }),
     )
     .await;
-    assert_eq!(facts(&pool, &order_id).await.0, "cancelled");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["order"]["state"], json!("cancelled"));
     assert_eq!(calls_to(&paykit, "/prepare").len(), 1);
 
     // Paykit has seen a payment meanwhile: nothing is left to withdraw, and
