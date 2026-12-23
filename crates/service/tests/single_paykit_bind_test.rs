@@ -2283,6 +2283,44 @@ async fn two_transfers_in_one_transaction_count_for_two_orders(pool: PgPool) {
     assert_eq!(facts(&pool, &full.order.order_id).await.state, "paid");
 }
 
+/// A status without an order's transfer, or with a second one, says nothing
+/// about the address of the first. So two transfers in one transaction stay
+/// apart, whichever of them Paykit doesn't show for a while.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_that_paykit_does_not_show_stays_apart_from_an_equal_one(pool: PgPool) {
+    for (hides_decided, second, outcome) in [
+        (false, false, "refunded"),
+        (false, true, "paid"),
+        (true, false, "paid"),
+        (true, true, "refunded"),
+    ] {
+        let case = format!("hides the decided one {hides_decided}, second {second}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let mut leg = not_credited_leg("late", false);
+        leg["payment_address"] = json!(PAYMENT_ADDRESS);
+        let decided = late_transfer_in_review(&f).await;
+        let open = reviewed_order(&f, Some(&decided), leg.clone(), 2).await;
+
+        let hidden = if hides_decided { &decided } else { &open };
+        let status = if second {
+            mismatched_usdt_status(hidden, usdt_leg(1, false, true, false))
+        } else {
+            nothing_observed(hidden.invoice, hidden.deadline)
+        };
+        f.paykit.set_marketplace_status(hidden.invoice, status);
+        poll_now(&f.app, at(3)).await;
+        resolve_review(&f, &decided.order.order_id, outcome).await;
+        report_transfer(&f, &decided, hidden, leg);
+        poll_now(&f.app, at(4)).await;
+
+        let review = ("manual_review".into(), Some("late_settlement".into()));
+        let order_id = &open.order.order_id;
+        assert_eq!(payment_and_reason(&pool, order_id).await, review, "{case}");
+        let (status, body) = try_refund(&f, &open).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
+}
+
 /// The order a transfer did pay stays refundable, also when the seller
 /// accepted it by hand.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

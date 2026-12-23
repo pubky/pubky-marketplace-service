@@ -4983,7 +4983,8 @@ async fn follow_payment_address(
 /// Paykit still shows the transfer and has credited it, and the address it
 /// names for a refund. A transfer that Paykit no longer shows is only marked
 /// `disappeared`: that can be a reorganised block or a payment server that lost
-/// data, so the seller still decides.
+/// data, so the seller still decides. Its address stays, which also tells it
+/// apart from an equal transfer in the same transaction.
 async fn refresh_unrefunded_transfer(
     tx: &mut Transaction<'_, Postgres>,
     row: &ClaimedPaykitOrder,
@@ -5020,8 +5021,10 @@ async fn refresh_unrefunded_transfer(
         .execute(&mut **tx)
         .await?;
     }
-    let address = own.and_then(|usdt| usdt.payment_address.as_deref());
-    refreshed |= follow_payment_address(tx, row.id, address, now).await?;
+    if let Some(usdt) = own {
+        let address = usdt.payment_address.as_deref();
+        refreshed |= follow_payment_address(tx, row.id, address, now).await?;
+    }
     Ok(refreshed)
 }
 
