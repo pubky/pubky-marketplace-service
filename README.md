@@ -1290,6 +1290,14 @@ working unchanged (Bitcoin only, its projection unchanged).
   the receipt of a USDT order records the USDT0 amount. A matched USDT
   transfer whose reported amount is not the one offered for the request goes
   to review as well.
+- **USDT that is not credited.** Paykit-server can name why a transfer in a
+  block does not count for its request although the amount is right
+  (`usdt_arbitrum.not_credited`, with `amount_matched` false). The payment goes
+  to `manual_review` and the seller decides; it never completes the order.
+  `used_elsewhere` (the transfer already paid for something else) is a
+  `review_reason` of its own. `late`, `request_ended` and
+  `seller_disconnected` are reviewed as `late_settlement`, and an unknown value
+  as `amount_mismatch`.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`

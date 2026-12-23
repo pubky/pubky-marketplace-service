@@ -16,12 +16,14 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use common::fx_feed::{fx_body, FakeFxFeed};
 use common::lock_order::{hold_order_row, wait_until_blocked_by};
 use common::paykit_review::{
-    create_sat_order, delivered_notifications, enable_bitcoin, poll_now, resolve_call,
+    auction_winning_order, create_sat_order, delivered_notifications, enable_bitcoin, poll_now,
+    resolve_call,
 };
 use common::*;
 use marketplace_service::bitcoin_review::{watch_manual_reviews, MANUAL_REVIEW_INACTIVITY_DAYS};
 use marketplace_service::clock::Clock;
 use marketplace_service::config::{Config, PaymentConfirmation};
+use marketplace_service::expiry::expire_due_reservations;
 use marketplace_service::locks::LocksRuntime;
 use marketplace_service::payment_attempt::{MarketplaceAssets, MarketplaceContract};
 use marketplace_service::payments::{
@@ -1680,6 +1682,179 @@ async fn a_usdt_transfer_for_the_wrong_amount_or_too_late_goes_to_review_never_p
             payment.0, "confirmed",
             "matched {matched}, on time {on_time}"
         );
+    }
+}
+
+/// A transfer of the full amount that paykit-server did not credit, with the
+/// reason it gives.
+fn not_credited_leg(not_credited: &str, on_time: bool) -> Value {
+    let mut leg = usdt_leg(1, true, on_time, false);
+    leg["amount_matched"] = json!(false);
+    leg["not_credited"] = json!(not_credited);
+    leg
+}
+
+/// Polls an order that got such a transfer, before or after its payment
+/// window ran out here, and returns the reason its seller reads.
+async fn reviewed_reason(pool: &PgPool, not_credited: &str, on_time: bool, over: bool) -> String {
+    let case = format!("{not_credited}, over {over}");
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let mut now = at(1);
+    if over {
+        now = hold_expires_at(pool, &order_id).await.expect("a hold");
+        expire_due_payment_windows(&f.app.state, now)
+            .await
+            .expect("expiry runs");
+        assert_eq!(facts(pool, &order_id).await.state, "cancelled", "{case}");
+    }
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        mismatched_usdt_status(&active, not_credited_leg(not_credited, on_time)),
+    );
+    assert_eq!(poll_now(&f.app, now).await, 1, "{case}");
+    assert_eq!(poll_now(&f.app, now).await, 0, "decided once: {case}");
+
+    // The unit is free again when the window ran out, and still nothing pays.
+    let stored = facts(pool, &order_id).await;
+    let expected = if over { "cancelled" } else { "pending_payment" };
+    assert_eq!(stored.state, expected, "{case}");
+    assert_eq!(stored.payment_asset.as_deref(), Some("USDT"), "{case}");
+    let (state, reason) = payment_and_reason(pool, &order_id).await;
+    assert_eq!(state, "manual_review", "{case}");
+    let reason = reason.expect("a review reason");
+    let notices = delivered_notifications(&f.app, &f.seller.token, "bitcoin_manual_review").await;
+    assert_eq!(notices.len(), 1, "the seller is told once: {case}");
+    assert_eq!(notices[0]["review_reason"], json!(reason), "{case}");
+    reason
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_usdt_transfer_used_elsewhere_is_reviewed_under_its_own_reason(pool: PgPool) {
+    for over in [false, true] {
+        let reason = reviewed_reason(&pool, "used_elsewhere", !over, over).await;
+        assert_eq!(reason, "used_elsewhere", "over {over}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_late_usdt_transfer_paykit_did_not_credit_waits_for_the_seller(pool: PgPool) {
+    for over in [false, true] {
+        let reason = reviewed_reason(&pool, "late", false, over).await;
+        assert_eq!(reason, "late_settlement", "over {over}");
+    }
+}
+
+/// An auction winner's item is held by the reservation. A transfer Paykit did
+/// not credit waits for the seller under its own reason there too, and the
+/// winner keeps the item meanwhile.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_auction_winners_uncredited_usdt_is_reviewed_while_the_item_is_held(pool: PgPool) {
+    for (index, not_credited, reason) in [
+        (1, "late", "late_settlement"),
+        (2, "used_elsewhere", "used_elsewhere"),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let (order_id, _) = auction_winning_order(&f.app, &f.seller, &f.buyer, index).await;
+        let now = f.app.clock.now();
+        f.fx.set_body(fx_body(RATE, now.timestamp_millis()));
+        seed_fx_samples(&pool, now).await;
+        let (status, body) = send(
+            f.app.router.clone(),
+            "POST",
+            &format!("/v0/orders/{order_id}/payment-method"),
+            Some(&f.buyer.token),
+            &json!({
+                "method": "paykit",
+                "delivery_address_envelope": {
+                    "key_id": TEST_DELIVERY_KEY_ID,
+                    "envelope": test_envelope(1),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{not_credited}: {body}");
+        drain(&f).await;
+        let bound = facts(&pool, &order_id).await;
+        let invoice = bound.paykit_invoice_id.expect("invoice pinned");
+        let deadline = bound.paykit_expires_at.expect("deadline pinned");
+
+        f.paykit.set_marketplace_status(
+            invoice,
+            status_body(
+                invoice,
+                deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: None,
+                    usdt: Some(not_credited_leg(not_credited, false)),
+                    paid_asset: None,
+                },
+            ),
+        );
+        let poll = deadline - Duration::minutes(1);
+        assert_eq!(poll_now(&f.app, poll).await, 1, "{not_credited}");
+        expire_due_reservations(&pool, poll).await.expect("sweep");
+        expire_due_payment_windows(&f.app.state, poll)
+            .await
+            .expect("expiry runs");
+        assert_eq!(
+            payment_and_reason(&pool, &order_id).await,
+            ("manual_review".into(), Some(reason.into()))
+        );
+        let held: (String, String) = sqlx::query_as(
+            "SELECT o.state, r.status FROM orders o \
+             JOIN reservations r ON r.listing_aggregate_id = o.auction_aggregate_id \
+             WHERE o.id = $1",
+        )
+        .bind(uuid(&order_id))
+        .fetch_one(&pool)
+        .await
+        .expect("the winner's reservation");
+        let expected = ("pending_payment".into(), "active".into());
+        assert_eq!(held, expected, "{not_credited}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_for_a_request_that_ended_waits_for_the_seller(pool: PgPool) {
+    for over in [false, true] {
+        let reason = reviewed_reason(&pool, "request_ended", true, over).await;
+        assert_eq!(reason, "late_settlement", "over {over}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_for_a_seller_without_an_app_waits_for_the_seller(pool: PgPool) {
+    for over in [false, true] {
+        let reason = reviewed_reason(&pool, "seller_disconnected", true, over).await;
+        assert_eq!(reason, "late_settlement", "over {over}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_unknown_not_credited_reason_is_reviewed_like_the_wrong_amount(pool: PgPool) {
+    for over in [false, true] {
+        let reason = reviewed_reason(&pool, "something_new", true, over).await;
+        assert_eq!(reason, "amount_mismatch", "over {over}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn not_credited_never_decides_whether_usdt_pays(pool: PgPool) {
+    for not_credited in [Value::Null, json!("late")] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let mut leg = usdt_leg(1, true, true, false);
+        leg["not_credited"] = not_credited.clone();
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg),
+        );
+        assert_eq!(poll_now(&f.app, at(1)).await, 1);
+        let stored = facts(&pool, &active.order.order_id).await;
+        assert_eq!(stored.state, "paid", "{not_credited}");
     }
 }
 

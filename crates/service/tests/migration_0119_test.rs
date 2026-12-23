@@ -30,16 +30,17 @@ async fn insert(pool: &PgPool, review_reason: Option<&str>) -> Result<(), sqlx::
     .map(|_| ())
 }
 
-const REVIEW_REASONS: [&str; 5] = [
+const REVIEW_REASONS: [&str; 6] = [
     "late_settlement",
     "amount_mismatch",
+    "used_elsewhere",
     "confirmation_failed",
     "seller_confirmation_window_elapsed",
     "seller_response_overdue",
 ];
 
 #[test]
-fn the_notice_vocabulary_is_the_0048_check() {
+fn the_notice_vocabulary_is_the_0119_check() {
     let notices: Vec<&str> = BitcoinReviewNotice::ALL
         .into_iter()
         .map(BitcoinReviewNotice::as_str)
@@ -55,7 +56,7 @@ fn the_notice_vocabulary_is_the_0048_check() {
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn migration_0048_bounds_notification_review_reasons_and_is_rerunnable(pool: PgPool) {
+async fn migration_0119_bounds_notification_review_reasons_and_is_rerunnable(pool: PgPool) {
     for reason in std::iter::once(None).chain(REVIEW_REASONS.map(Some)) {
         insert(&pool, reason)
             .await
@@ -63,16 +64,16 @@ async fn migration_0048_bounds_notification_review_reasons_and_is_rerunnable(poo
     }
 
     sqlx::raw_sql(include_str!(
-        "../migrations/0048_notification_review_reason.sql"
+        "../migrations/0119_usdt_used_elsewhere_review.sql"
     ))
     .execute(&pool)
     .await
-    .expect("0048 must be directly rerunnable");
+    .expect("0119 must be directly rerunnable");
     let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notifications")
         .fetch_one(&pool)
         .await
         .expect("count");
-    assert_eq!(rows, 6, "rerunning keeps existing rows");
+    assert_eq!(rows, 7, "rerunning keeps existing rows");
 
     for reason in ["refund_required", "", "LATE_SETTLEMENT"] {
         let error = insert(&pool, Some(reason))

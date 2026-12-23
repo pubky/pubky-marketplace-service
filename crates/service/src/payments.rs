@@ -19,6 +19,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use serde::Deserialize;
 
+use crate::handlers::BitcoinReviewNotice;
 use crate::payment_attempt::{AcceptedAsset, OfferedAssets, PaymentAsset};
 
 /// Environment variable holding the 32-byte hex key sealing seller secrets
@@ -350,6 +351,9 @@ pub struct PaykitUsdtObservation {
     pub amount_matched: bool,
     pub paid_on_time: bool,
     pub finalized: bool,
+    /// Why the seller decides about a transfer Paykit did not credit, when
+    /// it names a reason other than the amount.
+    pub not_credited: Option<BitcoinReviewNotice>,
 }
 
 impl PaykitUsdtObservation {
@@ -454,6 +458,11 @@ struct MarketplaceUsdtStatus {
     amount_matched: bool,
     paid_on_time: bool,
     finalized: bool,
+    /// Why a transfer in a block was not credited to the request. Missing
+    /// for a credited one, for the wrong amount, and from a paykit-server
+    /// that does not send it yet.
+    #[serde(default)]
+    not_credited: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2363,6 +2372,15 @@ impl PaykitClient {
                     amount_matched: usdt.amount_matched,
                     paid_on_time: usdt.paid_on_time,
                     finalized: usdt.finalized,
+                    // A reason this version does not know is reviewed like
+                    // the wrong amount.
+                    not_credited: match usdt.not_credited.as_deref() {
+                        Some("used_elsewhere") => Some(BitcoinReviewNotice::UsedElsewhere),
+                        Some("late" | "request_ended" | "seller_disconnected") => {
+                            Some(BitcoinReviewNotice::LateSettlement)
+                        }
+                        _ => None,
+                    },
                 })
             })
             .transpose()?;
@@ -2805,6 +2823,7 @@ mod tests {
             amount_matched,
             paid_on_time,
             finalized: false,
+            not_credited: None,
         };
         assert!(observation(1, true, true).paid());
         assert!(!observation(0, true, true).paid());

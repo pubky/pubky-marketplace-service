@@ -1000,6 +1000,7 @@ assume it is free:
 | 0103 | `0103_fx_remove_static_rate_ceilings.sql` | replace static FX rate bands with finite positive checks, drop the 1.0 BTC fiat-quote cap, and admit built-in single-seller FX feed providers |
 | 0117 | `0117_paykit_waiting_for_buyer.sql` | `orders.paykit_delivery_state` takes `waiting_for_buyer` (0104 to 0116 are claimed by other pull requests) |
 | 0118 | `0118_usdt_payment_address.sql` | `orders.payment_address`, the Arbitrum address a USDT payment came from |
+| 0119 | `0119_usdt_used_elsewhere_review.sql` | the `used_elsewhere` review reason on payments and notifications |
 
 This table describes unmerged work and goes stale as pull requests land; trust
 `crates/service/migrations/` on `main` over it. sqlx does not reject two files

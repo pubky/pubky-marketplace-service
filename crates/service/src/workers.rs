@@ -55,7 +55,9 @@ use uuid::Uuid;
 use crate::bitcoin_review::{apply_late_money, LateMoneyOutcome};
 use crate::handlers::auction::{close_locked_auction, parse_auction};
 use crate::handlers::payment::confirm_order;
-use crate::handlers::{fetch_order_for_update, insert_notification_intent, LISTING_COLUMNS};
+use crate::handlers::{
+    fetch_order_for_update, insert_notification_intent, BitcoinReviewNotice, LISTING_COLUMNS,
+};
 use crate::homeserver::HomeserverListingClient;
 use crate::locks::{
     BindingRefusal, LocksClientBinding, LocksLookupOutcome, LocksRuntime, LocksTaskStatus,
@@ -2196,7 +2198,7 @@ async fn apply_late_locks_lifecycle(
         keys,
         payment,
         order,
-        false,
+        None,
         false,
         row.id,
         &payment.buyer_pubky,
@@ -2210,7 +2212,7 @@ async fn apply_late_locks_lifecycle(
                 LateMoneyOutcome::RefundRequired { .. }
                 | LateMoneyOutcome::HeldLateSettlement { .. }
                 | LateMoneyOutcome::SellerReview { .. }
-                | LateMoneyOutcome::AmountMismatch { .. } => "manual_review",
+                | LateMoneyOutcome::NotCredited { .. } => "manual_review",
             };
             mark_correlation_completed(
                 &mut tx,
@@ -2710,6 +2712,13 @@ impl<'a> Settlement<'a> {
             usdt: None,
         }
     }
+
+    /// Why the seller decides about money that does not settle the order.
+    fn review_notice(&self) -> BitcoinReviewNotice {
+        self.usdt
+            .and_then(|usdt| usdt.not_credited)
+            .unwrap_or(BitcoinReviewNotice::AmountMismatch)
+    }
 }
 
 /// The most confirmations a payment shows. Clients read 0 to 6 and refuse a
@@ -2892,9 +2901,9 @@ async fn set_payment_finality(
 /// settlement outside the invoice's window — takes the late-money fork
 /// (`apply_late_money`) with the observation frozen onto the order first, so
 /// a later resolution's audit snapshot carries the facts the seller acted
-/// on. A late amount mismatch never pays: it enters the same
-/// `amount_mismatch` `manual_review` as on-time money, before any unit is
-/// re-taken. Only an exact late payment can complete a still-free order
+/// on. A late amount mismatch, or a USDT transfer Paykit did not credit,
+/// never pays: it enters the same `manual_review` as on-time money, before
+/// any unit is re-taken. Only an exact late payment can complete a still-free order
 /// (`late_completion`), and on a seller-confirmed order not even that: it
 /// waits as `late_settlement` for the seller. A unit that is gone is named
 /// `refund_required`, and a still-held order waits as `late_settlement`.
@@ -2924,6 +2933,7 @@ async fn apply_confirmed_paykit_payment(
     keys: crate::ConfirmKeys<'_>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
+    let review_notice = facts.review_notice();
     let Settlement {
         amount_matched,
         observation,
@@ -3018,13 +3028,14 @@ async fn apply_confirmed_paykit_payment(
         let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
             anyhow::bail!("paykit order {} is missing", row.id);
         };
-        let amount_mismatch = !amount_matched || observed_differs_from_offer(&order, observation);
+        let not_credited = (!amount_matched || observed_differs_from_offer(&order, observation))
+            .then_some(review_notice);
         match Box::pin(apply_late_money(
             &mut tx,
             keys,
             &payment,
             &order,
-            amount_mismatch,
+            not_credited,
             order.seller_confirms_paykit_payment(),
             row.id,
             &row.buyer_pubky,
@@ -3077,14 +3088,16 @@ async fn apply_confirmed_paykit_payment(
         return Ok(false);
     }
     if !amount_matched {
-        // Money arrived but not the required amount: never silently confirm.
+        // Money arrived but it does not count for this order, usually because
+        // the amount is wrong: never silently confirm.
         let (revision,): (i64,) = sqlx::query_as(
             "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
-             review_reason = 'amount_mismatch', manual_review_entered_at = $2, updated_at = $2 \
+             review_reason = $3, manual_review_entered_at = $2, updated_at = $2 \
              WHERE id = $1 RETURNING revision",
         )
         .bind(payment.id)
         .bind(now)
+        .bind(review_notice.as_str())
         .fetch_one(&mut *tx)
         .await?;
         let event_id = crate::executor::insert_event(
@@ -3104,7 +3117,7 @@ async fn apply_confirmed_paykit_payment(
                 event_id,
                 &row.seller_pubky,
                 row.id,
-                crate::handlers::BitcoinReviewNotice::AmountMismatch,
+                review_notice,
                 now,
             )
             .await?;
@@ -3123,7 +3136,8 @@ async fn apply_confirmed_paykit_payment(
         tx.commit().await?;
         tracing::warn!(
             order_id = %row.id,
-            "confirmed paykit payment did not match the required amount; routing to manual review"
+            reason = review_notice.as_str(),
+            "confirmed paykit payment does not count for the order; routing to manual review"
         );
         return Ok(true);
     }
@@ -3329,7 +3343,7 @@ async fn apply_confirmed_paykit_payment(
                 keys,
                 &payment,
                 &order_for_refund,
-                false,
+                None,
                 order_for_refund.seller_confirms_paykit_payment(),
                 row.id,
                 &row.buyer_pubky,
@@ -3438,14 +3452,15 @@ async fn apply_confirmed_paykit_payment(
                     );
                     return Ok(false);
                 }
-                let amount_mismatch =
-                    !amount_matched || observed_differs_from_offer(&order, observation);
+                let not_credited = (!amount_matched
+                    || observed_differs_from_offer(&order, observation))
+                .then_some(review_notice);
                 match Box::pin(apply_late_money(
                     &mut tx,
                     keys,
                     &payment,
                     &order,
-                    amount_mismatch,
+                    not_credited,
                     order.seller_confirms_paykit_payment(),
                     row.id,
                     &row.buyer_pubky,
