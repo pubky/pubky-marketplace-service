@@ -423,8 +423,7 @@ pub enum PaykitStatusOutcome {
     Refused {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
-    /// Seen, but not money to settle, close or review the order on. Upstream
-    /// Bitcoin that is in no block yet never reads as more than this.
+    /// Seen, but not money to settle, close or review the order on yet.
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -434,7 +433,7 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money in a block before request acceptance reaches status.
+    /// Matching money observed before request acceptance reaches status.
     /// This is not payment authority; worker polls until existing deadline.
     AcceptancePending {
         facts: PaykitStatusFacts,
@@ -2274,16 +2273,19 @@ impl PaykitClient {
                     Some("proposal_expired") => bitcoin.paid_on_time,
                     _ => false,
                 };
-                // A payment in no block yet is only seen, whatever its
-                // request's state and however late it is.
-                let in_block = bitcoin.confirmations > 0;
                 // With a USDT leg in the status the payment state can speak
                 // for either rail, so a Bitcoin leg confirms only on its own
                 // confirmations.
                 let payment_state = match body.payment_state.as_deref() {
-                    Some("confirmed") if usdt.is_some() && !in_block => Some("detected"),
+                    Some("confirmed") if usdt.is_some() && bitcoin.confirmations == 0 => {
+                        Some("detected")
+                    }
                     other => other,
                 };
+                // paykit-server accepts an unanswered request itself, but only
+                // once its payment on time is in a block.
+                let waits_for_block =
+                    unanswered && bitcoin.paid_on_time && bitcoin.confirmations == 0;
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
                     late_settlement: !bitcoin.paid_on_time
@@ -2299,10 +2301,11 @@ impl PaykitClient {
                     amount_matched: Some(bitcoin.amount_matched),
                     unanswered,
                 };
-                if in_block && bitcoin.amount_matched && unanswered {
+                if bitcoin.amount_matched && waits_for_block {
+                    PaykitStatusOutcome::Detected { facts }
+                } else if bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }
-                } else if in_block
-                    && bitcoin.amount_matched
+                } else if bitcoin.amount_matched
                     && (!safe_request || payment_state == Some("expired"))
                 {
                     PaykitStatusOutcome::Confirmed {
@@ -2311,15 +2314,11 @@ impl PaykitClient {
                     }
                 } else {
                     match payment_state {
-                        Some("confirmed") if in_block => PaykitStatusOutcome::Confirmed {
+                        Some("confirmed") => PaykitStatusOutcome::Confirmed {
                             amount_matched: bitcoin.amount_matched,
                             facts,
                         },
                         Some("detected") => PaykitStatusOutcome::Detected { facts },
-                        // Late, and in no block yet.
-                        Some("expired") if bitcoin.amount_matched => {
-                            PaykitStatusOutcome::Detected { facts }
-                        }
                         Some("undetected" | "expired") => {
                             PaykitStatusOutcome::ActiveUndetected { payment_deadline }
                         }

@@ -3653,7 +3653,7 @@ const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 /// Bitcoin payment. `seen` is an on-time payment of the right amount that
 /// Paykit still sees: the buyer has done their part and only a block is
 /// missing, so the hold lasts until [`SEEN_PAYMENT_HOLD_SECONDS`] after the
-/// request's deadline. Without one (the payment is gone, late, or of another
+/// request's deadline. Without one (the payment is gone or of another
 /// amount) the hold is the bind hold again, and the next sweep ends one that
 /// has already passed. Both are fixed times, so a repeated report moves
 /// nothing, and an unreachable Paykit changes nothing. An auction winner's
