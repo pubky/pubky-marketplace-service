@@ -4846,6 +4846,52 @@ async fn many_unknown_requests_in_one_pass_move_nothing(pool: PgPool) {
     );
 }
 
+/// Paid orders are polled for another day and never leave that way, so they
+/// say nothing about the unpaid one beside them.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn many_paid_unknown_requests_do_not_hold_up_an_unpaid_one(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for _ in 0..11 {
+        let paid = active_order(&f).await;
+        f.paykit.set_marketplace_status(
+            paid.invoice,
+            usdt_status(paid.invoice, paid.deadline, usdt_leg(220, true, true, true)),
+        );
+    }
+    assert_eq!(poll_now(&f.app, at(1)).await, 11);
+    let lost = active_order(&f).await;
+    let order_id = &lost.order.order_id;
+    // Seen, but in no block yet, when the request is lost.
+    f.paykit.set_marketplace_status(
+        lost.invoice,
+        status_body(
+            lost.invoice,
+            lost.deadline,
+            StatusSpec {
+                payment_state: "detected",
+                bitcoin: Some(bitcoin_leg(0, true)),
+                usdt: None,
+                paid_asset: None,
+            },
+        ),
+    );
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        facts(&pool, order_id).await.paykit_request_state.as_deref(),
+        Some("detected")
+    );
+
+    f.paykit.fail_marketplace_status_with(404, "not_found");
+    let after = lost.deadline + Duration::minutes(5);
+    assert_eq!(poll_now(&f.app, after).await, 1);
+    assert_eq!(payment_row(&pool, order_id).await.0, "manual_review");
+    let paid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE state = 'paid'")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(paid, 11);
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn seen_money_keeps_waiting_for_the_seller_when_its_request_is_unknown(pool: PgPool) {
     let f = seller_fixture(pool.clone()).await;

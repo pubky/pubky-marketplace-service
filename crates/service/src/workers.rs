@@ -4857,27 +4857,36 @@ async fn record_paykit_delivery(
 /// Requests paykit-server took and no longer knows, for example because its
 /// database came back from a backup. Before the payment deadline the order
 /// keeps asking. After it the buyer may have paid, so the seller decides in
-/// review. Money that was seen and waits for the seller already has them
-/// deciding. With more than [`PAYKIT_UNKNOWN_REQUEST_LIMIT`] of them the
-/// address is probably wrong, and none moves. Returns how many moved.
+/// review. An order that is paid, or whose seen money waits for the seller,
+/// stays as it is. With more than [`PAYKIT_UNKNOWN_REQUEST_LIMIT`] open ones
+/// the address is probably wrong, and none moves. A wrong address also shows
+/// when none of the `asked` requests is known, however few. Returns how many
+/// moved.
 async fn review_unknown_requests(
     pool: &PgPool,
     unknown: &[&ClaimedPaykitOrder],
+    asked: usize,
     now: DateTime<Utc>,
 ) -> u64 {
-    if unknown.len() > PAYKIT_UNKNOWN_REQUEST_LIMIT {
+    let open: Vec<_> = unknown
+        .iter()
+        .filter(|row| matches!(row.paykit_request_state.as_str(), "pending" | "detected"))
+        .collect();
+    let too_many = open.len() > PAYKIT_UNKNOWN_REQUEST_LIMIT;
+    if too_many || (asked > 0 && unknown.len() == asked) {
         tracing::error!(
-            count = unknown.len(),
-            "ALERT paykit-server doesn't know many requests; check its address"
+            asked,
+            unknown = unknown.len(),
+            open = open.len(),
+            "ALERT paykit-server doesn't know many or any of the requests; check its address"
         );
+    }
+    if too_many {
         return 0;
     }
     let mut routed = 0u64;
-    for row in unknown {
-        let over = row
-            .paykit_expires_at
-            .is_some_and(|deadline| deadline <= now);
-        if !over || !matches!(row.paykit_request_state.as_str(), "pending" | "detected") {
+    for row in open {
+        if row.paykit_expires_at.is_none_or(|deadline| deadline > now) {
             continue;
         }
         match apply_upstream_manual_review(pool, row, "unknown_request", None, now).await {
@@ -4934,7 +4943,7 @@ pub async fn verify_due_paykit_payments(
             }
         }
     }
-    applied += review_unknown_requests(&state.pool, &unknown, now).await;
+    applied += review_unknown_requests(&state.pool, &unknown, claimed.len(), now).await;
     match Box::pin(crate::paykit_attempts::verify_due_released_attempts(
         state, source, now,
     ))

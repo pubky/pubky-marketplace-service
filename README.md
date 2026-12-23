@@ -1303,9 +1303,11 @@ working unchanged (Bitcoin only, its projection unchanged).
   database comes back from a backup, and then answers `404 not_found`. The
   poller keeps asking until the payment deadline. After it the buyer may have
   paid, so the payment goes to `manual_review` (`upstream_inconsistent`) and
-  the seller decides. With more than ten unknown requests in one pass, or a 404
-  without paykit-server's own error, the address is probably wrong: the service
-  logs an alert and moves none of them.
+  the seller decides. A paid order, or one that already waits for its seller,
+  stays as it is. With more than ten unknown requests of unpaid orders in one
+  pass, or a 404 without paykit-server's own error, the address is probably
+  wrong: the service logs an alert and moves none of them. It also logs one
+  when paykit-server knows none of the requests in a pass, however few.
 - **Both rails paid.** Money confirmed on both rails before the order settled
   routes the payment to the existing manual-review path (`amount_mismatch`,
   the seller notified, the hold kept): the rail paykit-server names as paid
