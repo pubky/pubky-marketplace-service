@@ -1260,6 +1260,22 @@ impl OrderRow {
         }
     }
 
+    /// Whether the order still has what the seller's decision about a payment
+    /// in review is sent to paykit-server with.
+    pub fn has_resolution_pins(&self) -> bool {
+        self.paykit_request_reference.is_some()
+            && self.paykit_invoice_id.is_some()
+            && match self.paykit_api.as_deref() {
+                Some("fork") => {
+                    self.paykit_stack_id.is_some() && self.paykit_stack_endpoint.is_some()
+                }
+                Some("upstream") => {
+                    self.paykit_stack_id.is_none() && self.paykit_stack_endpoint.is_none()
+                }
+                _ => false,
+            }
+    }
+
     /// Whether only the seller marks this upstream Paykit order paid. A
     /// retired fork order keeps its creator's allocation mode instead.
     pub fn seller_confirms_paykit_payment(&self) -> bool {

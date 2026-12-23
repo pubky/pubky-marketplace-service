@@ -2159,7 +2159,9 @@ and refund branches):
   `return_received`/`cancelled`) records **independently supplied
   seller evidence** — an external transaction id of at least 8 characters —
   and advances the order to `refunded_external`. The service never claims
-  to have moved funds (ADR-0019 §7). The amount is in what was actually
+  to have moved funds (ADR-0019 §7). While a Paykit payment waits for the
+  seller's decision (`manual_review`) the command is refused: that decision
+  records the refund as well. The amount is in what was actually
   paid and capped at it (`refund_destination::refund_terms`): for an
   order paid on the Bitcoin rail, sats, at most the sats received (the
   observed amount frozen at settlement, else the payable, payment code
