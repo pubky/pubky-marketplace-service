@@ -1416,6 +1416,7 @@ async fn deliver_paykit_activation(
                     &mut tx,
                     payload.order_id,
                     payload.invoice_id,
+                    Some(payment_deadline),
                     now,
                 )
                 .await?;
@@ -1549,24 +1550,28 @@ async fn lock_polled_request(
 /// A voided order that already left `pending_payment` goes back to
 /// tracking that same invoice as `active` / `pending`, and an unpaid Paykit
 /// payment on it expires, so the status poll's observation tail keeps
-/// watching and any settlement is late money. Returns whether the order
-/// was re-tracked.
+/// watching and any settlement is late money. `payment_deadline` is the
+/// activation's, when its answer arrived; otherwise the first poll reads it.
+/// Returns whether the order was re-tracked.
 async fn track_invoice_live_after_void(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
     invoice_id: Uuid,
+    payment_deadline: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     lock_order_payment(tx, order_id).await?;
     let retracked = sqlx::query(
         "UPDATE orders SET paykit_activation_state = 'active', \
-         paykit_request_state = 'pending', updated_at = $3 \
+         paykit_request_state = 'pending', \
+         paykit_expires_at = COALESCE(paykit_expires_at, $4), updated_at = $3 \
          WHERE id = $1 AND paykit_invoice_id = $2 \
          AND paykit_activation_state = 'voided' AND state <> 'pending_payment'",
     )
     .bind(order_id)
     .bind(invoice_id)
     .bind(now)
+    .bind(payment_deadline)
     .execute(&mut **tx)
     .await?;
     if retracked.rows_affected() == 0 {
@@ -1699,7 +1704,7 @@ async fn deliver_paykit_void(
             let mut tx = pool.begin().await?;
             let retracked = match order_id {
                 Some(order_id) => {
-                    track_invoice_live_after_void(&mut tx, order_id, invoice_id, now).await?
+                    track_invoice_live_after_void(&mut tx, order_id, invoice_id, None, now).await?
                 }
                 None => false,
             };
@@ -2556,6 +2561,8 @@ struct ClaimedPaykitOrder {
     paykit_request_reference: String,
     paykit_request_state: String,
     paykit_expires_at: Option<DateTime<Utc>>,
+    /// [`LATEST_PAYKIT_DEADLINE`].
+    latest_deadline: DateTime<Utc>,
     paykit_allocation_mode: Option<String>,
     paykit_stack_id: Option<String>,
     paykit_stack_endpoint: Option<String>,
@@ -2585,6 +2592,15 @@ impl ClaimedPaykitOrder {
     }
 }
 
+/// An order's payment deadline. Until a poll has read it, which is the case
+/// after an activation whose answer was lost, the latest one it can have: the
+/// request was prepared for at most `paykit_payment_window_seconds`, and had
+/// to be activated before `paykit_prepare_expires_at`.
+const LATEST_PAYKIT_DEADLINE: &str = "COALESCE(o.paykit_expires_at, \
+     o.paykit_prepare_expires_at \
+         + make_interval(secs => COALESCE(o.paykit_payment_window_seconds, 0)), \
+     o.created_at)";
+
 /// Claims a batch of bitcoin orders due for a paykit status poll by stamping
 /// `paykit_last_checked_at` — the only pre-effect write, so a crashed holder
 /// loses nothing.
@@ -2598,14 +2614,16 @@ async fn claim_due_paykit_orders(
     // surface as manual_review, never vanish. An expired order that never
     // saw a detection stops polling — except inside the §B.9 observation
     // tail, where a LATE FIRST observation can still arrive and must route
-    // to manual_review, never to awaiting_seller_confirmation. Orders in
+    // to manual_review, never to awaiting_seller_confirmation. An upstream
+    // order whose deadline was never read is claimed too: the first poll
+    // reads it. Orders in
     // `awaiting_seller_confirmation` are claimed on the status-only path:
     // the poll refreshes facts and can never transition them to `paid`.
     // An order bound through `paykit` that is already paid keeps polling for
     // its USDT finality and, until the request's observation tail ends, for
     // money on the rail that did not pay it.
-    sqlx::query_as(
-        "UPDATE orders SET paykit_last_checked_at = $1, updated_at = updated_at \
+    sqlx::query_as(&format!(
+        "UPDATE orders o SET paykit_last_checked_at = $1, updated_at = updated_at \
          WHERE id IN (\
              SELECT o.id FROM orders o JOIN payments p ON p.order_id = o.id \
              WHERE p.adapter = 'paykit' \
@@ -2613,8 +2631,8 @@ async fn claim_due_paykit_orders(
                    AND o.paykit_request_state IN ('pending', 'detected', 'awaiting_seller_confirmation')) \
                   OR (p.state = 'expired' AND o.paykit_request_state = 'detected') \
                   OR (p.state = 'expired' AND o.paykit_request_state = 'pending' \
-                      AND o.paykit_expires_at IS NOT NULL \
-                      AND o.paykit_expires_at + INTERVAL '24 hours' > $1) \
+                      AND (o.paykit_expires_at IS NOT NULL OR o.paykit_api = 'upstream') \
+                      AND {LATEST_PAYKIT_DEADLINE} + INTERVAL '24 hours' > $1) \
                   OR (p.state = 'confirmed' AND o.paykit_request_state = 'confirmed' \
                       AND o.payment_method = 'paykit' AND o.paykit_api = 'upstream' \
                       AND ((o.payment_finality IN ('pending', 'reverted') \
@@ -2628,8 +2646,9 @@ async fn claim_due_paykit_orders(
              FOR UPDATE OF o SKIP LOCKED\
          ) RETURNING id, payment_id, buyer_pubky, seller_pubky, paykit_invoice_id, paykit_api, \
          paykit_request_reference, paykit_request_state, paykit_expires_at, paykit_allocation_mode, \
+         {LATEST_PAYKIT_DEADLINE} AS latest_deadline, \
          paykit_stack_id, paykit_stack_endpoint, seller_confirms_bitcoin, payment_confirmation",
-    )
+    ))
     .bind(now)
     .bind(now - chrono::Duration::seconds(poll_seconds))
     .bind(PAYKIT_VERIFY_BATCH_SIZE)
@@ -4926,7 +4945,7 @@ async fn review_unknown_requests(
     }
     let mut routed = 0u64;
     for row in open {
-        if row.paykit_expires_at.is_none_or(|deadline| deadline > now) {
+        if row.latest_deadline > now {
             continue;
         }
         match apply_upstream_manual_review(pool, row, "unknown_request", None, now).await {

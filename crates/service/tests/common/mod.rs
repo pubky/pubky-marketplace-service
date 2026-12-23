@@ -3913,7 +3913,28 @@ async fn serve_upstream_activate(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    serve_upstream_command(state, "activate", headers, body).await
+    let gate = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|parsed| parsed["invoice_id"].as_str()?.parse::<uuid::Uuid>().ok())
+        .and_then(|invoice_id| {
+            let mut guard = state.lock().expect("fake paykit lock");
+            guard.activate_gates.remove(&invoice_id)
+        });
+    let Some(gate) = gate else {
+        return serve_upstream_command(state, "activate", headers, body).await;
+    };
+    let hold = async {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    };
+    if gate.commit_first {
+        let response = serve_upstream_command(state, "activate", headers, body).await;
+        hold.await;
+        response
+    } else {
+        hold.await;
+        serve_upstream_command(state, "activate", headers, body).await
+    }
 }
 
 async fn serve_upstream_void(
