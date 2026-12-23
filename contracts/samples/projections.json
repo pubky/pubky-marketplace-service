@@ -344,7 +344,7 @@
             "exponent": 0
           },
           "buyer_pubky": "<pubky:buyer>",
-          "confirmations": 0,
+          "confirmations": 2,
           "created_at": "<timestamp:1>",
           "id": "<uuid:3>",
           "merchandise_amount": {
@@ -490,7 +490,7 @@
             "exponent": 0
           },
           "buyer_pubky": "<pubky:buyer>",
-          "confirmations": 0,
+          "confirmations": 2,
           "created_at": "<timestamp:1>",
           "id": "<uuid:5>",
           "merchandise_amount": {
@@ -636,7 +636,7 @@
             "exponent": 0
           },
           "buyer_pubky": "<pubky:buyer>",
-          "confirmations": 0,
+          "confirmations": 2,
           "created_at": "<timestamp:1>",
           "id": "<uuid:7>",
           "merchandise_amount": {
@@ -935,7 +935,7 @@
             "exponent": 0
           },
           "buyer_pubky": "<pubky:buyer>",
-          "confirmations": 0,
+          "confirmations": 2,
           "created_at": "<timestamp:1>",
           "id": "<uuid:3>",
           "manual_review_entered_at": null,
@@ -1254,7 +1254,7 @@
             "exponent": 0
           },
           "buyer_pubky": "<pubky:buyer>",
-          "confirmations": 0,
+          "confirmations": 2,
           "created_at": "<timestamp:1>",
           "id": "<uuid:5>",
           "manual_review_entered_at": "<timestamp:3>",
@@ -1417,7 +1417,7 @@
             "exponent": 0
           },
           "buyer_pubky": "<pubky:buyer>",
-          "confirmations": 0,
+          "confirmations": 2,
           "created_at": "<timestamp:1>",
           "id": "<uuid:7>",
           "manual_review_entered_at": "<timestamp:5>",
