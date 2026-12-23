@@ -39,6 +39,7 @@ pub const REASON_REFUND_TRANSACTION_NOT_FOUND: &str = "refund_transaction_not_fo
 pub const REASON_REFUND_TRANSACTION_REVERTED: &str = "refund_transaction_reverted";
 pub const REASON_REFUND_TRANSACTION_WRONG_RECIPIENT: &str = "refund_transaction_wrong_recipient";
 pub const REASON_REFUND_TRANSACTION_ALREADY_RECORDED: &str = "refund_transaction_already_recorded";
+pub const REASON_USED_ELSEWHERE: &str = "used_elsewhere";
 pub const REASON_REFUND_UNIT_MISMATCH: &str = "refund_unit_mismatch";
 pub const REASON_REFUND_UNIT_REQUIRED: &str = "refund_unit_required";
 pub const REASON_RETURNS_NOT_ACCEPTED: &str = "returns_not_accepted";
@@ -521,6 +522,14 @@ pub async fn record_external_refund(
     // by its Arbitrum transaction hash. The address is copied into the
     // record, so a later change cannot rewrite what was recorded.
     let usdt_destination = if is_usdt_order(&order) {
+        if refund_destination::refund_counts_elsewhere(&mut **tx, &order).await? {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "The buyer's transfer already counts for another order.",
+                REASON_USED_ELSEWHERE,
+            )));
+        }
         let Some(destination) = refund_destination::fetch(tx, order.id).await? else {
             return Ok(Err(CommandFailure::refused_with_reason(
                 crate::refusal_audit::RefusalKind::InvalidState,

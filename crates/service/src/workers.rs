@@ -69,7 +69,7 @@ use crate::payments::{
     PaykitStatusSource, PaykitUsdtObservation,
 };
 use crate::queries::PAYMENT_COLUMNS;
-use crate::{expiry, fx, AppState};
+use crate::{expiry, fx, refund_destination, AppState};
 
 pub const TASK_RESERVATION_EXPIRY: &str = "reservation_expiry";
 pub const TASK_DROP_TRANSITIONS: &str = "drop_transitions";
@@ -4320,28 +4320,6 @@ async fn apply_paykit_status_outcome<'a>(
     Box::pin(apply_status_outcome(state, row, outcome, now)).await
 }
 
-/// Whether a USDT transfer already counts for another order here: Paykit
-/// credited it to that order, or the seller accepted or refunded it there. A
-/// buyer can report one transfer for several orders, and paykit-server knows
-/// nothing of what a seller decided.
-async fn transfer_counts_elsewhere(
-    executor: impl sqlx::PgExecutor<'_>,
-    order_id: Uuid,
-    tx_hash: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
-         WHERE o.id <> $1 AND o.payment_asset = 'USDT' \
-         AND o.paykit_observation->>'txid' = $2 \
-         AND (o.paykit_observation->'amount_matched' = 'true' \
-              OR p.state = 'confirmed' OR o.external_refund IS NOT NULL))",
-    )
-    .bind(order_id)
-    .bind(tx_hash)
-    .fetch_one(executor)
-    .await
-}
-
 /// Applies one status to an order whose payment is still open.
 async fn apply_status_outcome(
     state: &AppState,
@@ -4357,7 +4335,7 @@ async fn apply_status_outcome(
             ..
         } => {
             if usdt.included()
-                && transfer_counts_elsewhere(&state.pool, row.id, &usdt.tx_hash).await?
+                && refund_destination::transfer_counts_elsewhere(&state.pool, row.id, &usdt).await?
             {
                 usdt.mark_used_elsewhere();
             }
@@ -4814,7 +4792,7 @@ async fn refresh_unrefunded_transfer(
 ) -> anyhow::Result<bool> {
     let mut usdt = usdt.cloned();
     if let Some(usdt) = &mut usdt {
-        if transfer_counts_elsewhere(&mut **tx, row.id, &usdt.tx_hash).await? {
+        if refund_destination::transfer_counts_elsewhere(&mut **tx, row.id, usdt).await? {
             usdt.mark_used_elsewhere();
         }
     }

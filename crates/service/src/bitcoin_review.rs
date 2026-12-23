@@ -1249,6 +1249,15 @@ async fn resolve_bitcoin_payment_inner(
              here. Return a payment you received from your own wallet and resolve this order as \
              abandoned.",
         ),
+        Err(ResolutionFailure::UsedElsewhere) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidState,
+            ReviewReason::UsedElsewhere,
+            "The buyer's transfer already counts for another order, so it cannot be refunded on \
+             this one. Resolve this order as abandoned.",
+        ),
         Err(ResolutionFailure::StockUnavailable) => audited_resolve_refusal(
             &state,
             &actor.0,
@@ -1297,6 +1306,8 @@ pub(crate) enum ResolutionFailure {
     RefundRequired,
     /// No amount received was recorded, so a refund has none to follow.
     RefundPaymentUnknown,
+    /// The USDT transfer already counts for another order.
+    UsedElsewhere,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
     Internal(String, String),
@@ -2727,6 +2738,12 @@ async fn apply_refunded_effects(
     // is the USDT amount received in order units, sent to the address the
     // buyer confirmed, which is copied into the record.
     let usdt_destination = if is_usdt_order(order) {
+        if refund_destination::refund_counts_elsewhere(&mut **tx, order)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("refund transfer".into(), e.to_string()))?
+        {
+            return Err(ResolutionFailure::UsedElsewhere);
+        }
         let destination = refund_destination::fetch(tx, order.id)
             .await
             .map_err(|e| ResolutionFailure::Internal("refund destination".into(), e.to_string()))?
