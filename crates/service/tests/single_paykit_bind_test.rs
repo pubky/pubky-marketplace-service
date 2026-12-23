@@ -2147,6 +2147,26 @@ async fn the_order_a_transfer_paid_can_still_be_refunded(pool: PgPool) {
     }
 }
 
+/// A hash is the same transfer in upper and in lower case.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_is_recognized_whatever_the_case_of_its_hash(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    resolve_review(&f, &first.order.order_id, "refunded").await;
+    let second = active_order(&f).await;
+    let mut leg = usdt_leg(1, true, true, false);
+    leg["tx_hash"] = json!(transfer_for(&first).to_uppercase().replace("0X", "0x"));
+    f.paykit.set_marketplace_status(
+        second.invoice,
+        usdt_status(second.invoice, second.deadline, leg),
+    );
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        payment_and_reason(&pool, &second.order.order_id).await,
+        ("manual_review".into(), Some("used_elsewhere".into()))
+    );
+}
+
 /// paykit-server names the address only without a doubt, so it can come after
 /// the review has started, and go again.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

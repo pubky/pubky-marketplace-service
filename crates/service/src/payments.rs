@@ -2367,7 +2367,7 @@ impl PaykitClient {
                     Some(value) => Some(wire_units(value).ok_or(())?),
                 };
                 Ok(PaykitUsdtObservation {
-                    tx_hash: usdt.tx_hash.clone(),
+                    tx_hash: usdt.tx_hash.to_ascii_lowercase(),
                     // The address only helps a refund, so one that can't be
                     // read never holds up the payment.
                     payment_address: usdt
