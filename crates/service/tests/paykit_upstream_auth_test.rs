@@ -1722,6 +1722,40 @@ async fn an_ended_order_is_polled_until_its_seen_payment_is_dropped(pool: PgPool
     }
 }
 
+/// The order is marked `detected` and keeps its item in one step: when one of
+/// the two fails, the next poll does both.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_seen_payment_is_marked_and_its_item_kept_together(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let order = ActiveUpstreamOrder::new(&app, &paykit).await;
+    paykit.set_marketplace_status(order.invoice_id, order.seen());
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_refuse_hold() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'the hold cannot move'; END $$; \
+         CREATE TRIGGER test_refuse_hold BEFORE UPDATE OF hold_expires_at ON orders \
+         FOR EACH ROW WHEN (OLD.paykit_request_state = 'detected') \
+         EXECUTE FUNCTION test_refuse_hold();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install failing trigger");
+    poll_now(&app, order.deadline - chrono::Duration::minutes(1)).await;
+    assert_eq!(
+        order.request_state_and_hold(&pool).await,
+        ("pending".into(), Some(order.unpaid_hold))
+    );
+
+    sqlx::raw_sql("DROP TRIGGER test_refuse_hold ON orders;")
+        .execute(&pool)
+        .await
+        .expect("remove failing trigger");
+    poll_now(&app, order.deadline - chrono::Duration::seconds(1)).await;
+    assert_eq!(
+        order.request_state_and_hold(&pool).await,
+        ("detected".into(), Some(order.seen_hold()))
+    );
+}
+
 /// What upstream reports about the Bitcoin payment of an active request.
 fn bitcoin_payment_report(
     invoice_id: uuid::Uuid,
@@ -1813,6 +1847,17 @@ impl ActiveUpstreamOrder {
             .fetch_one(pool)
             .await
             .expect("order hold")
+    }
+
+    async fn request_state_and_hold(
+        &self,
+        pool: &PgPool,
+    ) -> (String, Option<chrono::DateTime<chrono::Utc>>) {
+        sqlx::query_as("SELECT paykit_request_state, hold_expires_at FROM orders WHERE id = $1")
+            .bind(self.order_id)
+            .fetch_one(pool)
+            .await
+            .expect("request state and hold")
     }
 
     /// The order's state, its payment's state, and the listing's available,

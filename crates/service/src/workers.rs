@@ -3649,7 +3649,8 @@ async fn mark_paykit_detected(
 const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 
 /// Sets when a `detected` order's hold ends, from the latest report on its
-/// Bitcoin payment. `seen` is an on-time payment of the right amount that
+/// Bitcoin payment. The caller's transaction holds the payment and the order
+/// ([`lock_polled_request`]). `seen` is an on-time payment of the right amount that
 /// Paykit still sees: the buyer has done their part and only a block is
 /// missing, so the hold lasts until [`SEEN_PAYMENT_HOLD_SECONDS`] after the
 /// request's deadline. Without one (the payment is gone or of another
@@ -3659,6 +3660,7 @@ const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 /// reservation follows the order's hold. An order that waits for its seller's
 /// confirmation is no longer `detected` and has its own window.
 async fn hold_detected_item(
+    tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
     row: &ClaimedPaykitOrder,
     seen: Option<&crate::payments::PaykitObservation>,
@@ -3667,15 +3669,10 @@ async fn hold_detected_item(
     if row.paykit_api != "upstream" {
         return Ok(());
     }
-    let mut tx = state.pool.begin().await?;
-    // Canonical lock order: payment, then order, then reservation.
-    lock_order_payment(&mut tx, row.id).await?;
-    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+    let Some(order) = fetch_order_for_update(tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
-    if order.state != "pending_payment"
-        || order.paykit_request_state.as_deref() != Some("detected")
-        || order.paykit_invoice_id != Some(row.paykit_invoice_id)
+    if order.state != "pending_payment" || order.paykit_request_state.as_deref() != Some("detected")
     {
         return Ok(());
     }
@@ -3695,7 +3692,7 @@ async fn hold_detected_item(
 
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
         let Some(reservation_id) =
-            crate::handlers::auction_reservation_id(&mut *tx, order.id).await?
+            crate::handlers::auction_reservation_id(&mut **tx, order.id).await?
         else {
             return Ok(());
         };
@@ -3707,7 +3704,7 @@ async fn hold_detected_item(
         .bind(reservation_id)
         .bind(auction_aggregate_id)
         .bind(&order.buyer_pubky)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         // A reservation that ended is never resurrected, swept or not.
         let check_now = now.max(state.clock.now());
@@ -3727,7 +3724,7 @@ async fn hold_detected_item(
                 .bind(reservation_id)
                 .bind(until)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
     }
@@ -3741,7 +3738,7 @@ async fn hold_detected_item(
             .bind(row.id)
             .bind(until)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         tracing::info!(
             order_id = %row.id,
@@ -3750,6 +3747,31 @@ async fn hold_detected_item(
             "moved the hold of an order whose payment waits for a block"
         );
     }
+    Ok(())
+}
+
+/// Applies a report on the Bitcoin payment of an order that is `detected`, or
+/// becomes it with this report: the mark and the hold change together, so a
+/// sweep never sees one without the other. `seen` as in [`hold_detected_item`].
+async fn apply_detected_payment(
+    state: &AppState,
+    row: &ClaimedPaykitOrder,
+    seen: Option<&crate::payments::PaykitObservation>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let mut tx = state.pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    if row.paykit_request_state != "detected" {
+        sqlx::query(MARK_PAYKIT_DETECTED)
+            .bind(row.id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    hold_detected_item(&mut tx, state, row, seen, now).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -4585,8 +4607,7 @@ async fn apply_status_outcome(
             // the seller-confirmation entry and never a payment authority
             // transition.
             if facts.late_settlement {
-                mark_paykit_detected(&state.pool, row, now).await?;
-                hold_detected_item(state, row, None, now).await?;
+                apply_detected_payment(state, row, None, now).await?;
                 return Ok(false);
             }
             match facts.allocation_mode.as_str() {
@@ -4604,9 +4625,8 @@ async fn apply_status_outcome(
                     .await
                 }
                 "exclusive" => {
-                    mark_paykit_detected(&state.pool, row, now).await?;
                     let seen = (facts.amount_matched != Some(false)).then_some(&facts.observation);
-                    hold_detected_item(state, row, seen, now).await?;
+                    apply_detected_payment(state, row, seen, now).await?;
                     Ok(false)
                 }
                 unknown => {
@@ -4627,7 +4647,7 @@ async fn apply_status_outcome(
         | PaykitStatusOutcome::Refused { .. } => {
             // The payment that marked the order `detected` is gone.
             if row.paykit_request_state == "detected" {
-                hold_detected_item(state, row, None, now).await?;
+                apply_detected_payment(state, row, None, now).await?;
             }
             if waits_for_seller(row) {
                 mark_shared_manual_disappeared(&state.pool, row, now).await
