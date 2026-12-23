@@ -267,7 +267,9 @@ paykit-server, so a later `setup_required` for that seller is told to
 reconnect, the only flow paykit-server accepts for a Creator it holds. It
 builds no index on an existing table and sets `lock_timeout` like 0050. A
 binary from before 0078 never reads or writes it. Additive, so an image from
-before it runs on the migrated database.
+before it runs on the migrated database. The service no longer writes it:
+paykit-server now says itself which sellers have to reconnect. The table and
+its rows stay, and the single-seller checks still count them.
 
 0072 (grant sessions) creates `grant_session_challenges` with its primary key,
 two CHECKs, and plain indexes on `expires_at` and on `pubky` for unused rows

@@ -476,7 +476,7 @@ of these for another seller, in any state
 - a store connection (`connector_connections`), pending ones included;
 - a payment configuration (`seller_payment_configs`) or accepted payment
   option (`seller_accepted_payment_options`);
-- a durable Paykit seller readiness marker (`paykit_known_sellers`);
+- a Paykit seller readiness marker (`paykit_known_sellers`, no longer written);
 - an automation webhook endpoint (`webhook_endpoints`);
 - seller settings, the band consent of a `seller_settings:` aggregate
   (`attestation_band_consents`);
@@ -996,9 +996,8 @@ and a deployment without Paykit; it is never a reason to start an
 authorization flow. When the ask fails but paykit-server answered `ready` for
 this seller within the last 60 seconds, the answer is `ready`, so one slow or
 failed call does not tell a ready seller to set up Bitkit. Only `ready` is
-remembered: `setup_required` is always passed through and forgets it, and
-`unavailable` is never remembered. Every failed readiness ask is logged at
-warn as `paykit setup status unavailable` (upstream) or
+remembered, and a `setup_required` answer forgets it. Every failed readiness
+ask is logged at warn as `paykit setup status unavailable` (upstream) or
 `paykit account lookup unavailable` (fork), with a `reason` (`timeout`,
 `transport`, `signing`, `non_2xx`, `body_not_json`, `out_of_contract`,
 `paykit_unavailable`; the fork's `bad_body`), the seller's 8-character prefix
@@ -1006,16 +1005,15 @@ and the elapsed time. A seller who never saved anything reads the empty
 configuration (epoch `updated_at`) instead of `null`.
 
 On the upstream Paykit API (`PAYKIT_SERVER_API=upstream`) the same view also
-carries `bitcoin_setup_action`: `setup`, `reconnect` or `null`, the Bitkit flow
-for a seller whose `bitcoin_setup` is `setup_required` (`null` otherwise). The
-key is absent on the fork, which has no reconnect flow. paykit-server's
-`setup_required` means the authority is absent or invalid, so it cannot tell a
-seller it has never seen from one it holds whose reconnect stopped after the
-credentials were stored, and its initial `/setup` refuses a held seller (it
-never deletes a Creator). The service therefore records the first time it read
-a seller as `ready` (`paykit_known_sellers`, migration 0078): a recorded seller
-is told `reconnect`, any other `setup`. `usdt_setup_action` follows the same
-rule when both USDT answers are `setup_required`.
+carries `bitcoin_setup_action`: `setup`, `reconnect` or `null`, what a seller
+whose `bitcoin_setup` is `setup_required` does in Bitkit (`null` otherwise).
+The key is absent on the fork. For such a seller the service asks
+`/setup/status` once more without an asset: `setup_required` is a seller
+paykit-server does not hold (`setup`), `reconnect_required` one whose account
+it holds and who has to approve it again, and `ready` one whose account lacks
+the asset (both `reconnect`). Without an answer nobody can say which flow the
+seller needs, so `bitcoin_setup` is `unavailable` and the action `null`.
+`usdt_setup` and `usdt_setup_action` follow the same question.
 
 Stripe is not a payment method: the service has no Stripe client, binding
 `stripe` answers `invalid_method`, and `PUT /v0/sellers/me/payment-config`
@@ -1197,13 +1195,9 @@ stays refused.
   carrying `usdt_enabled` is refused as the unknown field it is, and
   paykit-server is only ever asked about Bitcoin (`bitcoin_setup`).
   - Readiness comes only from paykit-server's signed `POST /setup/status`
-    (`PAYKIT_SERVER_API=upstream`): `{accepted_asset: "USDT"}` for the seller, and the
-    authority-only `{}` body to tell a seller that only lacks USDT
-    (`reconnect`) from one whose authority is missing or invalid. That one is
-    `setup` unless the service has read the seller as `ready` before, which
-    means paykit-server holds them, so `reconnect`
-    (`paykit_known_sellers`). The authority is looked up only when USDT is not
-    ready. `unavailable`, a non-2xx answer
+    (`PAYKIT_SERVER_API=upstream`): `{accepted_asset: "USDT"}` for the seller.
+    The action comes from the question without an asset, as for
+    `bitcoin_setup_action`. `unavailable`, a non-2xx answer
     or an answer outside the closed `{"status": ...}` contract is
     `usdt_setup: "unavailable"` with no action: the service never turns it
     into an authorization flow. On the fork, or without Paykit, `usdt_setup`

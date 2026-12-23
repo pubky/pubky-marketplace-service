@@ -394,16 +394,14 @@ impl UsdtSetup {
     }
 }
 
-/// `bitcoin_setup_action` and `usdt_setup_action`: which Paykit flow gets the
-/// seller set up.
+/// `bitcoin_setup_action` and `usdt_setup_action`: what the seller does in
+/// Bitkit to get set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupAction {
-    /// paykit-server does not hold the seller: `/setup` asks for the Bitcoin
-    /// account and the optional USDT address together.
+    /// paykit-server does not hold the seller.
     Setup,
-    /// paykit-server holds the seller: `/setup/reconnect` re-approves them,
-    /// adds a USDT address, or finishes a reconnect that stopped after the
-    /// credentials were stored. `/setup` refuses a held seller.
+    /// paykit-server holds the seller's account: they approve it again, or
+    /// add the asset it lacks.
     Reconnect,
 }
 
@@ -414,76 +412,17 @@ impl SetupAction {
             Self::Reconnect => "reconnect",
         }
     }
-}
 
-/// What paykit-server answered for the seller's USDT readiness: `usdt` is the
-/// status for `accepted_asset: "USDT"`; `authority` is the status without an
-/// asset, asked only when USDT is not ready.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UsdtStatuses {
-    usdt: Option<SetupStatus>,
-    authority: Option<SetupStatus>,
-}
-
-/// Maps the two signed `/setup/status` answers to what the seller must do.
-/// `holds` is whether paykit-server holds the seller (see
-/// [`paykit_holds_seller`]).
-///
-/// - USDT `ready`: ready, no action.
-/// - USDT `setup_required` and authority `ready`: the account exists and
-///   only lacks the USDT address, so `reconnect`.
-/// - USDT `setup_required` and authority `setup_required`: paykit-server
-///   holds no usable authority. `setup_required` is also what it says for a
-///   held seller whose reconnect stopped after the credentials were stored,
-///   and `/setup` refuses that seller, so `reconnect` when it holds the
-///   seller and `setup` when it does not.
-/// - Anything `unavailable` (or unanswered): `unavailable` with no action.
-///   rc10 says callers "must not convert `unavailable` into a new
-///   authorization flow".
-fn usdt_setup_from_statuses(
-    statuses: UsdtStatuses,
-    holds: bool,
-) -> (UsdtSetup, Option<SetupAction>) {
-    match (statuses.usdt, statuses.authority) {
-        (Some(SetupStatus::Ready), _) => (UsdtSetup::Ready, None),
-        (Some(SetupStatus::SetupRequired), Some(SetupStatus::SetupRequired)) => {
-            (UsdtSetup::SetupRequired, Some(setup_action_for(holds)))
+    /// From the `/setup/status` answer without an asset. `unavailable` and no
+    /// answer name no action: rc10 says callers "must not convert
+    /// `unavailable` into a new authorization flow".
+    fn from_authority(status: Option<SetupStatus>) -> Option<Self> {
+        match status? {
+            SetupStatus::SetupRequired => Some(Self::Setup),
+            SetupStatus::Ready | SetupStatus::ReconnectRequired => Some(Self::Reconnect),
+            SetupStatus::Unavailable => None,
         }
-        (Some(SetupStatus::SetupRequired), Some(SetupStatus::Ready)) => {
-            (UsdtSetup::SetupRequired, Some(SetupAction::Reconnect))
-        }
-        _ => (UsdtSetup::Unavailable, None),
     }
-}
-
-fn setup_action_for(holds: bool) -> SetupAction {
-    if holds {
-        SetupAction::Reconnect
-    } else {
-        SetupAction::Setup
-    }
-}
-
-/// Asks paykit-server, uncached, what USDT setup the seller needs. Only the
-/// upstream API answers per asset; the fork, or no Paykit at all, is
-/// unanswered. The authority lookup runs only when USDT is not ready.
-async fn lookup_usdt_statuses(paykit: Option<&PaykitClient>, seller_pubky: &str) -> UsdtStatuses {
-    let Some(paykit) = paykit.filter(|paykit| paykit.api() == PaykitApi::Upstream) else {
-        return UsdtStatuses {
-            usdt: None,
-            authority: None,
-        };
-    };
-    let usdt = paykit
-        .upstream_setup_status(seller_pubky, Some(SetupAsset::Usdt))
-        .await
-        .ok();
-    let authority = if usdt == Some(SetupStatus::SetupRequired) {
-        paykit.upstream_setup_status(seller_pubky, None).await.ok()
-    } else {
-        None
-    };
-    UsdtStatuses { usdt, authority }
 }
 
 async fn usdt_option_enabled<'e, E>(executor: E, seller_pubky: &str) -> Result<bool, sqlx::Error>
@@ -506,53 +445,61 @@ struct OwnPaykitView {
     bitcoin_setup: BitcoinSetup,
     /// `bitcoin_setup_action`: `None` leaves the key out (no upstream
     /// Paykit, so no reconnect flow), `Some(None)` is a `null` (nothing to
-    /// do), `Some(Some(_))` names the flow for a `setup_required` seller.
+    /// do, or `unavailable`), `Some(Some(_))` names the flow for a
+    /// `setup_required` seller.
     bitcoin_action: Option<Option<SetupAction>>,
     usdt: Option<UsdtOwnView>,
 }
 
-/// Reads both Paykit questions for the seller's own config and resolves the
-/// flow each card offers. `holds` is read only when a card needs it.
+/// Asks paykit-server, uncached, whether the seller can receive Bitcoin and,
+/// while the USDT flag is on, USDT. For a seller who has to set up one of them
+/// it asks once more without an asset, which tells a new seller from one it
+/// holds; without that answer the asset is `unavailable`. Only the upstream
+/// API answers per asset and without one.
 async fn own_paykit_view(
     state: &AppState,
     seller_pubky: &str,
 ) -> Result<OwnPaykitView, sqlx::Error> {
-    let usdt_flag = state.config.usdt_payments_enabled;
+    let upstream = own_paykit(state).filter(|paykit| paykit.api() == PaykitApi::Upstream);
     let (bitcoin_setup, usdt) = tokio::join!(lookup_bitcoin_setup(state, seller_pubky), async {
-        if usdt_flag {
-            let enabled = usdt_option_enabled(&state.pool, seller_pubky).await?;
-            let statuses = lookup_usdt_statuses(own_paykit(state), seller_pubky).await;
-            Ok::<_, sqlx::Error>(Some((enabled, statuses)))
-        } else {
-            Ok(None)
+        if !state.config.usdt_payments_enabled {
+            return Ok::<_, sqlx::Error>(None);
         }
+        let enabled = usdt_option_enabled(&state.pool, seller_pubky).await?;
+        let status = match upstream {
+            Some(paykit) => paykit
+                .upstream_setup_status(seller_pubky, Some(SetupAsset::Usdt))
+                .await
+                .ok(),
+            None => None,
+        };
+        Ok(Some((enabled, status)))
     });
     let usdt = usdt?;
-    let upstream = own_paykit(state).is_some_and(|paykit| paykit.api() == PaykitApi::Upstream);
-    let ready_seen = upstream
-        && (bitcoin_setup == BitcoinSetup::Ready
-            || usdt.is_some_and(|(_, statuses)| {
-                statuses.usdt == Some(SetupStatus::Ready)
-                    || statuses.authority == Some(SetupStatus::Ready)
-            }));
-    let needs_flow = upstream
-        && (bitcoin_setup == BitcoinSetup::SetupRequired
-            || usdt.is_some_and(|(_, statuses)| {
-                statuses.usdt == Some(SetupStatus::SetupRequired)
-                    && statuses.authority == Some(SetupStatus::SetupRequired)
-            }));
-    let holds = if ready_seen {
-        record_paykit_known_seller(&state.pool, seller_pubky, state.clock.now()).await?;
-        true
-    } else if needs_flow {
-        paykit_holds_seller(&state.pool, seller_pubky).await?
-    } else {
-        false
+    let needs_flow = bitcoin_setup == BitcoinSetup::SetupRequired
+        || usdt.is_some_and(|(_, status)| status == Some(SetupStatus::SetupRequired));
+    let action = match upstream {
+        Some(paykit) if needs_flow => {
+            SetupAction::from_authority(paykit.upstream_setup_status(seller_pubky, None).await.ok())
+        }
+        _ => None,
     };
-    let bitcoin_action = upstream
-        .then(|| (bitcoin_setup == BitcoinSetup::SetupRequired).then(|| setup_action_for(holds)));
-    let usdt = usdt.map(|(enabled, statuses)| {
-        let (setup, action) = usdt_setup_from_statuses(statuses, holds);
+    // Without a flow to name, Bitcoin is `unavailable` like USDT: the Shop
+    // offers a first setup for a plain `setup_required`.
+    let bitcoin_setup = match (bitcoin_setup, upstream, action) {
+        (BitcoinSetup::SetupRequired, Some(_), None) => BitcoinSetup::Unavailable,
+        (setup, _, _) => setup,
+    };
+    let bitcoin_action =
+        upstream.map(|_| action.filter(|_| bitcoin_setup == BitcoinSetup::SetupRequired));
+    let usdt = usdt.map(|(enabled, status)| {
+        let (setup, action) = match (status, action) {
+            (Some(SetupStatus::Ready), _) => (UsdtSetup::Ready, None),
+            (Some(SetupStatus::SetupRequired), Some(action)) => {
+                (UsdtSetup::SetupRequired, Some(action))
+            }
+            _ => (UsdtSetup::Unavailable, None),
+        };
         UsdtOwnView {
             enabled,
             setup,
@@ -564,37 +511,6 @@ async fn own_paykit_view(
         bitcoin_action,
         usdt,
     })
-}
-
-/// Remembers that paykit-server answered `ready` for the seller. Only the
-/// first answer is stored: the table says "paykit-server holds this seller",
-/// which stays true because paykit-server never deletes a Creator.
-async fn record_paykit_known_seller(
-    pool: &sqlx::PgPool,
-    seller_pubky: &str,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO paykit_known_sellers (seller_pubky, first_ready_at) VALUES ($1, $2) \
-         ON CONFLICT (seller_pubky) DO NOTHING",
-    )
-    .bind(seller_pubky)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Whether the service has ever read the seller as `ready`, so paykit-server
-/// holds them. A held seller can only be reconnected: paykit-server refuses
-/// its initial `/setup` for a Creator it holds, including one whose reconnect
-/// stopped after the credentials were stored, and `setup_required` does not
-/// tell that Creator from one it has never seen.
-async fn paykit_holds_seller(pool: &sqlx::PgPool, seller_pubky: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM paykit_known_sellers WHERE seller_pubky = $1)")
-        .bind(seller_pubky)
-        .fetch_one(pool)
-        .await
 }
 
 async fn upsert_config<'e, E>(

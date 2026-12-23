@@ -957,6 +957,9 @@ impl SetupAsset {
 pub enum SetupStatus {
     Ready,
     SetupRequired,
+    /// paykit-server holds the seller's account and needs a new approval.
+    /// Answered only when no asset is named.
+    ReconnectRequired,
     Unavailable,
 }
 
@@ -1232,7 +1235,7 @@ impl PaykitClient {
             .await?
         {
             SetupStatus::Ready => Ok(true),
-            SetupStatus::SetupRequired => Ok(false),
+            SetupStatus::SetupRequired | SetupStatus::ReconnectRequired => Ok(false),
             SetupStatus::Unavailable => Err(PaykitRequestError::Unavailable),
         }
     }
@@ -1258,7 +1261,7 @@ impl PaykitClient {
                 .await?
             {
                 SetupStatus::Ready => Ok(true),
-                SetupStatus::SetupRequired => Ok(false),
+                SetupStatus::SetupRequired | SetupStatus::ReconnectRequired => Ok(false),
                 SetupStatus::Unavailable => Err(PaykitRequestError::Unavailable),
             },
         }
@@ -1269,10 +1272,11 @@ impl PaykitClient {
     /// With an asset it answers whether the seller's approved receiving
     /// details can accept it (`asset: "BTC"` for Bitcoin, `accepted_asset:
     /// "USDT"` for USDT, see [`SetupAsset::field`]); without one it answers
-    /// whether the creator's Paykit authority itself is usable. The body is
+    /// whether the creator's Paykit authority itself is usable, and only then
+    /// can the answer be `reconnect_required`. The body is
     /// closed (`{"accepted_asset"? | "asset"?, "creator"}`) and so is the
-    /// answer
-    /// (`{"status": "ready" | "setup_required" | "unavailable"}`): a non-2xx
+    /// answer (`{"status": "ready" | "setup_required" | "reconnect_required"
+    /// | "unavailable"}`): a non-2xx
     /// answer, a transport failure, no answer within the setup status timeout
     /// ([`DEFAULT_SETUP_STATUS_TIMEOUT`] unless
     /// [`ENV_PAYKIT_SETUP_STATUS_TIMEOUT_SECONDS`] overrides it) and anything
@@ -1334,6 +1338,7 @@ impl PaykitClient {
         match status {
             Some("ready") => Ok(SetupStatus::Ready),
             Some("setup_required") => Ok(SetupStatus::SetupRequired),
+            Some("reconnect_required") => Ok(SetupStatus::ReconnectRequired),
             Some("unavailable") => {
                 SetupStatusFailure::PaykitUnavailable.log(seller_pubky, asset, started.elapsed());
                 Ok(SetupStatus::Unavailable)

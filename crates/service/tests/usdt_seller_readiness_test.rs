@@ -251,9 +251,12 @@ async fn the_usdt_question_is_accepted_asset_never_asset_in_the_closed_canonical
 // Own config: readiness and the action
 // ---------------------------------------------------------------------------
 
+/// The own config of a seller who can receive Bitcoin, so the question without
+/// an asset is asked only for USDT.
 async fn own_usdt(pool: PgPool, usdt: &str, authority: &str) -> (Value, FakePaykit) {
     let (app, paykit) = upstream_app(pool).await;
     let seller = new_actor(&app).await;
+    paykit.set_claimed(&seller.pubky);
     replay(&paykit, &seller.pubky, usdt, authority);
     let (status, body) = get_own(&app, &seller.token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -482,6 +485,8 @@ async fn a_paykit_server_without_accepted_asset_fails_closed_to_unavailable(pool
     // offered USDT.
     let (app, paykit) = upstream_app(pool).await;
     let seller = new_actor(&app).await;
+    // Ready for Bitcoin, so only USDT could ask about the authority.
+    paykit.set_claimed(&seller.pubky);
     paykit.replay_setup_status(
         &seller.pubky,
         Some("accepted_asset:USDT"),
@@ -1170,17 +1175,8 @@ fn the_fixture_list_matches_the_directory() {
 }
 
 // ---------------------------------------------------------------------------
-// A seller paykit-server holds is only ever sent to reconnect
+// Set up or reconnect: paykit-server says which
 // ---------------------------------------------------------------------------
-//
-// paykit-server answers `setup_required` for a Creator it has never seen and
-// for one it holds whose reconnect stopped after the credentials were stored
-// (setup incomplete on every rail), and its initial `/setup` refuses the
-// second (`422 setup_failed` after the Bitkit approval). Run against
-// paykit-server v0.1.0 on a real testnet and Postgres, the second answers
-// `{"status":"setup_required"}` to the Bitcoin, USDT and authority questions,
-// byte for byte what the captured `never_set_up` seller gets, which is why
-// the exchanges below stand in for it.
 
 fn bitcoin_fields(body: &Value) -> (Value, Value) {
     let config = &body["payment_config"];
@@ -1190,53 +1186,12 @@ fn bitcoin_fields(body: &Value) -> (Value, Value) {
     )
 }
 
-/// What the service has recorded about the seller.
-async fn known_rows(pool: &PgPool, seller: &str) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM paykit_known_sellers WHERE seller_pubky = $1")
-        .bind(seller)
-        .fetch_one(pool)
-        .await
-        .expect("count")
-}
-
-/// Bitkit's reconnect stopped after paykit-server stored the credentials: it
-/// answers `setup_required` to every question, exactly as for a Creator it
-/// has never seen.
-fn strand(paykit: &FakePaykit, seller: &str) {
-    replay(
-        paykit,
-        seller,
-        "setup_status_usdt_never_set_up",
-        "setup_status_authority_never_set_up",
-    );
-    paykit.set_setup_status(seller, "setup_required");
-}
-
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn an_existing_seller_who_adds_usdt_is_never_sent_to_the_initial_setup(pool: PgPool) {
-    let (app, paykit) = upstream_app(pool.clone()).await;
+async fn a_seller_paykit_server_holds_is_told_to_reconnect_until_they_are_ready(pool: PgPool) {
+    let (app, paykit) = upstream_app(pool).await;
     let seller = new_actor(&app).await;
-    paykit.set_setup_status(&seller.pubky, "ready");
+    paykit.set_setup_status(&seller.pubky, "reconnect_required");
 
-    // Set up for Bitcoin, no USDT address yet: the Add USDT step is reconnect.
-    replay(
-        &paykit,
-        &seller.pubky,
-        "setup_status_usdt_before_reconnect",
-        "setup_status_authority_ready_bitcoin_only",
-    );
-    let (_, body) = get_own(&app, &seller.token).await;
-    assert_eq!(bitcoin_fields(&body), (json!("ready"), Value::Null));
-    assert_eq!(
-        usdt_fields(&body),
-        (json!(false), json!("setup_required"), json!("reconnect"))
-    );
-    assert_eq!(known_rows(&pool, &seller.pubky).await, 1);
-
-    // The approved reconnect stops after paykit-server stored the credentials:
-    // every rail reads as for a seller it has never seen. Both cards offer
-    // the reconnect, the only flow paykit-server accepts for this seller.
-    strand(&paykit, &seller.pubky);
     let (_, body) = get_own(&app, &seller.token).await;
     assert_eq!(
         bitcoin_fields(&body),
@@ -1246,24 +1201,31 @@ async fn an_existing_seller_who_adds_usdt_is_never_sent_to_the_initial_setup(poo
         usdt_fields(&body),
         (json!(false), json!("setup_required"), json!("reconnect"))
     );
+    let creator = format!("pubky{}", seller.pubky);
+    assert_eq!(
+        setup_status_calls(&paykit),
+        vec![
+            json!({ "accepted_asset": "USDT", "creator": creator }),
+            json!({ "creator": creator }),
+        ],
+        "one question without an asset answers for both"
+    );
 
     // The save path answers the same.
-    let (status, saved) = put(&app, &seller.token, &rails(false)).await;
+    let (status, saved) = put(&app, &seller.token, &rails(true)).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(
         bitcoin_fields(&saved),
         (json!("setup_required"), json!("reconnect"))
     );
     assert_eq!(usdt_fields(&saved).2, json!("reconnect"));
-
-    // The retried reconnect completes: both rails are ready again.
-    paykit.set_setup_status(&seller.pubky, "ready");
-    replay(
-        &paykit,
-        &seller.pubky,
-        "setup_status_usdt_after_reconnect",
-        "setup_status_authority_ready",
+    assert_eq!(
+        get_public(&app, &seller.pubky).await["bitcoin_available"],
+        json!(false),
+        "no Bitcoin offer until the seller reconnected"
     );
+
+    paykit.set_setup_status(&seller.pubky, "ready");
     let (_, body) = get_own(&app, &seller.token).await;
     assert_eq!(bitcoin_fields(&body), (json!("ready"), Value::Null));
     assert_eq!(
@@ -1273,16 +1235,10 @@ async fn an_existing_seller_who_adds_usdt_is_never_sent_to_the_initial_setup(poo
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_seller_paykit_server_has_never_read_ready_is_told_to_set_up(pool: PgPool) {
-    let (app, paykit) = upstream_app(pool.clone()).await;
+async fn a_seller_new_to_paykit_server_is_told_to_set_up(pool: PgPool) {
+    let (app, paykit) = upstream_app(pool).await;
     let seller = new_actor(&app).await;
-    let other = new_actor(&app).await;
-    paykit.set_setup_status(&other.pubky, "ready");
-    strand(&paykit, &seller.pubky);
-
-    // Another seller being ready says nothing about this one.
-    let (_, other_body) = get_own(&app, &other.token).await;
-    assert_eq!(bitcoin_fields(&other_body), (json!("ready"), Value::Null));
+    paykit.set_setup_status(&seller.pubky, "setup_required");
     let (_, body) = get_own(&app, &seller.token).await;
     assert_eq!(
         bitcoin_fields(&body),
@@ -1292,49 +1248,49 @@ async fn a_seller_paykit_server_has_never_read_ready_is_told_to_set_up(pool: PgP
         usdt_fields(&body),
         (json!(false), json!("setup_required"), json!("setup"))
     );
-    assert_eq!(known_rows(&pool, &seller.pubky).await, 0);
-    assert_eq!(known_rows(&pool, &other.pubky).await, 1);
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_seller_ready_only_for_bitcoin_is_remembered_and_reconnects_after_a_stop(pool: PgPool) {
-    // Reads before USDT is ever asked: the Bitcoin answer alone records the
-    // seller, and the first-seen time never moves.
-    let (app, paykit) = upstream_app(pool.clone()).await;
+async fn a_bitcoin_seller_with_no_answer_about_the_account_gets_no_action(pool: PgPool) {
+    let (app, paykit) =
+        test_app_with_paykit_api_config(pool, Config::for_tests(), PaykitApi::Upstream).await;
     let seller = new_actor(&app).await;
-    paykit.set_setup_status(&seller.pubky, "ready");
+    paykit.replay_setup_status(
+        &seller.pubky,
+        None,
+        &u4::load("setup_status_authority_homeserver_down"),
+    );
     let (_, body) = get_own(&app, &seller.token).await;
-    assert_eq!(bitcoin_fields(&body), (json!("ready"), Value::Null));
-    let first: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "SELECT first_ready_at FROM paykit_known_sellers WHERE seller_pubky = $1",
-    )
-    .bind(&seller.pubky)
-    .fetch_one(&pool)
-    .await
-    .expect("first_ready_at");
+    assert_eq!(bitcoin_fields(&body), (json!("unavailable"), Value::Null));
+}
 
-    app.clock.advance_seconds(3_600);
-    let (_, _) = get_own(&app, &seller.token).await;
-    let again: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "SELECT first_ready_at FROM paykit_known_sellers WHERE seller_pubky = $1",
-    )
-    .bind(&seller.pubky)
-    .fetch_one(&pool)
-    .await
-    .expect("first_ready_at");
-    assert_eq!(first, again);
-
-    strand(&paykit, &seller.pubky);
+/// Bitcoin and USDT are both not set up, and paykit-server doesn't say whether
+/// it holds the seller: neither rail may start an authorization flow.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn without_an_answer_about_the_account_both_rails_are_unavailable(pool: PgPool) {
+    let (app, paykit) = upstream_app(pool).await;
+    let seller = new_actor(&app).await;
+    paykit.replay_setup_status(
+        &seller.pubky,
+        None,
+        &u4::load("setup_status_authority_homeserver_down"),
+    );
     let (_, body) = get_own(&app, &seller.token).await;
+    assert_eq!(bitcoin_fields(&body), (json!("unavailable"), Value::Null));
     assert_eq!(
-        bitcoin_fields(&body),
-        (json!("setup_required"), json!("reconnect"))
+        usdt_fields(&body),
+        (json!(false), json!("unavailable"), Value::Null)
+    );
+    let creator = format!("pubky{}", seller.pubky);
+    assert!(
+        setup_status_calls(&paykit).contains(&json!({ "creator": creator })),
+        "the account was asked about"
     );
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn an_unavailable_answer_records_nothing_and_offers_no_flow(pool: PgPool) {
-    let (app, paykit) = upstream_app(pool.clone()).await;
+async fn an_unavailable_answer_offers_no_flow(pool: PgPool) {
+    let (app, paykit) = upstream_app(pool).await;
     let seller = new_actor(&app).await;
     paykit.fail_setup_status_with(503);
     let (_, body) = get_own(&app, &seller.token).await;
@@ -1343,13 +1299,11 @@ async fn an_unavailable_answer_records_nothing_and_offers_no_flow(pool: PgPool) 
         usdt_fields(&body),
         (json!(false), json!("unavailable"), Value::Null)
     );
-    assert_eq!(known_rows(&pool, &seller.pubky).await, 0);
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn on_the_fork_there_is_no_reconnect_flow_and_nothing_is_recorded(pool: PgPool) {
-    let (app, paykit) =
-        test_app_with_paykit_api_config(pool.clone(), usdt_config(), PaykitApi::Fork).await;
+async fn on_the_fork_there_is_no_reconnect_flow(pool: PgPool) {
+    let (app, paykit) = test_app_with_paykit_api_config(pool, usdt_config(), PaykitApi::Fork).await;
     let seller = new_actor(&app).await;
     paykit.set_claimed(&seller.pubky);
     let (_, body) = get_own(&app, &seller.token).await;
@@ -1362,5 +1316,4 @@ async fn on_the_fork_there_is_no_reconnect_flow_and_nothing_is_recorded(pool: Pg
             .is_none(),
         "{body}"
     );
-    assert_eq!(known_rows(&pool, &seller.pubky).await, 0);
 }
