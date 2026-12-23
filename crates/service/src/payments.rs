@@ -410,6 +410,8 @@ pub enum PaykitStatusOutcome {
     Refused {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
+    /// Seen, but not money to settle, close or review the order on. Upstream
+    /// Bitcoin that is in no block yet never reads as more than this.
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -2256,13 +2258,14 @@ impl PaykitClient {
                     Some("proposal_expired") => bitcoin.paid_on_time,
                     _ => false,
                 };
+                // A payment in no block yet is only seen, whatever its
+                // request's state and however late it is.
+                let in_block = bitcoin.confirmations > 0;
                 // With a USDT leg in the status the payment state can speak
                 // for either rail, so a Bitcoin leg confirms only on its own
                 // confirmations.
                 let payment_state = match body.payment_state.as_deref() {
-                    Some("confirmed") if usdt.is_some() && bitcoin.confirmations == 0 => {
-                        Some("detected")
-                    }
+                    Some("confirmed") if usdt.is_some() && !in_block => Some("detected"),
                     other => other,
                 };
                 let facts = PaykitStatusFacts {
@@ -2279,9 +2282,10 @@ impl PaykitClient {
                     },
                     amount_matched: Some(bitcoin.amount_matched),
                 };
-                if bitcoin.amount_matched && unanswered {
+                if bitcoin.amount_matched && unanswered && (in_block || !facts.late_settlement) {
                     PaykitStatusOutcome::AcceptancePending { facts }
-                } else if bitcoin.amount_matched
+                } else if in_block
+                    && bitcoin.amount_matched
                     && (!safe_request || payment_state == Some("expired"))
                 {
                     PaykitStatusOutcome::Confirmed {
@@ -2290,11 +2294,15 @@ impl PaykitClient {
                     }
                 } else {
                     match payment_state {
-                        Some("confirmed") => PaykitStatusOutcome::Confirmed {
+                        Some("confirmed") if in_block => PaykitStatusOutcome::Confirmed {
                             amount_matched: bitcoin.amount_matched,
                             facts,
                         },
                         Some("detected") => PaykitStatusOutcome::Detected { facts },
+                        // Late, and in no block yet.
+                        Some("expired") if bitcoin.amount_matched => {
+                            PaykitStatusOutcome::Detected { facts }
+                        }
                         Some("undetected" | "expired") => {
                             PaykitStatusOutcome::ActiveUndetected { payment_deadline }
                         }
