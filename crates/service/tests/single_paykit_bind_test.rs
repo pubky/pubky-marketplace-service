@@ -1902,6 +1902,19 @@ async fn late_transfer_in_review(f: &Fixture) -> Active {
     active
 }
 
+/// The seller tries to give the transfer back on an order in review, or on one
+/// whose review was abandoned.
+async fn try_refund(f: &Fixture, active: &Active) -> (StatusCode, Value) {
+    let order_id = &active.order.order_id;
+    let (state, _) = payment_and_reason(&f.app.pool, order_id).await;
+    if state == "manual_review" {
+        try_resolve_review(f, order_id, "refunded").await
+    } else {
+        let number = 500 + u64::from(Uuid::new_v4().as_fields().1);
+        record_usdt_refund(f, order_id, &new_refund_hash(), number).await
+    }
+}
+
 /// The hash of a refund the seller sent.
 fn new_refund_hash() -> String {
     format!("0x{0}{0}", Uuid::new_v4().simple())
@@ -2165,6 +2178,55 @@ async fn a_transfer_is_recognized_whatever_the_case_of_its_hash(pool: PgPool) {
         payment_and_reason(&pool, &second.order.order_id).await,
         ("manual_review".into(), Some("used_elsewhere".into()))
     );
+}
+
+/// Bitcoin that is confirmed while the seller still owes the USDT is held for an
+/// operator, as after a settled payment.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_beside_an_unrefunded_transfer_is_held_for_an_operator(pool: PgPool) {
+    for abandoned in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = late_transfer_in_review(&f).await;
+        let order_id = &active.order.order_id;
+        if abandoned {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+        let before = payment_and_reason(&pool, order_id).await;
+        let mut leg = not_credited_leg("late", false);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        leg["payment_address"] = json!(PAYMENT_ADDRESS);
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: Some(bitcoin_leg(3, true)),
+                    usdt: Some(leg),
+                    paid_asset: Some("BTC"),
+                },
+            ),
+        );
+        for poll in [2, 3] {
+            poll_now(&f.app, at(poll)).await;
+            let held: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT state, review_reason FROM paykit_superseded_attempts WHERE order_id = $1",
+            )
+            .bind(uuid(order_id))
+            .fetch_all(&pool)
+            .await
+            .expect("held attempts");
+            assert_eq!(
+                held,
+                [("needs_review".into(), Some("payment_settled".into()))],
+                "abandoned {abandoned}, poll {poll}"
+            );
+        }
+        assert_eq!(payment_and_reason(&pool, order_id).await, before);
+        let (status, body) = try_refund(&f, &active).await;
+        assert_eq!(status, StatusCode::OK, "abandoned {abandoned}: {body}");
+    }
 }
 
 /// paykit-server names the address only without a doubt, so it can come after

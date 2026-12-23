@@ -1334,7 +1334,8 @@ working unchanged (Bitcoin only, its projection unchanged).
   first is the order's paid rail, the other rail is named beside it in the
   seller's `paykit_observation` (`other_rail_asset`, `other_rail_amount`,
   `other_rail_reference`), and nothing is refunded or settled automatically.
-  Money on the other rail after the order settled is held for an operator as
+  Money on the other rail after the order settled, or while a USDT payment
+  waits for its seller or its refund, is held for an operator as
   `needs_review` (`payment_settled`) like money on a released attempt, once
   per order. USDT on a released attempt is held for an operator
   (`other_rail`) and never restored automatically.

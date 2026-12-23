@@ -5078,7 +5078,8 @@ async fn apply_settled_status(
     };
     if unrefunded {
         changed |= refresh_unrefunded_transfer(&mut tx, row, usdt, now).await?;
-    } else if let Some(observation) = other_rail {
+    }
+    if let Some(observation) = other_rail {
         changed |= flag_second_rail(&mut tx, &order, &observation, now).await?;
     }
     if changed {
