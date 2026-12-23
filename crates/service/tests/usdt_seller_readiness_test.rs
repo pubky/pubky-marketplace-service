@@ -1261,9 +1261,30 @@ async fn a_bitcoin_seller_with_no_answer_about_the_account_gets_no_action(pool: 
         &u4::load("setup_status_authority_homeserver_down"),
     );
     let (_, body) = get_own(&app, &seller.token).await;
+    assert_eq!(bitcoin_fields(&body), (json!("unavailable"), Value::Null));
+}
+
+/// Bitcoin and USDT are both not set up, and paykit-server doesn't say whether
+/// it holds the seller: neither rail may start an authorization flow.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn without_an_answer_about_the_account_both_rails_are_unavailable(pool: PgPool) {
+    let (app, paykit) = upstream_app(pool).await;
+    let seller = new_actor(&app).await;
+    paykit.replay_setup_status(
+        &seller.pubky,
+        None,
+        &u4::load("setup_status_authority_homeserver_down"),
+    );
+    let (_, body) = get_own(&app, &seller.token).await;
+    assert_eq!(bitcoin_fields(&body), (json!("unavailable"), Value::Null));
     assert_eq!(
-        bitcoin_fields(&body),
-        (json!("setup_required"), Value::Null)
+        usdt_fields(&body),
+        (json!(false), json!("unavailable"), Value::Null)
+    );
+    let creator = format!("pubky{}", seller.pubky);
+    assert!(
+        setup_status_calls(&paykit).contains(&json!({ "creator": creator })),
+        "the account was asked about"
     );
 }
 
