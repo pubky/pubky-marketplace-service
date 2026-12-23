@@ -1920,7 +1920,8 @@ pub(crate) enum LateMoneyOutcome {
     SellerReview {
         processed_at: DateTime<Utc>,
     },
-    AmountMismatch {
+    /// Money that never completes the order, such as the wrong amount.
+    NotCredited {
         processed_at: DateTime<Utc>,
     },
 }
@@ -1934,7 +1935,7 @@ impl LateMoneyOutcome {
             | Self::RefundRequired { processed_at }
             | Self::HeldLateSettlement { processed_at }
             | Self::SellerReview { processed_at }
-            | Self::AmountMismatch { processed_at } => processed_at,
+            | Self::NotCredited { processed_at } => processed_at,
         }
     }
 }
@@ -2053,11 +2054,11 @@ pub(crate) async fn materialize_lapsed_auction_hold(
 }
 
 /// Late money observed after the hold window: one transaction, listing
-/// `FOR UPDATE` via [`reacquire_hold`]. Money whose amount does not match
-/// what the order asked for (`amount_mismatch`) waits in `manual_review`
-/// with `review_reason=amount_mismatch`, exactly as on-time money does, and
-/// is decided before any stock, limit or delivery check: it never completes
-/// the order and never re-takes the unit. Of the rest, stock free completes
+/// `FOR UPDATE` via [`reacquire_hold`]. Money that does not count for the
+/// order (`not_credited`, for example the wrong amount) waits in
+/// `manual_review` with that reason, exactly as on-time money does, and is
+/// decided before any stock, limit or delivery check: it never completes the
+/// order and never re-takes the unit. Of the rest, stock free completes
 /// the order (`late_completion`), unless `seller_decides`: money a
 /// seller-confirmed order's seller has not attested waits in `manual_review`
 /// with `review_reason=late_settlement` instead, and the seller's `paid`
@@ -2070,7 +2071,7 @@ pub(crate) async fn apply_late_money(
     keys: crate::ConfirmKeys<'_>,
     payment: &PaymentRow,
     order: &OrderRow,
-    amount_mismatch: bool,
+    not_credited: Option<BitcoinReviewNotice>,
     seller_decides: bool,
     command_id: Uuid,
     event_actor: &str,
@@ -2097,32 +2098,9 @@ pub(crate) async fn apply_late_money(
     ))
     .await?;
     let now = post_lock_now();
-    if amount_mismatch {
-        let event_id = stamp_review_reason(
-            tx,
-            payment,
-            "amount_mismatch",
-            "manual_review",
-            command_id,
-            event_actor,
-            now,
-        )
-        .await?;
-        if payment.adapter == "paykit" {
-            insert_bitcoin_manual_review_intent(
-                tx,
-                event_id,
-                &order.seller_pubky,
-                order.id,
-                BitcoinReviewNotice::AmountMismatch,
-                now,
-            )
-            .await
-            .map_err(|e| {
-                ResolutionFailure::Internal("review notification".into(), e.to_string())
-            })?;
-        }
-        return Ok(LateMoneyOutcome::AmountMismatch { processed_at: now });
+    if let Some(reason) = not_credited {
+        hold_for_seller(tx, payment, order, reason, command_id, event_actor, now).await?;
+        return Ok(LateMoneyOutcome::NotCredited { processed_at: now });
     }
     // A digital order the seller can no longer deliver takes the stock-gone
     // shape (digital delivery design §6 D3) before any other late-money
@@ -2148,7 +2126,8 @@ pub(crate) async fn apply_late_money(
     }
     let still_held = order.state == "pending_payment" && order.stock_held;
     if still_held {
-        hold_late_settlement(tx, payment, order, command_id, event_actor, now).await?;
+        let reason = BitcoinReviewNotice::LateSettlement;
+        hold_for_seller(tx, payment, order, reason, command_id, event_actor, now).await?;
         return Ok(LateMoneyOutcome::HeldLateSettlement { processed_at: now });
     }
 
@@ -2204,7 +2183,17 @@ pub(crate) async fn apply_late_money(
     match reacquired {
         Ok(()) if seller_decides => {
             let review_at = post_lock_now();
-            hold_late_settlement(tx, payment, order, command_id, event_actor, review_at).await?;
+            let reason = BitcoinReviewNotice::LateSettlement;
+            hold_for_seller(
+                tx,
+                payment,
+                order,
+                reason,
+                command_id,
+                event_actor,
+                review_at,
+            )
+            .await?;
             Ok(LateMoneyOutcome::SellerReview {
                 processed_at: review_at,
             })
@@ -2240,11 +2229,12 @@ pub(crate) async fn apply_late_money(
 }
 
 /// Late money that waits for the seller: payment `manual_review` with
-/// `review_reason = late_settlement`, and a Paykit seller told to resolve it.
-async fn hold_late_settlement(
+/// `reason`, and a Paykit seller told to resolve it.
+async fn hold_for_seller(
     tx: &mut Transaction<'_, Postgres>,
     payment: &PaymentRow,
     order: &OrderRow,
+    reason: BitcoinReviewNotice,
     command_id: Uuid,
     event_actor: &str,
     now: DateTime<Utc>,
@@ -2252,7 +2242,7 @@ async fn hold_late_settlement(
     let event_id = stamp_review_reason(
         tx,
         payment,
-        "late_settlement",
+        reason.as_str(),
         "manual_review",
         command_id,
         event_actor,
@@ -2265,7 +2255,7 @@ async fn hold_late_settlement(
             event_id,
             &order.seller_pubky,
             order.id,
-            BitcoinReviewNotice::LateSettlement,
+            reason,
             now,
         )
         .await

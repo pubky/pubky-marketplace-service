@@ -830,7 +830,7 @@ async fn route_released_settlement(
         state.confirm_keys(),
         &payment,
         &order,
-        amount_mismatch,
+        None,
         order.seller_confirms_paykit_payment(),
         attempt.order_id,
         &order.buyer_pubky,
