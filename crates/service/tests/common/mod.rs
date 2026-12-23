@@ -4257,6 +4257,19 @@ async fn serve_paykit_status(
     }
 }
 
+/// A path without a route above: recorded, so that a test can say it was
+/// never asked.
+async fn serve_paykit_unknown(
+    axum::extract::State(state): axum::extract::State<Arc<Mutex<FakePaykitState>>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    let host = header_host(&headers);
+    paykit_record_call(&state, method.as_str(), uri.path(), &host, &Value::Null);
+    StatusCode::NOT_FOUND
+}
+
 async fn serve_marketplace_status(
     axum::extract::State(state): axum::extract::State<Arc<Mutex<FakePaykitState>>>,
     headers: axum::http::HeaderMap,
@@ -4406,6 +4419,7 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
             "/transactions/status",
             axum::routing::post(serve_paykit_status),
         )
+        .fallback(serve_paykit_unknown)
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

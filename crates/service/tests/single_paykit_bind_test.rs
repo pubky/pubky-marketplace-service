@@ -4497,18 +4497,26 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
     let seen = delivered_notifications(&f.app, &f.seller.token, "bitcoin_payment_seen").await;
     assert_eq!(seen.len(), 1);
     // Later reports never confirm for the seller, and only the status is read.
+    let before = f.paykit.calls().len();
     for minute in 2..5 {
         poll_now(&f.app, at(minute)).await;
         assert_eq!(facts(&pool, &order_id).await.state, "pending_payment");
     }
-    let asked: Vec<String> = f
-        .paykit
-        .calls()
-        .into_iter()
-        .map(|call| call.path)
-        .filter(|path| path.contains("receipt"))
-        .collect();
-    assert!(asked.is_empty(), "{asked:?}");
+    let asked = || -> Vec<String> {
+        let calls = f.paykit.calls().into_iter().skip(before);
+        calls.map(|call| call.path).collect()
+    };
+    assert_eq!(asked(), ["/marketplace/payment-requests/status"; 3]);
+    // The double records a path it has no route for, so the line above would
+    // have shown one.
+    let unknown = "/marketplace/payment-requests/receipt";
+    let answer = reqwest::Client::new()
+        .post(format!("{}{unknown}", f.paykit.base_url))
+        .send()
+        .await
+        .expect("the double answers");
+    assert_eq!(answer.status().as_u16(), 404);
+    assert_eq!(asked().last().map(String::as_str), Some(unknown));
     let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["order"]["state"], json!("paid"));
@@ -4517,6 +4525,71 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
         json!("seller_attestation")
     );
     assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_order_waiting_on_its_bitcoin_follows_the_bitcoin_leg_of_a_usdt_report(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    // Bitcoin starts the seller's window. Then USDT arrives as well, and at
+    // last the Bitcoin is no longer reported.
+    for (minute, bitcoin, usdt, seen) in [
+        (1, Some(1), None, (1, false)),
+        (2, Some(4), Some(usdt_leg(1, true, true, false)), (4, false)),
+        (3, None, Some(usdt_leg(9, true, true, true)), (4, true)),
+    ] {
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    paid_asset: bitcoin.map(|_| "BTC"),
+                    bitcoin: bitcoin.map(|confirmations| bitcoin_leg(confirmations, true)),
+                    usdt,
+                },
+            ),
+        );
+        poll_now(&f.app, at(minute)).await;
+        let stored = facts(&pool, &order_id).await;
+        assert_eq!(
+            stored.paykit_request_state.as_deref(),
+            Some("awaiting_seller_confirmation"),
+            "minute {minute}"
+        );
+        assert_eq!(stored.payment_asset.as_deref(), Some("BTC"));
+        assert_eq!(stored.payment_finality, None);
+        let observation: Value =
+            sqlx::query_scalar("SELECT paykit_observation FROM orders WHERE id = $1")
+                .bind(uuid(&order_id))
+                .fetch_one(&pool)
+                .await
+                .expect("observation");
+        assert_eq!(observation["txid"], json!(BTC_TXID), "minute {minute}");
+        assert_eq!(
+            (&observation["confirmations"], &observation["disappeared"]),
+            (&json!(seen.0), &json!(seen.1)),
+            "minute {minute}"
+        );
+    }
+
+    // A request Paykit reports as broken leaves the seller deciding too.
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(4)).await;
+    assert_eq!(
+        facts(&pool, &order_id)
+            .await
+            .paykit_request_state
+            .as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+    assert_eq!(
+        payment_row(&pool, &order_id).await.0,
+        "awaiting_entitlement"
+    );
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
