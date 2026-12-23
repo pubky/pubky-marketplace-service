@@ -1522,7 +1522,9 @@ async fn lock_order_payment(
 /// Locks the payment and the order a status poll reports on, in that order.
 /// False when the order no longer has the polled request: it was released
 /// while the report was on its way, the report belongs to the watcher of
-/// released attempts, and nothing of it may reach the order.
+/// released attempts, and nothing of it may reach the order. False too when the
+/// order was cancelled meanwhile, since the report was read for an open one:
+/// the next poll reads it again.
 async fn lock_polled_request(
     tx: &mut Transaction<'_, Postgres>,
     row: &ClaimedPaykitOrder,
@@ -1530,18 +1532,19 @@ async fn lock_polled_request(
     lock_order_payment(tx, row.id).await?;
     let current: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM orders WHERE id = $1 AND paykit_invoice_id = $2 \
-         AND paykit_request_reference = $3 FOR UPDATE",
+         AND paykit_request_reference = $3 AND (state = 'cancelled') = $4 FOR UPDATE",
     )
     .bind(row.id)
     .bind(row.paykit_invoice_id)
     .bind(&row.paykit_request_reference)
+    .bind(row.order_cancelled)
     .fetch_optional(&mut **tx)
     .await?;
     if current.is_none() {
         tracing::info!(
             order_id = %row.id,
             invoice_id = %row.paykit_invoice_id,
-            "dropped a status report on a request the order no longer has"
+            "dropped a status report that no longer fits its order"
         );
     }
     Ok(current.is_some())
@@ -2562,6 +2565,7 @@ struct ClaimedPaykitOrder {
     paykit_api: String,
     paykit_request_reference: String,
     paykit_request_state: String,
+    order_cancelled: bool,
     paykit_expires_at: Option<DateTime<Utc>>,
     /// [`LATEST_PAYKIT_DEADLINE`].
     latest_deadline: DateTime<Utc>,
@@ -2657,7 +2661,7 @@ async fn claim_due_paykit_orders(
              FOR UPDATE OF o SKIP LOCKED\
          ) RETURNING id, payment_id, buyer_pubky, seller_pubky, paykit_invoice_id, paykit_api, \
          paykit_request_reference, paykit_request_state, paykit_expires_at, paykit_allocation_mode, \
-         {LATEST_PAYKIT_DEADLINE} AS latest_deadline, \
+         state = 'cancelled' AS order_cancelled, {LATEST_PAYKIT_DEADLINE} AS latest_deadline, \
          paykit_stack_id, paykit_stack_endpoint, seller_confirms_bitcoin, payment_confirmation",
     ))
     .bind(now)
@@ -3653,7 +3657,7 @@ const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 /// Bitcoin payment. `seen` is an on-time payment of the right amount that
 /// Paykit still sees: the buyer has done their part and only a block is
 /// missing, so the hold lasts until [`SEEN_PAYMENT_HOLD_SECONDS`] after the
-/// request's deadline. Without one (the payment is gone, late, or of another
+/// request's deadline. Without one (the payment is gone or of another
 /// amount) the hold is the bind hold again, and the next sweep ends one that
 /// has already passed. Both are fixed times, so a repeated report moves
 /// nothing, and an unreachable Paykit changes nothing. An auction winner's
@@ -4433,6 +4437,7 @@ async fn apply_paykit_status_outcome<'a>(
             api,
             row.paykit_invoice_id,
             row.paykit_expires_at,
+            row.order_cancelled,
         )
         .await;
     if matches!(outcome, PaykitStatusOutcome::NotFound) && row.paykit_api == "upstream" {

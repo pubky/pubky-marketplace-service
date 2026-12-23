@@ -815,7 +815,8 @@ reports it as `payment_confirmation`. An order whose payment started before
 
 **`seller` (the default).** The service still presents the payment request
 and watches for the money, but what it sees is a hint for the seller. Only the
-seller's attestation pays the order:
+seller's attestation pays the order. A Paykit Receipt doesn't, since
+paykit-server issues it itself once the order is paid:
 
 - **Bitcoin (Paykit, upstream):** every order takes the seller-confirmation
   flow below, whatever the shop record says.
@@ -1575,9 +1576,11 @@ observation-tail poll keeps watching it. A request that was already
 published stays `pending` after the cancel for the same reason. On the
 upstream API the `paykit.void` row then withdraws it from the buyer's wallet
 (`POST /marketplace/payment-requests/cancel`), also after such a race, and
-paykit-server keeps watching its address. The retired fork API cannot retract
-a published request. Once money is observed (`detected`,
-`awaiting_seller_confirmation`, `confirmed`) the buyer's cancel is refused.
+paykit-server keeps watching its address. The request is then `canceled`, which
+changes nothing for a payment: for a cancelled order it reads as an accepted
+one. The retired fork API cannot retract a published request. Once money is
+observed (`detected`, `awaiting_seller_confirmation`, `confirmed`) the buyer's
+cancel is refused.
 
 ### `shared_manual` checkout and manual-review resolution (W1.15)
 

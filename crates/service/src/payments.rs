@@ -423,8 +423,7 @@ pub enum PaykitStatusOutcome {
     Refused {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
-    /// Seen, but not money to settle, close or review the order on. Upstream
-    /// Bitcoin that is in no block yet never reads as more than this.
+    /// Seen, but not money to settle, close or review the order on yet.
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -434,7 +433,7 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money in a block before request acceptance reaches status.
+    /// Matching money observed before request acceptance reaches status.
     /// This is not payment authority; worker polls until existing deadline.
     AcceptancePending {
         facts: PaykitStatusFacts,
@@ -2111,11 +2110,16 @@ impl PaykitClient {
     /// `34620d4dd612818152f3039e2ea34b214a2725ce`, tree
     /// `1d731a345f89ab4d6fb26a6ff15dd5b9a564ff2c` (typed lifecycle error
     /// envelopes on top of the published status contract).
+    ///
+    /// A cancelled order (`order_cancelled`) had its request canceled with it.
+    /// That says nothing about a payment, so one on it counts as on an accepted
+    /// request.
     pub async fn marketplace_payment_status(
         &self,
         seller_pubky: &str,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> (PaykitStatusOutcome, Option<PaykitDeliveryState>) {
         let response = self
             .post_signed_to(
@@ -2242,8 +2246,12 @@ impl PaykitClient {
         let payment_deadline = body
             .payment_deadline
             .expect("active status requires a payment deadline");
+        let request_state = match body.request_state.as_deref() {
+            Some("canceled") if order_cancelled => Some("accepted"),
+            other => other,
+        };
         let safe_request = matches!(
-            body.request_state.as_deref(),
+            request_state,
             Some("accepted" | "proof_submitted" | "active_recurring")
         );
         let usdt = multi_asset.usdt;
@@ -2252,10 +2260,7 @@ impl PaykitClient {
             None => {
                 return match body.payment_state.as_deref() {
                     Some("undetected")
-                        if matches!(
-                            body.request_state.as_deref(),
-                            Some("rejected" | "canceled")
-                        ) =>
+                        if matches!(request_state, Some("rejected" | "canceled")) =>
                     {
                         (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
                     }
@@ -2269,21 +2274,24 @@ impl PaykitClient {
             Some(bitcoin) => {
                 // The buyer hasn't answered the request, or no longer can.
                 // That doesn't make a payment on time late.
-                let unanswered = match body.request_state.as_deref() {
+                let unanswered = match request_state {
                     None | Some("proposed") => true,
                     Some("proposal_expired") => bitcoin.paid_on_time,
                     _ => false,
                 };
-                // A payment in no block yet is only seen, whatever its
-                // request's state and however late it is.
-                let in_block = bitcoin.confirmations > 0;
                 // With a USDT leg in the status the payment state can speak
                 // for either rail, so a Bitcoin leg confirms only on its own
                 // confirmations.
                 let payment_state = match body.payment_state.as_deref() {
-                    Some("confirmed") if usdt.is_some() && !in_block => Some("detected"),
+                    Some("confirmed") if usdt.is_some() && bitcoin.confirmations == 0 => {
+                        Some("detected")
+                    }
                     other => other,
                 };
+                // paykit-server accepts an unanswered request itself, but only
+                // once its payment on time is in a block.
+                let waits_for_block =
+                    unanswered && bitcoin.paid_on_time && bitcoin.confirmations == 0;
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
                     late_settlement: !bitcoin.paid_on_time
@@ -2299,10 +2307,11 @@ impl PaykitClient {
                     amount_matched: Some(bitcoin.amount_matched),
                     unanswered,
                 };
-                if in_block && bitcoin.amount_matched && unanswered {
+                if bitcoin.amount_matched && waits_for_block {
+                    PaykitStatusOutcome::Detected { facts }
+                } else if bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }
-                } else if in_block
-                    && bitcoin.amount_matched
+                } else if bitcoin.amount_matched
                     && (!safe_request || payment_state == Some("expired"))
                 {
                     PaykitStatusOutcome::Confirmed {
@@ -2311,15 +2320,11 @@ impl PaykitClient {
                     }
                 } else {
                     match payment_state {
-                        Some("confirmed") if in_block => PaykitStatusOutcome::Confirmed {
+                        Some("confirmed") => PaykitStatusOutcome::Confirmed {
                             amount_matched: bitcoin.amount_matched,
                             facts,
                         },
                         Some("detected") => PaykitStatusOutcome::Detected { facts },
-                        // Late, and in no block yet.
-                        Some("expired") if bitcoin.amount_matched => {
-                            PaykitStatusOutcome::Detected { facts }
-                        }
                         Some("undetected" | "expired") => {
                             PaykitStatusOutcome::ActiveUndetected { payment_deadline }
                         }
@@ -2704,8 +2709,9 @@ pub trait PaykitStatusSource: Send + Sync + 'static {
         Box::pin(async move { (self.status(seller_pubky, reference).await, None) })
     }
 
-    /// Polls using identity persisted with one invoice. Implementations that
-    /// only support the fork keep using the reference route.
+    /// Polls using identity persisted with one invoice, and whether its order
+    /// is cancelled. Implementations that only support the fork keep using the
+    /// reference route.
     fn status_for<'a>(
         &'a self,
         seller_pubky: &'a str,
@@ -2713,9 +2719,10 @@ pub trait PaykitStatusSource: Send + Sync + 'static {
         api: PaykitApi,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = (PaykitStatusOutcome, Option<PaykitDeliveryState>)> + Send + 'a>>
     {
-        let _ = (api, invoice_id, expected_deadline);
+        let _ = (api, invoice_id, expected_deadline, order_cancelled);
         self.status_with_delivery(seller_pubky, reference)
     }
 }
@@ -2745,6 +2752,7 @@ impl PaykitStatusSource for PaykitClient {
         api: PaykitApi,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = (PaykitStatusOutcome, Option<PaykitDeliveryState>)> + Send + 'a>>
     {
         match api {
@@ -2753,6 +2761,7 @@ impl PaykitStatusSource for PaykitClient {
                 seller_pubky,
                 invoice_id,
                 expected_deadline,
+                order_cancelled,
             )),
         }
     }
