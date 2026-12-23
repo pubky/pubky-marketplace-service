@@ -969,7 +969,7 @@ async fn void_prepare_effects(
         tx.commit().await?;
         return Ok(());
     }
-    crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
+    crate::paykit_attempts::release_attempt(&mut tx, &order, now).await?;
     if order.stock_held {
         if let Err(failure) = crate::handlers::holds::release_lines(
             &mut tx,
@@ -991,38 +991,7 @@ async fn void_prepare_effects(
     .bind(now)
     .fetch_one(&mut *tx)
     .await?;
-    // The payment row returns to its pre-bind state (sandbox adapter,
-    // listing-price amount), so a fresh bind starts clean.
-    sqlx::query(
-        "UPDATE payments SET revision = revision + 1, adapter = 'sandbox', \
-         amount_minor = $2, updated_at = $3 WHERE id = $1",
-    )
-    .bind(order.payment_id)
-    .bind(order.total_minor)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-    let event_id = crate::executor::insert_event(
-        &mut tx,
-        Uuid::new_v4(),
-        &ids::order_aggregate_id(order_id),
-        revision,
-        SYSTEM_ACTOR,
-        "payment.bitcoin_prepare_voided",
-        now,
-    )
-    .await?;
-    insert_notification_intent(
-        &mut tx,
-        event_id,
-        "bitcoin_prepare_voided",
-        &order.buyer_pubky,
-        SYSTEM_ACTOR,
-        &ids::order_aggregate_id(order_id),
-        None,
-        now,
-    )
-    .await?;
+    reopen_payment_choice(&mut tx, &order, revision, now).await?;
     sqlx::query("UPDATE outbox SET delivered_at = $2 WHERE id = $1")
         .bind(row_id)
         .bind(now)
@@ -1031,6 +1000,88 @@ async fn void_prepare_effects(
     tx.commit().await?;
     tracing::info!(order_id = %order_id, "voided a prepared bitcoin bind");
     Ok(())
+}
+
+/// The payment half of releasing an unpaid bind: the payment has no rail
+/// again and the buyer is told to choose. The caller has released the attempt
+/// and cleared the order's payment method at `revision`.
+async fn reopen_payment_choice(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &crate::model::OrderRow,
+    revision: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE payments SET revision = revision + 1, adapter = 'sandbox', \
+         updated_at = $2 WHERE id = $1",
+    )
+    .bind(order.payment_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    let event_id = crate::executor::insert_event(
+        tx,
+        Uuid::new_v4(),
+        &ids::order_aggregate_id(order.id),
+        revision,
+        SYSTEM_ACTOR,
+        "payment.bitcoin_prepare_voided",
+        now,
+    )
+    .await?;
+    insert_notification_intent(
+        tx,
+        event_id,
+        "bitcoin_prepare_voided",
+        &order.buyer_pubky,
+        SYSTEM_ACTOR,
+        &ids::order_aggregate_id(order.id),
+        None,
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A request that was rejected or canceled before anything was paid: the order stays
+/// open, and the buyer can choose how to pay again. It keeps its item until
+/// the end of the hold it has, and an order whose hold is over is left to the
+/// window sweep. The released request stays watched, so a payment that still
+/// arrives reaches the late-payment paths.
+async fn release_refused_request(
+    pool: &PgPool,
+    row: &ClaimedPaykitOrder,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        anyhow::bail!("paykit order {} is missing", row.id);
+    };
+    if order.state != "pending_payment"
+        || order.paykit_request_state.as_deref() != Some("pending")
+        || order.hold_expires_at.is_some_and(|hold| hold <= now)
+    {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    crate::paykit_attempts::release_attempt(&mut tx, &order, now).await?;
+    let (revision,): (i64,) = sqlx::query_as(
+        "UPDATE orders SET revision = revision + 1, paykit_activation_state = 'voided', \
+         paykit_request_state = NULL, payment_method = NULL, \
+         updated_at = $2 WHERE id = $1 RETURNING revision",
+    )
+    .bind(order.id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    reopen_payment_choice(&mut tx, &order, revision, now).await?;
+    tx.commit().await?;
+    tracing::info!(order_id = %order.id, "released a refused paykit request");
+    Ok(true)
 }
 
 /// Delivers one `paykit.activate` row (§B.11.8): POSTs the signed activate
@@ -1172,7 +1223,14 @@ async fn deliver_paykit_activation(
                 order.stock_held
                     && order
                         .hold_expires_at
-                        .is_some_and(|deadline| guard_now < deadline)
+                        .zip(order.paykit_payment_window_seconds)
+                        .is_some_and(|(deadline, seconds)| {
+                            crate::payment_methods::upstream_window_fits(
+                                deadline,
+                                guard_now,
+                                i64::from(seconds),
+                            )
+                        })
             };
             let activation_allowed =
                 hold_live && activation_cutoff.is_some_and(|deadline| guard_now < deadline);
@@ -1453,6 +1511,34 @@ async fn lock_order_payment(
         .fetch_optional(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// Locks the payment and the order a status poll reports on, in that order.
+/// False when the order no longer has the polled request: it was released
+/// while the report was on its way, the report belongs to the watcher of
+/// released attempts, and nothing of it may reach the order.
+async fn lock_polled_request(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &ClaimedPaykitOrder,
+) -> Result<bool, sqlx::Error> {
+    lock_order_payment(tx, row.id).await?;
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM orders WHERE id = $1 AND paykit_invoice_id = $2 \
+         AND paykit_request_reference = $3 FOR UPDATE",
+    )
+    .bind(row.id)
+    .bind(row.paykit_invoice_id)
+    .bind(&row.paykit_request_reference)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if current.is_none() {
+        tracing::info!(
+            order_id = %row.id,
+            invoice_id = %row.paykit_invoice_id,
+            "dropped a status report on a request the order no longer has"
+        );
+    }
+    Ok(current.is_some())
 }
 
 /// Paykit reports the invoice published after the marketplace voided the
@@ -2564,6 +2650,29 @@ impl<'a> Settlement<'a> {
     }
 }
 
+/// The most confirmations a payment shows. Clients read 0 to 6 and refuse a
+/// payment with more, which a USDT transfer passes within seconds.
+const MAX_SHOWN_CONFIRMATIONS: u32 = 6;
+
+/// Shows both participants the confirmations Paykit reported for the money
+/// it saw. The caller holds the payment row lock.
+pub(crate) async fn record_confirmations(
+    tx: &mut Transaction<'_, Postgres>,
+    payment_id: Uuid,
+    observation: &crate::payments::PaykitObservation,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    if let Some(confirmations) = observation.confirmations {
+        sqlx::query("UPDATE payments SET confirmations = $2, updated_at = $3 WHERE id = $1")
+            .bind(payment_id)
+            .bind(i64::from(confirmations.min(MAX_SHOWN_CONFIRMATIONS)))
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Records the rail that paid an order bound through `paykit`: the S1 asset
 /// terms (`payment_asset`, network, amount, exponent, basis), the payment
 /// row retyped to that asset, and, for USDT, the finality of the transfer.
@@ -2754,6 +2863,10 @@ async fn apply_confirmed_paykit_payment(
         _ => false,
     };
     let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let payment: Option<PaymentRow> = sqlx::query_as(&format!(
         "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
     ))
@@ -2788,6 +2901,7 @@ async fn apply_confirmed_paykit_payment(
     // routed to review) carries the paid asset and amount, and a refund
     // follows the rail that was paid.
     record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?;
+    record_confirmations(&mut tx, payment.id, observation, now).await?;
     // Materialize any overdue auction hold (already swept, expired-but-unswept,
     // or crossing `expires_at` under `reservations FOR UPDATE`) BEFORE checking
     // `amount_matched` so swept and unswept expired reservations behave
@@ -3197,6 +3311,10 @@ async fn apply_confirmed_paykit_payment(
                 "confirmed paykit payment could not confirm the order; routing to manual review"
             );
             let mut tx = pool.begin().await?;
+            if !lock_polled_request(&mut tx, row).await? {
+                tx.rollback().await?;
+                return Ok(false);
+            }
             let payment: Option<PaymentRow> = sqlx::query_as(&format!(
                 "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
             ))
@@ -3217,6 +3335,7 @@ async fn apply_confirmed_paykit_payment(
             }
             let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
             record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?;
+            record_confirmations(&mut tx, payment.id, observation, fallback_now).await?;
             let lapsed_auction_hold = if payment.state == "awaiting_entitlement" {
                 Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
                     &mut tx,
@@ -3374,13 +3493,20 @@ async fn mark_paykit_detected(
     row: &ClaimedPaykitOrder,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    if row.paykit_request_state != "detected" {
-        sqlx::query(MARK_PAYKIT_DETECTED)
-            .bind(row.id)
-            .bind(now)
-            .execute(pool)
-            .await?;
+    if row.paykit_request_state == "detected" {
+        return Ok(false);
     }
+    let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    sqlx::query(MARK_PAYKIT_DETECTED)
+        .bind(row.id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(false)
 }
 
@@ -3423,6 +3549,10 @@ async fn apply_shared_manual_observation(
         return Ok(false);
     }
     let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     // Canonical lock order: payment, then order.
     let payment_state: Option<(String,)> =
         sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
@@ -3449,14 +3579,7 @@ async fn apply_shared_manual_observation(
             ))
             .await;
         }
-        if row.paykit_request_state != "detected" {
-            sqlx::query(MARK_PAYKIT_DETECTED)
-                .bind(row.id)
-                .bind(now)
-                .execute(pool)
-                .await?;
-        }
-        return Ok(false);
+        return mark_paykit_detected(pool, row, now).await;
     }
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
@@ -3578,6 +3701,7 @@ async fn apply_shared_manual_observation(
         // confirmation, a review and a refund all follow it, and a USDT
         // transfer's finality keeps being tracked while the seller decides.
         record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?;
+        record_confirmations(&mut tx, row.payment_id, observation, now).await?;
         // The seller is the only exit to `paid`: tell them the payment was
         // seen and that it waits for their confirmation.
         let event_id = crate::executor::insert_event(
@@ -3663,14 +3787,7 @@ async fn refresh_seller_confirmation_facts(
     if refreshed.rows_affected() != 1 {
         return Ok(false);
     }
-    if let Some(confirmations) = observation.confirmations {
-        sqlx::query("UPDATE payments SET confirmations = $2, updated_at = $3 WHERE id = $1")
-            .bind(row.payment_id)
-            .bind(i32::try_from(confirmations).unwrap_or(i32::MAX))
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
-    }
+    record_confirmations(tx, row.payment_id, observation, now).await?;
     Ok(true)
 }
 
@@ -3716,7 +3833,9 @@ fn apply_report_inside_seller_window<'a>(
                 };
             }
             PaykitStatusOutcome::ManualReview { .. } => return Ok((false, false)),
-            PaykitStatusOutcome::Undetected | PaykitStatusOutcome::ActiveUndetected { .. } => {
+            PaykitStatusOutcome::Undetected
+            | PaykitStatusOutcome::ActiveUndetected { .. }
+            | PaykitStatusOutcome::Refused { .. } => {
                 return Ok((mark_shared_manual_disappeared(pool, row, now).await?, false))
             }
             PaykitStatusOutcome::NotFound | PaykitStatusOutcome::Unavailable => {
@@ -3759,6 +3878,10 @@ async fn refresh_inside_seller_window(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let payment_state: Option<(String,)> =
         sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
@@ -3802,6 +3925,10 @@ async fn refresh_usdt_inside_seller_window(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<bool>> {
     let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(Some(false));
+    }
     let payment_state: Option<(String,)> =
         sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
@@ -3851,6 +3978,10 @@ async fn mark_shared_manual_disappeared(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let marked = sqlx::query(
         "UPDATE orders SET paykit_observation = jsonb_set(paykit_observation, '{disappeared}', 'true'), \
          updated_at = $2 \
@@ -3878,6 +4009,10 @@ async fn apply_upstream_manual_review(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
          review_reason = 'upstream_inconsistent', manual_review_entered_at = $2, updated_at = $2 \
@@ -4039,6 +4174,7 @@ async fn apply_paykit_status_outcome(
         | PaykitStatusOutcome::AcceptancePending { facts }
         | PaykitStatusOutcome::Detected { facts } => facts.payment_deadline,
         PaykitStatusOutcome::ActiveUndetected { payment_deadline }
+        | PaykitStatusOutcome::Refused { payment_deadline }
         | PaykitStatusOutcome::UsdtObserved {
             payment_deadline, ..
         } => Some(*payment_deadline),
@@ -4105,11 +4241,10 @@ async fn confirm_with_seller_wallet_receipt(
         return Ok(false);
     };
     let mut tx = state.pool.begin().await?;
-    // Canonical lock order: payment, then order.
-    sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
-        .bind(row.payment_id)
-        .execute(&mut *tx)
-        .await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
@@ -4360,7 +4495,12 @@ async fn apply_status_outcome(
                 }
             }
         }
-        PaykitStatusOutcome::Undetected | PaykitStatusOutcome::ActiveUndetected { .. } => {
+        PaykitStatusOutcome::Refused { .. } if row.paykit_request_state == "pending" => {
+            release_refused_request(&state.pool, row, now).await
+        }
+        PaykitStatusOutcome::Undetected
+        | PaykitStatusOutcome::ActiveUndetected { .. }
+        | PaykitStatusOutcome::Refused { .. } => {
             if waits_for_seller(row) {
                 mark_shared_manual_disappeared(&state.pool, row, now).await
             } else {
@@ -4491,6 +4631,10 @@ async fn apply_dual_rail_review(
         (&facts.observation, bitcoin_matched, &usdt_observation)
     };
     let mut tx = state.pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let payment: Option<PaymentRow> = sqlx::query_as(&format!(
         "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
     ))
@@ -4694,12 +4838,17 @@ async fn apply_settled_status(
             | PaykitStatusOutcome::AcceptancePending { .. }
             | PaykitStatusOutcome::Detected { .. }
             | PaykitStatusOutcome::Undetected
-            | PaykitStatusOutcome::ActiveUndetected { .. } => (None, Some(outcome)),
+            | PaykitStatusOutcome::ActiveUndetected { .. }
+            | PaykitStatusOutcome::Refused { .. } => (None, Some(outcome)),
             PaykitStatusOutcome::NotFound
             | PaykitStatusOutcome::Unavailable
             | PaykitStatusOutcome::ManualReview { .. } => return Ok(false),
         };
     let mut tx = state.pool.begin().await?;
+    if !lock_polled_request(&mut tx, row).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let payment_state: Option<(String,)> =
         sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
@@ -4806,7 +4955,7 @@ async fn flag_second_rail(
 
 /// Records whether the polled request reached the buyer's wallet, for the
 /// attempt the claim polled (a re-bind since then is left alone). A final
-/// state (`delivered`, `failed`) is never moved back to `pending`.
+/// state (`delivered`, `failed`) is never moved back.
 async fn record_paykit_delivery(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -4816,7 +4965,8 @@ async fn record_paykit_delivery(
         "UPDATE orders SET paykit_delivery_state = $3 \
          WHERE id = $1 AND paykit_request_reference = $2 \
          AND paykit_delivery_state IS DISTINCT FROM $3 \
-         AND (paykit_delivery_state IS NULL OR paykit_delivery_state = 'pending')",
+         AND (paykit_delivery_state IS NULL \
+             OR paykit_delivery_state IN ('pending', 'waiting_for_buyer'))",
     )
     .bind(row.id)
     .bind(&row.paykit_request_reference)

@@ -367,6 +367,9 @@ pub fn parse_seller_receipt(
 pub enum PaykitDeliveryState {
     /// Paykit is still establishing the Encrypted Link or sending.
     Pending,
+    /// The buyer has not added the seller in their wallet yet. Paykit sends
+    /// the request again until its deadline.
+    WaitingForBuyer,
     /// The request and endpoint were sent over the Encrypted Link.
     Delivered,
     /// Paykit gave up delivering (for example the wallet never answered
@@ -387,6 +390,7 @@ impl PaykitDeliveryState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::WaitingForBuyer => "waiting_for_buyer",
             Self::Delivered => "delivered",
             Self::Failed => "failed",
         }
@@ -454,6 +458,12 @@ pub enum PaykitStatusOutcome {
     /// Its producer-owned deadline must survive lost-activation recovery so
     /// the worker can keep polling through the bounded late-observation tail.
     ActiveUndetected {
+        payment_deadline: chrono::DateTime<chrono::Utc>,
+    },
+    /// The request was rejected or canceled before its deadline and no payment
+    /// was seen. It is canceled when the seller disconnected Paykit and came
+    /// back.
+    Refused {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
     Detected {
@@ -621,9 +631,9 @@ pub enum PaykitRequestError {
     /// The request was refused, or the 200 body violated the two-phase
     /// contract shape (missing field, a legacy 204).
     Rejected,
-    /// The buyer publishes no Paykit receiver that takes payment requests
-    /// (`reader_not_payable`): they must connect a Paykit wallet such as
-    /// Bitkit. Not retryable as is.
+    /// The buyer has no Paykit wallet that takes payment requests
+    /// (`buyer_wallet_required`, `reader_not_payable` before it): they
+    /// must connect one such as Bitkit. Not retryable as is.
     ReaderNotPayable,
     /// The buyer has no Paykit App Registry yet (`503 reader_setup_pending`,
     /// sent without `Retry-After` after paykit-server's own bounded reads):
@@ -1568,7 +1578,9 @@ impl PaykitClient {
             (_, "creator_session_invalid" | "seller_setup_pending") => {
                 Err(PaykitRequestError::SellerAccountUnavailable)
             }
-            (_, "reader_not_payable") => Err(PaykitRequestError::ReaderNotPayable),
+            (_, "buyer_wallet_required" | "reader_not_payable") => {
+                Err(PaykitRequestError::ReaderNotPayable)
+            }
             (_, "reader_setup_pending") => Err(PaykitRequestError::ReaderSetupPending),
             (_, "operation_conflict") => {
                 tracing::error!(
@@ -1696,7 +1708,9 @@ impl PaykitClient {
             (_, "creator_session_invalid" | "seller_setup_pending") => {
                 Err(PaykitRequestError::SellerAccountUnavailable)
             }
-            (_, "reader_not_payable") => Err(PaykitRequestError::ReaderNotPayable),
+            (_, "buyer_wallet_required" | "reader_not_payable") => {
+                Err(PaykitRequestError::ReaderNotPayable)
+            }
             (_, "reader_setup_pending") => Err(PaykitRequestError::ReaderSetupPending),
             (_, "operation_conflict") => {
                 tracing::error!(
@@ -2201,6 +2215,7 @@ impl PaykitClient {
         let delivery = match body.proposal_delivery_state.as_str() {
             "unpublished" => None,
             "pending" => Some(PaykitDeliveryState::Pending),
+            "waiting_for_buyer" => Some(PaykitDeliveryState::WaitingForBuyer),
             "delivered" => Some(PaykitDeliveryState::Delivered),
             "failed" => Some(PaykitDeliveryState::Failed),
             _ => return (PaykitStatusOutcome::Unavailable, None),
@@ -2249,6 +2264,14 @@ impl PaykitClient {
             None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected { payment_deadline },
             None => {
                 return match body.payment_state.as_deref() {
+                    Some("undetected")
+                        if matches!(
+                            body.request_state.as_deref(),
+                            Some("rejected" | "canceled")
+                        ) =>
+                    {
+                        (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
+                    }
                     Some("undetected" | "expired") => (
                         PaykitStatusOutcome::ActiveUndetected { payment_deadline },
                         delivery,

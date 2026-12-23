@@ -173,6 +173,13 @@ async fn money_on_a_released_attempt_after_a_rebind_reaches_late_money(pool: PgP
         review_notices(&app, &seller, &buyer, order_id).await,
         vec![json!("late_settlement")]
     );
+    let confirmations: i32 =
+        sqlx::query_scalar("SELECT confirmations FROM payments WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("payment row");
+    assert_eq!(confirmations, 2, "the payment shows what Paykit saw");
     let (invoice, reference, request_state, method): (
         Uuid,
         String,
@@ -353,6 +360,19 @@ async fn migration_0042_backfills_attempts_released_before_it(pool: PgPool) {
     let fiat_buyer = new_actor(&app).await;
     let (fiat, fiat_invoice) =
         released_first_attempt(&app, &paykit, &fiat_seller, &fiat_buyer).await;
+    // Before 0042 the released pins stayed on the order.
+    sqlx::query(
+        "UPDATE orders o SET paykit_invoice_id = h.invoice_id, paykit_api = h.paykit_api, \
+         paykit_stack_id = h.stack_id, paykit_stack_endpoint = h.stack_endpoint, \
+         paykit_total_sats = h.total_sats, paykit_expires_at = h.expires_at, \
+         paykit_prepare_expires_at = h.prepare_expires_at, \
+         paykit_allocation_mode = h.allocation_mode, \
+         paykit_address_fingerprint = h.address_fingerprint \
+         FROM paykit_superseded_attempts h WHERE h.order_id = o.id",
+    )
+    .execute(&pool)
+    .await
+    .expect("the pins return to the order");
     sqlx::query("DELETE FROM paykit_superseded_attempts")
         .execute(&pool)
         .await
