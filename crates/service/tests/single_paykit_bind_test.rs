@@ -16,12 +16,14 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use common::fx_feed::{fx_body, FakeFxFeed};
 use common::lock_order::{hold_order_row, wait_until_blocked_by};
 use common::paykit_review::{
-    create_sat_order, delivered_notifications, enable_bitcoin, poll_now, resolve_call,
+    auction_winning_order, create_sat_order, delivered_notifications, enable_bitcoin, poll_now,
+    resolve_call,
 };
 use common::*;
 use marketplace_service::bitcoin_review::{watch_manual_reviews, MANUAL_REVIEW_INACTIVITY_DAYS};
 use marketplace_service::clock::Clock;
 use marketplace_service::config::{Config, PaymentConfirmation};
+use marketplace_service::expiry::expire_due_reservations;
 use marketplace_service::locks::LocksRuntime;
 use marketplace_service::payment_attempt::{MarketplaceAssets, MarketplaceContract};
 use marketplace_service::payments::{
@@ -1601,6 +1603,57 @@ async fn bitcoin_through_the_paykit_method_settles_as_before_and_records_its_rai
     assert_eq!(status, StatusCode::OK, "Bitcoin ships at once: {body}");
 }
 
+/// Only a Bitcoin payment of the quoted amount waits for a block with a longer
+/// hold: a USDT transfer is in one within seconds, and another amount than the
+/// quote goes to review.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn only_a_seen_bitcoin_payment_of_the_quoted_amount_extends_the_hold(pool: PgPool) {
+    let mut other_amount = bitcoin_leg(0, true);
+    other_amount["observed_sats"] = json!(quoted_sats() + 1);
+    let usdt = usdt_leg(0, true, true, false);
+    for (bitcoin, usdt, extends) in [
+        (None, Some(usdt.clone()), false),
+        (Some(other_amount), None, false),
+        (Some(bitcoin_leg(0, true)), None, true),
+        (Some(bitcoin_leg(0, true)), Some(usdt), true),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let report = status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: "detected",
+                bitcoin,
+                usdt,
+                paid_asset: None,
+            },
+        );
+        f.paykit
+            .set_marketplace_status(active.invoice, report.clone());
+        for poll in [1, 2] {
+            poll_now(&f.app, at(poll)).await;
+            let (request_state, hold, bind_hold): (String, DateTime<Utc>, DateTime<Utc>) =
+                sqlx::query_as(
+                    "SELECT paykit_request_state, hold_expires_at, paykit_prepare_expires_at \
+                     + make_interval(secs => paykit_payment_window_seconds + 60) \
+                     FROM orders WHERE id = $1",
+                )
+                .bind(uuid(&active.order.order_id))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(request_state, "detected", "{report}");
+            let expected = if extends {
+                active.deadline + Duration::hours(24)
+            } else {
+                bind_hold
+            };
+            assert_eq!(hold, expected, "poll {poll} of {report}");
+        }
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_for_the_wrong_amount_or_too_late_goes_to_review_never_paid(pool: PgPool) {
     for (matched, on_time) in [(false, true), (true, false)] {
@@ -1690,6 +1743,77 @@ async fn a_late_usdt_transfer_paykit_did_not_credit_waits_for_the_seller(pool: P
     for over in [false, true] {
         let reason = reviewed_reason(&pool, "late", false, over).await;
         assert_eq!(reason, "late_settlement", "over {over}");
+    }
+}
+
+/// An auction winner's item is held by the reservation. A transfer Paykit did
+/// not credit waits for the seller under its own reason there too, and the
+/// winner keeps the item meanwhile.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_auction_winners_uncredited_usdt_is_reviewed_while_the_item_is_held(pool: PgPool) {
+    for (index, not_credited, reason) in [
+        (1, "late", "late_settlement"),
+        (2, "used_elsewhere", "used_elsewhere"),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let (order_id, _) = auction_winning_order(&f.app, &f.seller, &f.buyer, index).await;
+        let now = f.app.clock.now();
+        f.fx.set_body(fx_body(RATE, now.timestamp_millis()));
+        seed_fx_samples(&pool, now).await;
+        let (status, body) = send(
+            f.app.router.clone(),
+            "POST",
+            &format!("/v0/orders/{order_id}/payment-method"),
+            Some(&f.buyer.token),
+            &json!({
+                "method": "paykit",
+                "delivery_address_envelope": {
+                    "key_id": TEST_DELIVERY_KEY_ID,
+                    "envelope": test_envelope(1),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{not_credited}: {body}");
+        drain(&f).await;
+        let bound = facts(&pool, &order_id).await;
+        let invoice = bound.paykit_invoice_id.expect("invoice pinned");
+        let deadline = bound.paykit_expires_at.expect("deadline pinned");
+
+        f.paykit.set_marketplace_status(
+            invoice,
+            status_body(
+                invoice,
+                deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: None,
+                    usdt: Some(not_credited_leg(not_credited, false)),
+                    paid_asset: None,
+                },
+            ),
+        );
+        let poll = deadline - Duration::minutes(1);
+        assert_eq!(poll_now(&f.app, poll).await, 1, "{not_credited}");
+        expire_due_reservations(&pool, poll).await.expect("sweep");
+        expire_due_payment_windows(&f.app.state, poll)
+            .await
+            .expect("expiry runs");
+        assert_eq!(
+            payment_and_reason(&pool, &order_id).await,
+            ("manual_review".into(), Some(reason.into()))
+        );
+        let held: (String, String) = sqlx::query_as(
+            "SELECT o.state, r.status FROM orders o \
+             JOIN reservations r ON r.listing_aggregate_id = o.auction_aggregate_id \
+             WHERE o.id = $1",
+        )
+        .bind(uuid(&order_id))
+        .fetch_one(&pool)
+        .await
+        .expect("the winner's reservation");
+        let expected = ("pending_payment".into(), "active".into());
+        assert_eq!(held, expected, "{not_credited}");
     }
 }
 
@@ -1969,6 +2093,41 @@ async fn money_on_the_other_rail_after_settlement_is_held_for_an_operator_once(p
         1,
         "flagged once"
     );
+}
+
+/// Bitcoin that is in no block yet is not money on a second rail, also when its
+/// request was never accepted: the order settles on its USDT transfer. The
+/// Bitcoin is held for an operator once a block has it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_in_no_block_is_no_second_rail_of_a_usdt_payment(pool: PgPool) {
+    for request_state in ["proposed", "proposal_expired"] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = active.order.order_id.clone();
+        for (poll, bitcoin_confirmations) in [(1, 0), (2, 0), (3, 1)] {
+            let mut report = status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: Some(bitcoin_leg(bitcoin_confirmations, true)),
+                    usdt: Some(usdt_leg(1, true, true, false)),
+                    paid_asset: Some("USDT"),
+                },
+            );
+            report["request_state"] = json!(request_state);
+            f.paykit.set_marketplace_status(active.invoice, report);
+            poll_now(&f.app, at(poll)).await;
+            let stored = facts(&pool, &order_id).await;
+            assert_eq!(stored.state, "paid", "{request_state}, poll {poll}");
+            assert_eq!(stored.payment_asset.as_deref(), Some("USDT"));
+            assert_eq!(
+                stored.paykit_second_rail_at.is_some(),
+                bitcoin_confirmations > 0,
+                "{request_state}, poll {poll}"
+            );
+        }
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -4777,6 +4936,48 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
         json!("seller_attestation")
     );
     assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
+}
+
+/// While the seller decides, a payment that no block has is shown as seen, also
+/// when the buyer's wallet replaced the first one after the deadline.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_seller_reads_a_late_replacement_in_no_block_as_seen(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let mut replaced = bitcoin_leg(0, true);
+    replaced["paid_on_time"] = json!(false);
+    for (poll, payment_state, bitcoin) in [
+        (1, "detected", bitcoin_leg(0, true)),
+        (2, "expired", replaced),
+    ] {
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state,
+                    bitcoin: Some(bitcoin),
+                    usdt: None,
+                    paid_asset: None,
+                },
+            ),
+        );
+        poll_now(&f.app, at(poll)).await;
+        let (request_state, observed): (String, String) = sqlx::query_as(
+            "SELECT paykit_request_state, paykit_observation->>'state' FROM orders WHERE id = $1",
+        )
+        .bind(uuid(&order_id))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (request_state.as_str(), observed.as_str()),
+            ("awaiting_seller_confirmation", "detected"),
+            "poll {poll}"
+        );
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

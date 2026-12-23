@@ -29,7 +29,7 @@ use crate::model::{
 use crate::result::{CommandFailure, HandlerResult, HandlerSuccess};
 
 /// The auction winner's inventory hold, as in the prototype engine.
-const AUCTION_HOLD_SECONDS: i64 = 30 * 60;
+pub(crate) const AUCTION_HOLD_SECONDS: i64 = 30 * 60;
 
 /// Returns the lowest proxy maximum accepted for the next bid by a bidder.
 ///

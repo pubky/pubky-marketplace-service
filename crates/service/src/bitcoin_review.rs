@@ -2124,8 +2124,14 @@ pub(crate) async fn apply_late_money(
             processed_at: refunded_at,
         });
     }
-    let still_held = order.state == "pending_payment" && order.stock_held;
-    if still_held {
+    // An auction winner's item is held by the reservation, not by
+    // `stock_held`. Orders on the fork API keep the route they have.
+    let held = if order.paykit_api.as_deref() == Some("upstream") {
+        Box::pin(hold_present(tx, order)).await?
+    } else {
+        order.stock_held
+    };
+    if order.state == "pending_payment" && held {
         let reason = BitcoinReviewNotice::LateSettlement;
         hold_for_seller(tx, payment, order, reason, command_id, event_actor, now).await?;
         return Ok(LateMoneyOutcome::HeldLateSettlement { processed_at: now });

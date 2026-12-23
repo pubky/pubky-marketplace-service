@@ -4532,6 +4532,7 @@ pub fn exclusive_facts() -> marketplace_service::payments::PaykitStatusFacts {
         payment_deadline: None,
         observation: Default::default(),
         amount_matched: None,
+        unanswered: false,
     }
 }
 
