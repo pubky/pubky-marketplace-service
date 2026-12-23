@@ -4684,6 +4684,70 @@ async fn a_request_paykit_no_longer_knows_goes_to_review_after_the_deadline(pool
     assert_eq!(payment_row(&pool, &order_id).await.0, "manual_review");
 }
 
+/// Nothing says what the buyer paid, if anything: no refund can be recorded,
+/// and the seller still has a way out, also when the unit is gone.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn the_seller_ends_the_review_of_a_request_paykit_lost(pool: PgPool) {
+    for (outcome, unit_gone) in [("paid", false), ("abandoned", false), ("abandoned", true)] {
+        let case = format!("{outcome}, unit gone: {unit_gone}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        if unit_gone {
+            expire_due_payment_windows(&f.app.state, active.deadline + Duration::minutes(2))
+                .await
+                .expect("expiry runs");
+            assert_eq!(facts(&pool, order_id).await.state, "cancelled");
+            sqlx::query(
+                "UPDATE listings SET available_quantity = 0, reserved_quantity = 0, \
+                 sold_quantity = total_quantity, state = 'sold' WHERE aggregate_id = $1",
+            )
+            .bind(listing_aggregate(&f.seller.pubky))
+            .execute(&pool)
+            .await
+            .expect("the unit is sold");
+        }
+        assert_eq!(
+            poll_now(&f.app, active.deadline + Duration::minutes(5)).await,
+            1,
+            "{case}"
+        );
+
+        let resolve = async |body: Value| {
+            let key = Some(Uuid::new_v4());
+            resolve_call(&f.app, &f.seller.token, order_id, key, &body).await
+        };
+        for reference in [BTC_TXID, TX_HASH] {
+            let (status, body) = resolve(json!({
+                "outcome": "refunded", "external_refund_reference": reference
+            }))
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert_eq!(body["error"]["code"], json!("INVALID_STATE"), "{case}");
+            assert_eq!(
+                body["error"]["reason"],
+                json!("refund_payment_unknown"),
+                "{case}"
+            );
+        }
+        if unit_gone {
+            let (status, body) = resolve(json!({ "outcome": "paid" })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert_eq!(body["error"]["reason"], json!("stock_unavailable"));
+        }
+        assert_eq!(payment_row(&pool, order_id).await.0, "manual_review");
+
+        let (status, body) = resolve(json!({ "outcome": outcome })).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let ended = match outcome {
+            "paid" => ("paid", "confirmed"),
+            _ => ("cancelled", "expired"),
+        };
+        assert_eq!(facts(&pool, order_id).await.state, ended.0, "{case}");
+        assert_eq!(payment_row(&pool, order_id).await.0, ended.1, "{case}");
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_404_that_is_not_paykits_own_moves_nothing(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;

@@ -1080,12 +1080,13 @@ async fn resolve_bitcoin_payment_inner(
     }
     // A reference is a 64-character Bitcoin reference, or on a USDT order
     // the Arbitrum transaction hash of the seller's refund, which also needs
-    // the address the buyer confirmed.
+    // the address the buyer confirmed. Without a recorded payment there is no
+    // rail to judge it by, and the refund itself is refused below.
     if let Some(reference) = body.external_refund_reference.as_deref() {
         let fits_the_order = if usdt_order {
             is_transaction_hash(reference)
         } else {
-            valid_refund_reference(reference)
+            valid_refund_reference(reference) || order.paykit_observed_sats.is_none()
         };
         if !fits_the_order {
             return audited_resolve_refusal(
@@ -1238,6 +1239,16 @@ async fn resolve_bitcoin_payment_inner(
             ReviewReason::RefundRequired,
             REFUND_REQUIRED_PAID_MESSAGE,
         ),
+        Err(ResolutionFailure::RefundPaymentUnknown) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidState,
+            ReviewReason::RefundPaymentUnknown,
+            "The payment server recorded no amount for this order, so a refund cannot be recorded \
+             here. Return a payment you received from your own wallet and resolve this order as \
+             abandoned.",
+        ),
         Err(ResolutionFailure::StockUnavailable) => audited_resolve_refusal(
             &state,
             &actor.0,
@@ -1284,6 +1295,8 @@ pub(crate) enum ResolutionFailure {
     StockUnavailable,
     /// `review_reason=refund_required`: Paid is disabled.
     RefundRequired,
+    /// No amount received was recorded, so a refund has none to follow.
+    RefundPaymentUnknown,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
     Internal(String, String),
@@ -2738,20 +2751,17 @@ async fn apply_refunded_effects(
         None
     };
     let amount_minor = if usdt_destination.is_some() {
-        refund_destination::recordable_refund_amount_minor(order)
-    } else {
-        order.paykit_observed_sats
-    };
-    let Some(amount_minor) = amount_minor else {
-        return Err(ResolutionFailure::Internal(
-            "refund requires manual confirmation".into(),
-            if usdt_destination.is_some() {
+        refund_destination::recordable_refund_amount_minor(order).ok_or_else(|| {
+            ResolutionFailure::Internal(
+                "refund requires manual confirmation".into(),
                 "the order's USDT amount does not convert to a positive amount in order units"
-                    .into()
-            } else {
-                "the Paykit observed amount has not been frozen".into()
-            },
-        ));
+                    .into(),
+            )
+        })?
+    } else {
+        order
+            .paykit_observed_sats
+            .ok_or(ResolutionFailure::RefundPaymentUnknown)?
     };
     let unit = match &usdt_destination {
         Some(_) if order.currency != "USD" => RefundUnit::Usdt0,

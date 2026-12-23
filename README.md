@@ -1320,7 +1320,10 @@ working unchanged (Bitcoin only, its projection unchanged).
   `error.reason`): `refund_rail_unknown` (both rails were paid and
   paykit-server named no first one, so no rail was recorded and a refund has
   none to follow: resolve as `paid` or `abandoned` and return each payment
-  from the seller's wallet) and `refund_amount_unrecordable` (a USD order
+  from the seller's wallet), `refund_payment_unknown` (paykit-server recorded
+  no amount for the order, for example because it lost the request: return a
+  payment that did arrive from the wallet and resolve as `abandoned`, or
+  resolve as `paid`) and `refund_amount_unrecordable` (a USD order
   whose USDT terms carry no paid exponent that converts to cents, or that
   received less than one cent, so the amount cannot be recorded as a refund:
   return it from the wallet and resolve as `abandoned`). A USDT amount between
