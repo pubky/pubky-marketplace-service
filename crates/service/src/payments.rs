@@ -440,9 +440,10 @@ struct MarketplaceUsdtStatus {
     tx_hash: String,
     #[serde(default, alias = "observed_amount", alias = "observed_usdt_units")]
     observed_units: Option<serde_json::Value>,
-    /// Missing on payments seen before paykit-server kept it.
+    /// Missing on payments seen before paykit-server kept it. Any JSON, so
+    /// that a shape this version cannot read never holds up the payment.
     #[serde(default)]
-    payment_address: Option<String>,
+    payment_address: Option<serde_json::Value>,
     confirmations: u32,
     amount_matched: bool,
     paid_on_time: bool,
@@ -2295,7 +2296,8 @@ impl PaykitClient {
                     // read never holds up the payment.
                     payment_address: usdt
                         .payment_address
-                        .as_deref()
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
                         .filter(|address| crate::refund_destination::is_valid_address(address))
                         .map(str::to_ascii_lowercase),
                     observed_units,

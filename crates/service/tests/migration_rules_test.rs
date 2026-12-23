@@ -154,6 +154,24 @@ fn migrations_after_0049_build_indexes_without_blocking_writes() {
     assert!(broken.is_empty(), "{broken:#?}");
 }
 
+/// sqlx runs a file and its row in `_sqlx_migrations` in one transaction. A
+/// `COMMIT` in the file ends that transaction before the row is written, so a
+/// file that writes its own must be `-- no-transaction`.
+#[test]
+fn migrations_with_their_own_transactions_run_outside_sqlxs() {
+    let broken: Vec<String> = migration_files()
+        .into_iter()
+        .filter(|(_, _, sql)| {
+            !sql.starts_with("-- no-transaction")
+                && statements(sql)
+                    .iter()
+                    .any(|statement| statement == "BEGIN" || statement == "COMMIT")
+        })
+        .map(|(_, name, _)| name)
+        .collect();
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
 #[test]
 fn the_rule_refuses_every_blocking_or_unsafe_shape() {
     for (label, sql) in [
