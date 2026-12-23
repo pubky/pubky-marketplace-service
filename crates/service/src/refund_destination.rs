@@ -83,11 +83,15 @@ fn eip55_checksum(body: &str) -> String {
 /// Whether `input` is an Arbitrum One address: `0x` and 40 hex digits. An
 /// all-lower-case or all-upper-case address carries no checksum and is
 /// accepted; a mixed-case one must match its EIP-55 checksum, because a
-/// wrong-case digit is how a typo is caught.
+/// wrong-case digit is how a typo is caught. The zero address is refused:
+/// money sent there is lost.
 pub fn is_valid_address(input: &str) -> bool {
     let Some(body) = hex_body(input) else {
         return false;
     };
+    if body.bytes().all(|digit| digit == b'0') {
+        return false;
+    }
     let has_lower = body.bytes().any(|byte| byte.is_ascii_lowercase());
     let has_upper = body.bytes().any(|byte| byte.is_ascii_uppercase());
     !(has_lower && has_upper) || body == eip55_checksum(body)
@@ -634,6 +638,8 @@ mod tests {
             " 0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
             "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed\n",
             "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+            // Money sent to the zero address is lost.
+            "0x0000000000000000000000000000000000000000",
         ] {
             assert!(!is_valid_address(address), "{address:?}");
         }

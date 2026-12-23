@@ -625,9 +625,29 @@ async fn a_repeated_bitcoin_confirmation_can_release_what_the_first_left_held(po
     let paid = facts(&app, &order_id).await;
     assert_eq!((paid.state.as_str(), paid.released), ("paid", false));
 
+    // An earlier release confirmed some orders by the wallet's Receipt
+    // (0098). A repeat still reads that record.
+    let store = async |set: &str| {
+        sqlx::query(&format!("UPDATE paykit_seller_confirmations SET {set}"))
+            .execute(&app.pool)
+            .await
+    };
+    let basis = "confirmation_basis = 'seller_wallet_receipt'";
+    for half in [basis, "wallet_receipt = '{}'"] {
+        let error = store(half).await.expect_err(half).to_string();
+        assert!(error.contains("wallet_receipt_basis"), "{error}");
+    }
+    store(&format!("{basis}, wallet_receipt = '{{}}'"))
+        .await
+        .expect("a stored Receipt confirmation");
+
     // A plain repeat changes nothing; asking for the release delivers.
     let (status, body) = confirm_call(&app, &seller.token, &order_id, &json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["confirmation"]["confirmation_basis"],
+        json!("seller_wallet_receipt")
+    );
     assert!(!facts(&app, &order_id).await.released);
     let (status, body) = confirm_call(
         &app,
@@ -638,6 +658,10 @@ async fn a_repeated_bitcoin_confirmation_can_release_what_the_first_left_held(po
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["order"]["state"], json!("delivered"));
+    assert_eq!(
+        body["confirmation"]["confirmation_basis"],
+        json!("seller_wallet_receipt")
+    );
     assert_eq!(events(&app, &order_id, "receipt.issued").await, 1);
     let (status, read) = read_line(&app, &buyer.token, &order_id, 0).await;
     assert_eq!(status, StatusCode::OK, "{read}");

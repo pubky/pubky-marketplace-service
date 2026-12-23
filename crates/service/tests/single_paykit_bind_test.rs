@@ -46,6 +46,7 @@ const UNDERPAID_CENTS: u64 = TOTAL_CENTS - 100;
 const TOTAL_USDT_UNITS: u64 = 137_000_000;
 const TX_HASH: &str = "0x9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c";
 const PAYMENT_ADDRESS: &str = "0xd8da6bf26964af9d7eed9e03e53415d37aa96045";
+const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 const BTC_TXID: &str = "00000000000000000000000000000000000000000000000000000000000000a1";
 
 fn quoted_sats() -> u64 {
@@ -1315,15 +1316,19 @@ async fn usdt_pays_at_inclusion_and_fulfilment_waits_for_finality(pool: PgPool) 
     );
     assert_eq!(facts(&pool, &order_id).await.state, "paid");
 
+    let mut leg = usdt_leg(220, true, true, true);
+    leg["payment_address"] = json!(format!("0x{}", "1".repeat(40)));
     f.paykit.set_marketplace_status(
         active.invoice,
-        usdt_status(
-            active.invoice,
-            active.deadline,
-            usdt_leg(220, true, true, true),
-        ),
+        usdt_status(active.invoice, active.deadline, leg),
     );
     assert_eq!(poll_now(&f.app, at(2)).await, 1, "finality moves the order");
+    let view = read_order(&f, &f.buyer.token, &order_id).await;
+    assert_eq!(
+        view["payment_address"],
+        json!(PAYMENT_ADDRESS),
+        "a later report never replaces the address"
+    );
     let stored = facts(&pool, &order_id).await;
     assert_eq!(stored.payment_finality.as_deref(), Some("final"));
     let (status, body) = execute(
@@ -1349,20 +1354,95 @@ async fn usdt_pays_at_inclusion_and_fulfilment_waits_for_finality(pool: PgPool) 
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_payment_settles_without_a_usable_payment_address(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let active = active_order(&f).await;
-    let mut leg = usdt_leg(1, true, true, false);
-    leg["payment_address"] = json!("0x1234");
-    f.paykit.set_marketplace_status(
-        active.invoice,
-        usdt_status(active.invoice, active.deadline, leg),
-    );
-    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    for unusable in [
+        json!("0x1234"),
+        // The checksummed address below with one letter in the wrong case.
+        json!("0xD8dA6BF26964aF9D7eEd9e03E53415D37aA96045"),
+        json!(ZERO_ADDRESS),
+        json!(null),
+        json!(42),
+        json!({ "address": PAYMENT_ADDRESS }),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let mut leg = usdt_leg(1, true, true, false);
+        leg["payment_address"] = unusable.clone();
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg),
+        );
+        assert_eq!(poll_now(&f.app, at(1)).await, 1, "{unusable}");
 
-    let view = read_order(&f, &f.buyer.token, &active.order.order_id).await;
-    assert_eq!(view["state"], json!("paid"));
-    assert_eq!(view["payment_asset"], json!("USDT"));
-    assert!(view.get("payment_address").is_none(), "{view}");
+        let view = read_order(&f, &f.buyer.token, &active.order.order_id).await;
+        assert_eq!(view["state"], json!("paid"), "{unusable}");
+        assert_eq!(view["payment_asset"], json!("USDT"));
+        assert!(view.get("payment_address").is_none(), "{view}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_checksummed_payment_address_is_kept_in_lower_case_on_every_route(pool: PgPool) {
+    // Paid, waiting for the seller, short money and late money.
+    for (seller_confirms, matched, on_time) in [
+        (false, true, true),
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        let case = format!("seller {seller_confirms}, matched {matched}, on time {on_time}");
+        let f = if seller_confirms {
+            seller_fixture(pool.clone()).await
+        } else {
+            fixture(pool.clone(), Setup::both()).await
+        };
+        let active = active_order(&f).await;
+        let mut leg = usdt_leg(1, matched, on_time, false);
+        leg["payment_address"] = json!("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: None,
+                    usdt: Some(leg),
+                    paid_asset: (matched && on_time).then_some("USDT"),
+                },
+            ),
+        );
+        poll_now(&f.app, at(1)).await;
+        let view = read_order(&f, &f.buyer.token, &active.order.order_id).await;
+        assert_eq!(view["payment_address"], json!(PAYMENT_ADDRESS), "{case}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn migration_0118_reruns_and_refuses_an_unusable_address(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let order = checkout_usd(&f).await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::raw_sql(include_str!("../migrations/0118_usdt_payment_address.sql"))
+        .execute(&mut *tx)
+        .await
+        .expect("0118 must be directly rerunnable");
+    tx.commit().await.expect("commit");
+    let store = async |address: &str| {
+        sqlx::query("UPDATE orders SET payment_address = $2 WHERE id = $1")
+            .bind(uuid(&order.order_id))
+            .bind(address)
+            .execute(&pool)
+            .await
+    };
+    store(PAYMENT_ADDRESS).await.expect("a usable address");
+    for address in [
+        ZERO_ADDRESS,
+        "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+        "0x1234",
+    ] {
+        let error = store(address).await.expect_err(address).to_string();
+        assert!(error.contains("orders_payment_address_check"), "{error}");
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -4567,18 +4647,26 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
     let seen = delivered_notifications(&f.app, &f.seller.token, "bitcoin_payment_seen").await;
     assert_eq!(seen.len(), 1);
     // Later reports never confirm for the seller, and only the status is read.
+    let before = f.paykit.calls().len();
     for minute in 2..5 {
         poll_now(&f.app, at(minute)).await;
         assert_eq!(facts(&pool, &order_id).await.state, "pending_payment");
     }
-    let asked: Vec<String> = f
-        .paykit
-        .calls()
-        .into_iter()
-        .map(|call| call.path)
-        .filter(|path| path.contains("receipt"))
-        .collect();
-    assert!(asked.is_empty(), "{asked:?}");
+    let asked = || -> Vec<String> {
+        let calls = f.paykit.calls().into_iter().skip(before);
+        calls.map(|call| call.path).collect()
+    };
+    assert_eq!(asked(), ["/marketplace/payment-requests/status"; 3]);
+    // The double records a path it has no route for, so the line above would
+    // have shown one.
+    let unknown = "/marketplace/payment-requests/receipt";
+    let answer = reqwest::Client::new()
+        .post(format!("{}{unknown}", f.paykit.base_url))
+        .send()
+        .await
+        .expect("the double answers");
+    assert_eq!(answer.status().as_u16(), 404);
+    assert_eq!(asked().last().map(String::as_str), Some(unknown));
     let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["order"]["state"], json!("paid"));
@@ -4587,6 +4675,71 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
         json!("seller_attestation")
     );
     assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_order_waiting_on_its_bitcoin_follows_the_bitcoin_leg_of_a_usdt_report(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    // Bitcoin starts the seller's window. Then USDT arrives as well, and at
+    // last the Bitcoin is no longer reported.
+    for (minute, bitcoin, usdt, seen) in [
+        (1, Some(1), None, (1, false)),
+        (2, Some(4), Some(usdt_leg(1, true, true, false)), (4, false)),
+        (3, None, Some(usdt_leg(9, true, true, true)), (4, true)),
+    ] {
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    paid_asset: bitcoin.map(|_| "BTC"),
+                    bitcoin: bitcoin.map(|confirmations| bitcoin_leg(confirmations, true)),
+                    usdt,
+                },
+            ),
+        );
+        poll_now(&f.app, at(minute)).await;
+        let stored = facts(&pool, &order_id).await;
+        assert_eq!(
+            stored.paykit_request_state.as_deref(),
+            Some("awaiting_seller_confirmation"),
+            "minute {minute}"
+        );
+        assert_eq!(stored.payment_asset.as_deref(), Some("BTC"));
+        assert_eq!(stored.payment_finality, None);
+        let observation: Value =
+            sqlx::query_scalar("SELECT paykit_observation FROM orders WHERE id = $1")
+                .bind(uuid(&order_id))
+                .fetch_one(&pool)
+                .await
+                .expect("observation");
+        assert_eq!(observation["txid"], json!(BTC_TXID), "minute {minute}");
+        assert_eq!(
+            (&observation["confirmations"], &observation["disappeared"]),
+            (&json!(seen.0), &json!(seen.1)),
+            "minute {minute}"
+        );
+    }
+
+    // A request Paykit reports as broken leaves the seller deciding too.
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(4)).await;
+    assert_eq!(
+        facts(&pool, &order_id)
+            .await
+            .paykit_request_state
+            .as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+    assert_eq!(
+        payment_row(&pool, &order_id).await.0,
+        "awaiting_entitlement"
+    );
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -4741,28 +4894,150 @@ async fn a_request_paykit_no_longer_knows_goes_to_review_after_the_deadline(pool
             Some("upstream_inconsistent".to_string())
         )
     );
-    assert_ne!(facts(&pool, &order_id).await.state, "paid");
     let notices = delivered_notifications(&f.app, &f.seller.token, "bitcoin_manual_review").await;
     assert_eq!(notices.len(), 1);
-    assert_eq!(
-        poll_now(&f.app, active.deadline + Duration::minutes(10)).await,
-        0
-    );
+
+    // In review neither a later poll nor the end of the hold moves the order.
+    let later = active.deadline + Duration::minutes(10);
+    assert_eq!(poll_now(&f.app, later).await, 0);
+    expire_due_payment_windows(&f.app.state, later)
+        .await
+        .expect("expiry runs");
+    assert_eq!(facts(&pool, &order_id).await.state, "pending_payment");
+    assert_eq!(payment_row(&pool, &order_id).await.0, "manual_review");
+}
+
+/// Nothing says what the buyer paid, if anything: no refund can be recorded,
+/// and the seller still has a way out, also when the unit is gone.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn the_seller_ends_the_review_of_a_request_paykit_lost(pool: PgPool) {
+    for (outcome, unit_gone) in [("paid", false), ("abandoned", false), ("abandoned", true)] {
+        let case = format!("{outcome}, unit gone: {unit_gone}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        if unit_gone {
+            expire_due_payment_windows(&f.app.state, active.deadline + Duration::minutes(2))
+                .await
+                .expect("expiry runs");
+            assert_eq!(facts(&pool, order_id).await.state, "cancelled");
+            sqlx::query(
+                "UPDATE listings SET available_quantity = 0, reserved_quantity = 0, \
+                 sold_quantity = total_quantity, state = 'sold' WHERE aggregate_id = $1",
+            )
+            .bind(listing_aggregate(&f.seller.pubky))
+            .execute(&pool)
+            .await
+            .expect("the unit is sold");
+        }
+        assert_eq!(
+            poll_now(&f.app, active.deadline + Duration::minutes(5)).await,
+            1,
+            "{case}"
+        );
+
+        let resolve = async |body: Value| {
+            let key = Some(Uuid::new_v4());
+            resolve_call(&f.app, &f.seller.token, order_id, key, &body).await
+        };
+        for reference in [BTC_TXID, TX_HASH] {
+            let (status, body) = resolve(json!({
+                "outcome": "refunded", "external_refund_reference": reference
+            }))
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert_eq!(body["error"]["code"], json!("INVALID_STATE"), "{case}");
+            assert_eq!(
+                body["error"]["reason"],
+                json!("refund_payment_unknown"),
+                "{case}"
+            );
+        }
+        if unit_gone {
+            let (status, body) = resolve(json!({ "outcome": "paid" })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+            assert_eq!(body["error"]["reason"], json!("stock_unavailable"));
+        }
+        assert_eq!(payment_row(&pool, order_id).await.0, "manual_review");
+
+        let (status, body) = resolve(json!({ "outcome": outcome })).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let ended = match outcome {
+            "paid" => ("paid", "confirmed"),
+            _ => ("cancelled", "expired"),
+        };
+        assert_eq!(facts(&pool, order_id).await.state, ended.0, "{case}");
+        assert_eq!(payment_row(&pool, order_id).await.0, ended.1, "{case}");
+    }
+}
+
+/// Money can be seen while an older poll is still waiting for its answer.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_old_answer_never_takes_an_order_from_its_seller(pool: PgPool) {
+    let broken = PaykitStatusOutcome::ManualReview {
+        reason: "recovery_required".to_string(),
+        observation: None,
+    };
+    for old in [PaykitStatusOutcome::NotFound, broken] {
+        let f = seller_fixture(pool.clone()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(
+                active.invoice,
+                active.deadline,
+                usdt_leg(1, true, true, false),
+            ),
+        );
+        let source = SlowStatus {
+            payments: f.app.state.payments.clone().expect("payments runtime"),
+            slow: active.invoice,
+            report: Mutex::new(Some((old.clone(), None))),
+            asked: Arc::new(Notify::new()),
+            answer: Arc::new(Notify::new()),
+        };
+        let after = active.deadline + Duration::minutes(5);
+        let old_poll = verify_due_paykit_payments(&f.app.state, &source, after);
+        let meanwhile = async {
+            source.asked.notified().await;
+            let applied = poll_now(&f.app, after + Duration::minutes(5)).await;
+            source.answer.notify_one();
+            applied
+        };
+        let (old_applied, applied) = tokio::join!(old_poll, meanwhile);
+        assert_eq!(applied, 1, "{old:?}");
+        assert_eq!(old_applied.expect("the old poll runs"), 0, "{old:?}");
+        assert_eq!(
+            facts(&pool, order_id).await.paykit_request_state.as_deref(),
+            Some("awaiting_seller_confirmation"),
+            "{old:?}"
+        );
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{old:?}: {body}");
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_404_that_is_not_paykits_own_moves_nothing(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;
     let active = active_order(&f).await;
-    f.paykit.fail_marketplace_status_with(404, "no_such_route");
-    assert_eq!(
-        poll_now(&f.app, active.deadline + Duration::minutes(5)).await,
-        0
-    );
-    assert_eq!(
-        payment_and_reason(&pool, &active.order.order_id).await,
-        ("awaiting_entitlement".to_string(), None)
-    );
+    let foreign = json!({ "error": { "code": "not_found", "message": "no route", "path": "/" } });
+    for (minutes, body) in [
+        (5, String::new()),
+        (10, "<h1>404 Not Found</h1>".to_string()),
+        (15, json!({ "error": { "code": "not_found" } }).to_string()),
+        (20, foreign.to_string()),
+    ] {
+        f.paykit.fail_marketplace_status_with_body(404, &body);
+        let after = active.deadline + Duration::minutes(minutes);
+        assert_eq!(poll_now(&f.app, after).await, 0, "{body}");
+        assert_eq!(
+            payment_and_reason(&pool, &active.order.order_id).await,
+            ("awaiting_entitlement".to_string(), None),
+            "{body}"
+        );
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -4792,6 +5067,52 @@ async fn many_unknown_requests_in_one_pass_move_nothing(pool: PgPool) {
         payment_and_reason(&pool, &known.order.order_id).await.0,
         "awaiting_entitlement"
     );
+}
+
+/// Paid orders are polled for another day and never leave that way, so they
+/// say nothing about the unpaid one beside them.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn many_paid_unknown_requests_do_not_hold_up_an_unpaid_one(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for _ in 0..11 {
+        let paid = active_order(&f).await;
+        f.paykit.set_marketplace_status(
+            paid.invoice,
+            usdt_status(paid.invoice, paid.deadline, usdt_leg(220, true, true, true)),
+        );
+    }
+    assert_eq!(poll_now(&f.app, at(1)).await, 11);
+    let lost = active_order(&f).await;
+    let order_id = &lost.order.order_id;
+    // Seen, but in no block yet, when the request is lost.
+    f.paykit.set_marketplace_status(
+        lost.invoice,
+        status_body(
+            lost.invoice,
+            lost.deadline,
+            StatusSpec {
+                payment_state: "detected",
+                bitcoin: Some(bitcoin_leg(0, true)),
+                usdt: None,
+                paid_asset: None,
+            },
+        ),
+    );
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        facts(&pool, order_id).await.paykit_request_state.as_deref(),
+        Some("detected")
+    );
+
+    f.paykit.fail_marketplace_status_with(404, "not_found");
+    let after = lost.deadline + Duration::minutes(5);
+    assert_eq!(poll_now(&f.app, after).await, 1);
+    assert_eq!(payment_row(&pool, order_id).await.0, "manual_review");
+    let paid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE state = 'paid'")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(paid, 11);
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
