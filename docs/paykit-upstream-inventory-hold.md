@@ -49,7 +49,7 @@ A payment that the buyer's wallet replaced after the deadline is late money. Whi
 
 Both are fixed times stored in `hold_expires_at`, so polls do not move the hold and order reads show the time the sweep uses. An order that waits for its seller's confirmation has the 24-hour seller-confirmation window instead, and a USDT transfer keeps the original hold, since it is in a block within seconds.
 
-After 24 hours without a block the order is cancelled and the item is free, like an unpaid one. The poll goes on: a block that comes later is late money, which completes the order while the item is unsold and is otherwise the seller's to refund.
+After 24 hours without a block the order is cancelled and the item is free, like an unpaid one. The poll goes on until 14 days after the deadline, when Bitcoin nodes drop the payment: a block that comes before that is late money, which completes the order while the item is unsold and is otherwise the seller's to refund.
 
 A buyer can reserve an item with a payment that never confirms, for example one with a very low fee. That is limited to 24 hours after the deadline for each order, and ends as soon as the payment is replaced or dropped.
 

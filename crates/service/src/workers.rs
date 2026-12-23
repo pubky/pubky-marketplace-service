@@ -2617,12 +2617,13 @@ async fn claim_due_paykit_orders(
 ) -> Result<Vec<ClaimedPaykitOrder>, sqlx::Error> {
     // Expired payments keep polling only while money was already DETECTED
     // on-chain: a settlement confirmed after the hold window elapsed must
-    // surface as manual_review, never vanish. An expired order that never
-    // saw a detection stops polling — except inside the §B.9 observation
-    // tail, where a LATE FIRST observation can still arrive and must route
-    // to manual_review, never to awaiting_seller_confirmation. An upstream
-    // order whose deadline was never read is claimed too: the first poll
-    // reads it. Orders in
+    // surface as manual_review, never vanish. That ends 14 days after the
+    // deadline: Bitcoin nodes drop a payment that no block took by then. An
+    // expired order that never saw a detection stops polling — except inside
+    // the §B.9 observation tail, where a LATE FIRST observation can still
+    // arrive and must route to manual_review, never to
+    // awaiting_seller_confirmation. An upstream order whose deadline was never
+    // read is claimed too: the first poll reads it. Orders in
     // `awaiting_seller_confirmation` are claimed on the status-only path:
     // the poll refreshes facts and can never transition them to `paid`.
     // An order bound through `paykit` that is already paid keeps polling for
@@ -2638,7 +2639,8 @@ async fn claim_due_paykit_orders(
              WHERE p.adapter = 'paykit' \
              AND ((p.state = 'awaiting_entitlement' \
                    AND o.paykit_request_state IN ('pending', 'detected', 'awaiting_seller_confirmation')) \
-                  OR (p.state = 'expired' AND o.paykit_request_state = 'detected') \
+                  OR (p.state = 'expired' AND o.paykit_request_state = 'detected' \
+                      AND {LATEST_PAYKIT_DEADLINE} + INTERVAL '14 days' > $1) \
                   OR (p.state = 'expired' AND o.paykit_request_state = 'pending' \
                       AND (o.paykit_expires_at IS NOT NULL OR o.paykit_api = 'upstream') \
                       AND {LATEST_PAYKIT_DEADLINE} + INTERVAL '24 hours' > $1) \

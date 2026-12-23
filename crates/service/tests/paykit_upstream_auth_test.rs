@@ -1692,6 +1692,36 @@ async fn a_payment_seen_in_time_keeps_its_item_until_a_block_comes(pool: PgPool)
     );
 }
 
+/// A payment seen in time can still confirm after its order ended, until
+/// Bitcoin nodes drop it. From then on nothing asks Paykit about it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_ended_order_is_polled_until_its_seen_payment_is_dropped(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let second = chrono::Duration::seconds(1);
+    for (before_the_end, expected) in [
+        (second, ("paid".into(), "confirmed".into(), (15, 0, 1))),
+        (
+            chrono::Duration::zero(),
+            ("cancelled".into(), "expired".into(), (16, 0, 0)),
+        ),
+    ] {
+        let order = ActiveUpstreamOrder::new(&app, &paykit).await;
+        paykit.set_marketplace_status(order.invoice_id, order.seen());
+        poll_now(&app, order.deadline - second).await;
+        assert_eq!(
+            expire_due_payment_windows(&app.state, order.seen_hold())
+                .await
+                .unwrap(),
+            1
+        );
+
+        paykit.set_marketplace_status(order.invoice_id, order.report("confirmed", 1, true));
+        let at = order.deadline + chrono::Duration::days(14) - before_the_end;
+        poll_now(&app, at).await;
+        assert_eq!(order.facts(&pool).await, expected, "{before_the_end} left");
+    }
+}
+
 /// What upstream reports about the Bitcoin payment of an active request.
 fn bitcoin_payment_report(
     invoice_id: uuid::Uuid,
