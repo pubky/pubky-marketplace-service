@@ -2971,6 +2971,7 @@ enum ReportedFor {
     Open,
     /// It ended unpaid, and its item is free again.
     Expired,
+    CancelledByBuyer,
 }
 
 /// Reports a Bitcoin payment of the right amount for a new order, with a USDT
@@ -2994,6 +2995,14 @@ async fn report_bitcoin(
             let expired = expire_due_payment_windows(&f.app.state, deadline + Duration::hours(1));
             assert_eq!(expired.await.expect("expiry runs"), 1);
             deadline + Duration::hours(2)
+        }
+        ReportedFor::CancelledByBuyer => {
+            cancel_order(f, &active).await;
+            if on_time {
+                at(1)
+            } else {
+                deadline + Duration::hours(1)
+            }
         }
     };
     let mut bitcoin = bitcoin_leg(confirmations, true);
@@ -3026,29 +3035,32 @@ async fn report_bitcoin(
 /// What a Bitcoin payment does to its order.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
-    use ReportedFor::{Expired, Open};
+    use ReportedFor::{CancelledByBuyer, Expired, Open};
     let paid = ("paid", "confirmed", None);
     let waits = ("pending_payment", "awaiting_entitlement", None);
     let late = ("pending_payment", "manual_review", Some("late_settlement"));
     let both_rails = ("pending_payment", "manual_review", Some("amount_mismatch"));
-    let still_expired = ("cancelled", "expired", None);
-    let both_rails_expired = ("cancelled", "manual_review", Some("amount_mismatch"));
+    let still_ended = ("cancelled", "expired", None);
+    let both_rails_ended = ("cancelled", "manual_review", Some("amount_mismatch"));
     for (order, request_state, on_time, confirmations, usdt, expected) in [
         (Open, "accepted", true, 0, false, waits),
         (Open, "accepted", true, 1, false, paid),
         (Open, "proposal_expired", true, 0, false, waits),
         (Open, "rejected", true, 0, false, late),
         (Open, "accepted", false, 0, false, late),
-        (Expired, "accepted", true, 0, false, still_expired),
+        (Expired, "accepted", true, 0, false, still_ended),
         (Expired, "accepted", true, 1, false, paid),
         (Expired, "accepted", false, 0, false, paid),
         (Expired, "rejected", false, 0, false, paid),
+        (CancelledByBuyer, "canceled", true, 0, false, still_ended),
+        (CancelledByBuyer, "canceled", true, 1, false, paid),
         // USDT beside it.
         (Open, "accepted", true, 0, true, paid),
         (Open, "accepted", true, 1, true, both_rails),
         (Open, "rejected", true, 0, true, both_rails),
         (Expired, "accepted", false, 0, true, paid),
-        (Expired, "rejected", false, 0, true, both_rails_expired),
+        (Expired, "rejected", false, 0, true, both_rails_ended),
+        (CancelledByBuyer, "canceled", true, 0, true, paid),
     ] {
         let f = fixture(pool.clone(), Setup::both()).await;
         let (state, payment, reason) =
@@ -3059,6 +3071,34 @@ async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
             "{order:?}, {request_state}, on time {on_time}, {confirmations} confirmations, \
              USDT {usdt}"
         );
+    }
+}
+
+/// The buyer's cancel also cancels the request. That doesn't change what a
+/// payment on it does.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_request_canceled_with_its_order_counts_like_an_accepted_one(pool: PgPool) {
+    let order = ReportedFor::CancelledByBuyer;
+    for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
+        for (on_time, confirmations, usdt) in [
+            (true, 0, false),
+            (true, 1, false),
+            (false, 0, false),
+            (true, 0, true),
+            (true, 1, true),
+            (false, 0, true),
+        ] {
+            let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+            let accepted =
+                report_bitcoin(&f, order, "accepted", on_time, confirmations, usdt).await;
+            let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+            let canceled =
+                report_bitcoin(&f, order, "canceled", on_time, confirmations, usdt).await;
+            assert_eq!(
+                canceled, accepted,
+                "{confirmation:?}, on time {on_time}, {confirmations} confirmations, USDT {usdt}"
+            );
+        }
     }
 }
 
@@ -3653,6 +3693,23 @@ async fn bitcoin_on_a_released_paykit_attempt_takes_the_late_money_path(pool: Pg
     assert_eq!(view["payment_amounts"], json!({ "BTC": quoted_sats() }));
 }
 
+/// The buyer cancels the order, and the service asks Paykit to cancel its
+/// request.
+async fn cancel_order(f: &Fixture, active: &Active) {
+    let order_id = &active.order.order_id;
+    let view = read_order(f, &f.buyer.token, order_id).await;
+    let command = order_command(
+        "order.cancel_request",
+        order_id,
+        view["revision"].as_i64().expect("revision"),
+        json!({ "reason": "Changed mind" }),
+        (Uuid::new_v4().as_u128() % 1_000_000_000_000) as u64,
+    );
+    let (status, body) = execute(&f.app, &f.buyer.token, &command).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drain(f).await;
+}
+
 /// The buyer pays and cancels before the service has seen it. paykit-server
 /// has, so it doesn't withdraw the request, and the payment is still found.
 /// Returns the order's state, the payment's state and its review reason.
@@ -3664,17 +3721,7 @@ async fn cancel_after_paykit_saw_the_payment(
     let active = active_order(f).await;
     let order_id = active.order.order_id.clone();
     f.paykit.set_cancel_failure(Some((409, "payment_detected")));
-    let view = read_order(f, &f.buyer.token, &order_id).await;
-    let command = order_command(
-        "order.cancel_request",
-        &order_id,
-        view["revision"].as_i64().expect("revision"),
-        json!({ "reason": "Changed mind" }),
-        (Uuid::new_v4().as_u128() % 1_000_000_000_000) as u64,
-    );
-    let (status, body) = execute(&f.app, &f.buyer.token, &command).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    drain(f).await;
+    cancel_order(f, &active).await;
     let refused = f.paykit.calls().into_iter().filter(|call| {
         call.path == "/marketplace/payment-requests/cancel"
             && call.body["invoice_id"] == json!(active.invoice)
@@ -4094,6 +4141,7 @@ impl PaykitStatusSource for SlowStatus {
         api: PaykitApi,
         invoice_id: Uuid,
         expected_deadline: Option<DateTime<Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = Report> + Send + 'a>> {
         Box::pin(async move {
             let report = if invoice_id == self.slow {
@@ -4109,7 +4157,14 @@ impl PaykitStatusSource for SlowStatus {
                 }
                 None => {
                     self.paykit()
-                        .status_for(seller_pubky, reference, api, invoice_id, expected_deadline)
+                        .status_for(
+                            seller_pubky,
+                            reference,
+                            api,
+                            invoice_id,
+                            expected_deadline,
+                            order_cancelled,
+                        )
                         .await
                 }
             }
@@ -4200,6 +4255,7 @@ async fn a_slow_report_on_a_refused_request_leaves_the_new_one_alone(pool: PgPoo
                             PaykitApi::Upstream,
                             first.invoice,
                             Some(first.deadline),
+                            false,
                         )
                         .await
                 }
@@ -4258,6 +4314,61 @@ async fn a_slow_report_on_a_refused_request_leaves_the_new_one_alone(pool: PgPoo
             assert_eq!(refuse(&f, &second, at(4)).await, 1, "{case}");
         }
     }
+}
+
+/// The buyer cancels while a report is on its way that already says `canceled`.
+/// It was asked for while the order was open, so it is read again.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_report_on_an_order_cancelled_meanwhile_is_read_again(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let mut seen = status_body(
+        active.invoice,
+        active.deadline,
+        StatusSpec {
+            payment_state: "detected",
+            bitcoin: Some(bitcoin_leg(0, true)),
+            usdt: None,
+            paid_asset: Some("BTC"),
+        },
+    );
+    seen["request_state"] = json!("canceled");
+    f.paykit.set_marketplace_status(active.invoice, seen);
+    let payments = f.app.state.payments.clone().expect("payments runtime");
+    let report = payments
+        .paykit
+        .as_ref()
+        .expect("client")
+        .marketplace_payment_status(
+            &f.seller.pubky,
+            active.invoice,
+            Some(active.deadline),
+            false,
+        )
+        .await;
+    let source = SlowStatus {
+        payments,
+        slow: active.invoice,
+        report: Mutex::new(Some(report)),
+        asked: Arc::new(Notify::new()),
+        answer: Arc::new(Notify::new()),
+    };
+    let slow_poll = verify_due_paykit_payments(&f.app.state, &source, at(1));
+    let meanwhile = async {
+        source.asked.notified().await;
+        cancel_order(&f, &active).await;
+        source.answer.notify_one();
+    };
+    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
+    assert_eq!(applied.expect("the slow poll runs"), 0);
+
+    let order_id = &active.order.order_id;
+    assert_eq!(payment_row(&pool, order_id).await.0, "expired");
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(payment_row(&pool, order_id).await.0, "expired");
+    let stored = facts(&pool, order_id).await;
+    assert_eq!(stored.state, "cancelled");
+    assert_eq!(stored.paykit_request_state.as_deref(), Some("detected"));
 }
 
 /// The same late report after a refusal without a new choice.

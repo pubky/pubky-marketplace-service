@@ -352,7 +352,7 @@ async fn status(
         .and_then(|value| value.parse().ok());
     let client = replaying(http_status, &format!("status/{name}")).await;
     client
-        .marketplace_payment_status(SELLER, INVOICE.parse().expect("invoice"), deadline)
+        .marketplace_payment_status(SELLER, INVOICE.parse().expect("invoice"), deadline, false)
         .await
 }
 

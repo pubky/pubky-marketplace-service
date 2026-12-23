@@ -151,6 +151,7 @@ struct WatchedAttempt {
     released_at: DateTime<Utc>,
     detected_at: Option<DateTime<Utc>>,
     seller_pubky: String,
+    order_cancelled: bool,
 }
 
 impl WatchedAttempt {
@@ -194,7 +195,7 @@ async fn claim_due_attempts(
              RETURNING h.order_id, h.invoice_id, h.reference, h.paykit_api, h.expires_at, h.released_at, \
              h.detected_at\
          ) SELECT c.order_id, c.invoice_id, c.reference, c.paykit_api, c.expires_at, c.released_at, \
-           c.detected_at, o.seller_pubky \
+           c.detected_at, o.seller_pubky, o.state = 'cancelled' AS order_cancelled \
            FROM claimed c JOIN orders o ON o.id = c.order_id",
     )
     .bind(now)
@@ -276,6 +277,7 @@ async fn apply_attempt_status(
             api,
             attempt.invoice_id,
             attempt.expires_at,
+            attempt.order_cancelled,
         )
         .await
         .0;

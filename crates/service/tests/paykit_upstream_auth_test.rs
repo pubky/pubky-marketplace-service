@@ -345,6 +345,7 @@ async fn marketplace_status_matches_reviewed_producer_fixture_and_signature_byte
             SELLER,
             STATUS_INVOICE,
             Some("1970-01-02T00:00:00Z".parse().unwrap()),
+            false,
         )
         .await;
     assert_eq!(
@@ -408,7 +409,7 @@ async fn marketplace_status_fails_closed_on_schema_identity_deadline_and_service
         paykit.set_marketplace_status(STATUS_INVOICE, malformed);
         assert_eq!(
             upstream_client(&paykit)
-                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, false)
                 .await
                 .0,
             PaykitStatusOutcome::Unavailable
@@ -420,7 +421,7 @@ async fn marketplace_status_fails_closed_on_schema_identity_deadline_and_service
         paykit.fail_marketplace_status_with(status, code);
         assert_eq!(
             upstream_client(&paykit)
-                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, false)
                 .await,
             (PaykitStatusOutcome::Unavailable, None)
         );
@@ -451,7 +452,7 @@ async fn marketplace_status_routes_late_or_terminal_matching_money_as_late_evide
         }
         paykit.set_marketplace_status(STATUS_INVOICE, fixture);
         let outcome = upstream_client(&paykit)
-            .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+            .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, false)
             .await
             .0;
         assert!(
@@ -467,20 +468,23 @@ async fn marketplace_status_routes_late_or_terminal_matching_money_as_late_evide
     }
 }
 
-/// What a payment without a confirmation reads as.
+/// What a payment without a confirmation reads as. A request that was canceled
+/// with its order reads as an accepted one.
 #[tokio::test]
 async fn marketplace_status_reads_an_unconfirmed_payment_by_its_request_and_its_time() {
     let deadline = Some("1970-01-02T00:00:00Z".parse().unwrap());
-    for (request_state, paid_on_time, only_seen) in [
-        (Some("accepted"), true, true),
-        (Some("proposed"), true, true),
-        (Some("proposal_expired"), true, true),
-        (None, true, true),
-        (Some("rejected"), true, false),
-        (Some("canceled"), true, false),
-        (Some("accepted"), false, false),
-        (Some("proof_submitted"), false, false),
-        (Some("proposal_expired"), false, false),
+    for (request_state, order_cancelled, paid_on_time, only_seen) in [
+        (Some("accepted"), false, true, true),
+        (Some("proposed"), false, true, true),
+        (Some("proposal_expired"), false, true, true),
+        (None, false, true, true),
+        (Some("rejected"), false, true, false),
+        (Some("canceled"), false, true, false),
+        (Some("canceled"), true, true, true),
+        (Some("accepted"), false, false, false),
+        (Some("proof_submitted"), false, false, false),
+        (Some("proposal_expired"), false, false, false),
+        (Some("canceled"), true, false, false),
     ] {
         let mut report = producer_status_fixture();
         report["request_state"] = json!(request_state);
@@ -490,7 +494,7 @@ async fn marketplace_status_reads_an_unconfirmed_payment_by_its_request_and_its_
         let paykit = upstream_paykit().await;
         paykit.set_marketplace_status(STATUS_INVOICE, report);
         let outcome = upstream_client(&paykit)
-            .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+            .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, order_cancelled)
             .await
             .0;
         let as_expected = match &outcome {
@@ -503,7 +507,8 @@ async fn marketplace_status_reads_an_unconfirmed_payment_by_its_request_and_its_
         };
         assert!(
             as_expected,
-            "{request_state:?}, on time {paid_on_time}: {outcome:?}"
+            "{request_state:?}, order cancelled {order_cancelled}, on time {paid_on_time}: \
+             {outcome:?}"
         );
     }
 }
@@ -517,7 +522,7 @@ async fn marketplace_status_distinguishes_acceptance_lag_from_manual_review_stat
         fixture["request_state"] = request_state.map_or(Value::Null, |state| json!(state));
         paykit.set_marketplace_status(STATUS_INVOICE, fixture);
         let outcome = upstream_client(&paykit)
-            .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+            .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, false)
             .await
             .0;
         assert!(
@@ -534,7 +539,7 @@ async fn marketplace_status_distinguishes_acceptance_lag_from_manual_review_stat
         paykit.fail_marketplace_status_with(status, code);
         assert!(matches!(
             upstream_client(&paykit)
-                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, false)
                 .await
                 .0,
             PaykitStatusOutcome::ManualReview { reason, observation: None } if reason == code
@@ -546,7 +551,7 @@ async fn marketplace_status_distinguishes_acceptance_lag_from_manual_review_stat
         paykit.fail_marketplace_status_with(status, code);
         assert_eq!(
             upstream_client(&paykit)
-                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline)
+                .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, false)
                 .await
                 .0,
             PaykitStatusOutcome::Unavailable
@@ -2191,12 +2196,13 @@ async fn a_seen_payment_of_an_open_request_is_not_reviewed_at_the_deadline(pool:
     }
 }
 
-/// A payment on time on a released request waits for its block as well: the
-/// attempt stays watched. A late one is late money.
-#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: PgPool) {
-    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
-    let (_seller, _buyer, order_id, invoice_id) = bind_upstream_order(&app, &paykit).await;
+/// An open order whose request was released before its activation answered.
+/// Paykit activated it. Returns the order, the invoice and its deadline.
+async fn released_request(
+    app: &TestApp,
+    paykit: &FakePaykit,
+) -> (uuid::Uuid, uuid::Uuid, chrono::DateTime<chrono::Utc>) {
+    let (_seller, _buyer, order_id, invoice_id) = bind_upstream_order(app, paykit).await;
     paykit.set_invoice_state(invoice_id, "active");
     paykit.fail_commands_with(409, "invoice_active");
     let client = app
@@ -2204,7 +2210,7 @@ async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: 
         .payments
         .as_ref()
         .and_then(|payments| payments.paykit.as_ref());
-    drain_outbox(&pool, client, app.clock.now(), 30)
+    drain_outbox(&app.pool, client, app.clock.now(), 30)
         .await
         .unwrap();
     paykit.clear_command_failure();
@@ -2214,18 +2220,35 @@ async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: 
         .expires_at
         .parse()
         .expect("invoice deadline");
-    let states = || async {
-        sqlx::query_as::<_, (String, bool, String, String)>(
-            "SELECT h.state, h.detected_at IS NOT NULL, o.state, p.state \
-             FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
-             JOIN payments p ON p.order_id = o.id WHERE h.order_id = $1 AND h.invoice_id = $2",
-        )
-        .bind(order_id)
-        .bind(invoice_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-    };
+    (order_id, invoice_id, deadline)
+}
+
+/// The released request's state, whether a payment was seen on it, and the
+/// states of its order and payment.
+async fn released_request_states(
+    pool: &PgPool,
+    order_id: uuid::Uuid,
+    invoice_id: uuid::Uuid,
+) -> (String, bool, String, String) {
+    sqlx::query_as(
+        "SELECT h.state, h.detected_at IS NOT NULL, o.state, p.state \
+         FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
+         JOIN payments p ON p.order_id = o.id WHERE h.order_id = $1 AND h.invoice_id = $2",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A payment on time on a released request waits for its block as well: the
+/// attempt stays watched. A late one is late money.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let (order_id, invoice_id, deadline) = released_request(&app, &paykit).await;
+    let states = || released_request_states(&pool, order_id, invoice_id);
 
     let open_request = |request_state| {
         let mut report = bitcoin_payment_report(invoice_id, deadline, "detected", 0, true);
@@ -2251,6 +2274,35 @@ async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: 
     let (attempt, _, order, payment) = states().await;
     assert_eq!(attempt, "late_money");
     assert_eq!((order.as_str(), payment.as_str()), ("paid", "confirmed"));
+}
+
+/// The request was canceled with its order, so a payment on time still waits
+/// for its block.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_on_a_released_request_of_a_cancelled_order_waits_for_its_block(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let (order_id, invoice_id, deadline) = released_request(&app, &paykit).await;
+    sqlx::query("UPDATE orders SET state = 'cancelled' WHERE id = $1")
+        .bind(order_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (hours, payment_state, confirmations, attempt, order) in [
+        (2, "detected", 0, "watching", "cancelled"),
+        (4, "confirmed", 1, "late_money", "paid"),
+    ] {
+        let mut report =
+            bitcoin_payment_report(invoice_id, deadline, payment_state, confirmations, true);
+        report["request_state"] = json!("canceled");
+        paykit.set_marketplace_status(invoice_id, report);
+        poll_now(&app, deadline + chrono::Duration::hours(hours)).await;
+        let states = released_request_states(&pool, order_id, invoice_id).await;
+        assert_eq!(
+            (states.0.as_str(), states.1, states.2.as_str()),
+            (attempt, true, order),
+            "{confirmations} confirmations"
+        );
+    }
 }
 
 /// An auction winner's item is held by the reservation, so that one follows

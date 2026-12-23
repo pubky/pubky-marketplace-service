@@ -2110,11 +2110,16 @@ impl PaykitClient {
     /// `34620d4dd612818152f3039e2ea34b214a2725ce`, tree
     /// `1d731a345f89ab4d6fb26a6ff15dd5b9a564ff2c` (typed lifecycle error
     /// envelopes on top of the published status contract).
+    ///
+    /// A cancelled order (`order_cancelled`) had its request canceled with it.
+    /// That says nothing about a payment, so one on it counts as on an accepted
+    /// request.
     pub async fn marketplace_payment_status(
         &self,
         seller_pubky: &str,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> (PaykitStatusOutcome, Option<PaykitDeliveryState>) {
         let response = self
             .post_signed_to(
@@ -2241,8 +2246,12 @@ impl PaykitClient {
         let payment_deadline = body
             .payment_deadline
             .expect("active status requires a payment deadline");
+        let request_state = match body.request_state.as_deref() {
+            Some("canceled") if order_cancelled => Some("accepted"),
+            other => other,
+        };
         let safe_request = matches!(
-            body.request_state.as_deref(),
+            request_state,
             Some("accepted" | "proof_submitted" | "active_recurring")
         );
         let usdt = multi_asset.usdt;
@@ -2251,10 +2260,7 @@ impl PaykitClient {
             None => {
                 return match body.payment_state.as_deref() {
                     Some("undetected")
-                        if matches!(
-                            body.request_state.as_deref(),
-                            Some("rejected" | "canceled")
-                        ) =>
+                        if matches!(request_state, Some("rejected" | "canceled")) =>
                     {
                         (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
                     }
@@ -2268,7 +2274,7 @@ impl PaykitClient {
             Some(bitcoin) => {
                 // The buyer hasn't answered the request, or no longer can.
                 // That doesn't make a payment on time late.
-                let unanswered = match body.request_state.as_deref() {
+                let unanswered = match request_state {
                     None | Some("proposed") => true,
                     Some("proposal_expired") => bitcoin.paid_on_time,
                     _ => false,
@@ -2703,8 +2709,9 @@ pub trait PaykitStatusSource: Send + Sync + 'static {
         Box::pin(async move { (self.status(seller_pubky, reference).await, None) })
     }
 
-    /// Polls using identity persisted with one invoice. Implementations that
-    /// only support the fork keep using the reference route.
+    /// Polls using identity persisted with one invoice, and whether its order
+    /// is cancelled. Implementations that only support the fork keep using the
+    /// reference route.
     fn status_for<'a>(
         &'a self,
         seller_pubky: &'a str,
@@ -2712,9 +2719,10 @@ pub trait PaykitStatusSource: Send + Sync + 'static {
         api: PaykitApi,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = (PaykitStatusOutcome, Option<PaykitDeliveryState>)> + Send + 'a>>
     {
-        let _ = (api, invoice_id, expected_deadline);
+        let _ = (api, invoice_id, expected_deadline, order_cancelled);
         self.status_with_delivery(seller_pubky, reference)
     }
 }
@@ -2744,6 +2752,7 @@ impl PaykitStatusSource for PaykitClient {
         api: PaykitApi,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = (PaykitStatusOutcome, Option<PaykitDeliveryState>)> + Send + 'a>>
     {
         match api {
@@ -2752,6 +2761,7 @@ impl PaykitStatusSource for PaykitClient {
                 seller_pubky,
                 invoice_id,
                 expected_deadline,
+                order_cancelled,
             )),
         }
     }
