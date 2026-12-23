@@ -37,6 +37,8 @@ Once activation succeeds, Paykit's `payment_deadline` is known and immutable, an
 
 so the order is released when its request expires, not up to `prepare_expires_at - activated_at` later (about 15 minutes with the defaults, since activation normally lands seconds after the bind). The Shop's "Pay by" and the seller's "restocks" time show this hold, so they match the wallet. Auction orders keep their reservation hold.
 
+A payment has to be seen before the deadline, so Bitkit stops taking the buyer's approval a little earlier: 60 seconds before the deadline, or half of `payment_window_seconds` before it for a window under two minutes. Order reads name that moment as `paykit_approval_expires_at`, from the window this order's request was prepared with (null until activation, like `paykit_expires_at`).
+
 ## While a payment waits for a block
 
 Bitcoin is on time by its first sighting, so a payment seen before the deadline can still confirm and pay after it. Once Paykit has seen one (`paykit_request_state = 'detected'`), its latest report sets the hold:

@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use marketplace_domain::Money;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1260,6 +1260,19 @@ impl OrderRow {
         }
     }
 
+    /// When Bitkit stops taking the approval of the order's active request.
+    /// paykit-server asks for it a minute before the payment deadline, or half
+    /// the payment window before it when that is less, so that it still sees a
+    /// payment made then in time. The window is the one the request was
+    /// prepared with.
+    fn paykit_approval_expires_at(&self) -> Option<DateTime<Utc>> {
+        if self.paykit_api.as_deref() != Some("upstream") {
+            return None;
+        }
+        let window = Duration::seconds(i64::from(self.paykit_payment_window_seconds?));
+        Some(self.paykit_expires_at? - Duration::minutes(1).min(window / 2))
+    }
+
     /// Whether the order still has what the seller's decision about a payment
     /// in review is sent to paykit-server with.
     pub fn has_resolution_pins(&self) -> bool {
@@ -1379,6 +1392,9 @@ impl OrderRow {
             "paykit_activation_state": self.paykit_activation_state,
             "paykit_total_sats": self.paykit_total_sats,
             "paykit_expires_at": self.paykit_expires_at.map(format_timestamp),
+            "paykit_approval_expires_at": self
+                .paykit_approval_expires_at()
+                .map(format_timestamp),
             "bitcoin_quote": self.bitcoin_quote_view(),
             "fulfillment": self.fulfillment,
             "first_revealed_at": self.first_revealed_at.map(format_timestamp),

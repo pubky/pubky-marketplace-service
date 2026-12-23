@@ -1780,6 +1780,63 @@ async fn a_seen_payment_moves_no_hold_of_a_closed_payment_or_a_free_item(pool: P
     }
 }
 
+/// An order names when Bitkit stops taking the approval of its request: a
+/// minute before the deadline, or half the window of a short one. The window is
+/// the one its own request was prepared with, whatever the setting is by then.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_order_names_when_its_approval_ends(pool: PgPool) {
+    let (mut app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    let mut orders = Vec::new();
+    for (window, last) in [(1_800, 60), (90, 45)] {
+        let mut config = (*app.state.config).clone();
+        config.bitcoin_payment_window_seconds = window;
+        app.state.config = std::sync::Arc::new(config);
+        app.router = marketplace_service::http::build_router(app.state.clone());
+
+        let (seller, buyer, order_id, _invoice_id) = bind_upstream_order(&app, &paykit).await;
+        let prepared = paykit
+            .calls()
+            .into_iter()
+            .rfind(|call| call.path == "/marketplace/payment-requests/prepare")
+            .expect("prepare call");
+        assert_eq!(prepared.body["payment_window_seconds"], json!(window));
+        let order = read_order_view(&app, &buyer, order_id).await;
+        assert_eq!(
+            order["paykit_approval_expires_at"],
+            Value::Null,
+            "nothing to approve before the request is active"
+        );
+        let (deadline, _hold) = activate_upstream_order(&app, order_id).await;
+        orders.push((
+            seller,
+            buyer,
+            order_id,
+            deadline - chrono::Duration::seconds(last),
+        ));
+    }
+    for (seller, buyer, order_id, approval_end) in orders {
+        let expected = json!(marketplace_service::clock::format_timestamp(approval_end));
+        for reader in [buyer, seller] {
+            let order = read_order_view(&app, &reader, order_id).await;
+            assert_eq!(order["paykit_approval_expires_at"], expected);
+        }
+    }
+}
+
+async fn read_order_view(app: &TestApp, reader: &TestActor, order_id: uuid::Uuid) -> Value {
+    let path = format!("/v1/orders/{order_id}");
+    let (status, body) = send(
+        app.router.clone(),
+        "GET",
+        &path,
+        Some(&reader.token),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "order read failed: {body}");
+    body
+}
+
 /// What upstream reports about the Bitcoin payment of an active request.
 fn bitcoin_payment_report(
     invoice_id: uuid::Uuid,
