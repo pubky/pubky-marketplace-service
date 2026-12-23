@@ -65,7 +65,7 @@ It persists that window and caps the shown hold at `reservation expires_at - 60 
 
 Order reads project the activated request's deadline as `paykit_expires_at` (null until activation, and again after a voided activation is re-bound). Marketplace Shop shows it as an auction winner's "Pay by" once present, so the shown deadline equals the wallet's; before activation it shows the reservation-based `hold_expires_at`. `paykit_expires_at` never exceeds `hold_expires_at` for an auction order.
 
-While an on-time payment waits for a block, the reservation and the shown hold both end at `payment_deadline + 24 hours`; when the payment is gone, both get their own end back. A reservation that has already ended is never extended.
+While an on-time payment waits for a block, the reservation and the shown hold both end at `payment_deadline + 24 hours`; when the payment is gone, both get their own end back. A reservation that has already ended is never extended. A late payment whose block comes while the reservation is still active waits for the seller's review (`late_settlement`), like one for an order that holds stock.
 
 ## Activation guard and races
 

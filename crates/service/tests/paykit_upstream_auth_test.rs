@@ -1917,6 +1917,16 @@ async fn an_auction_winners_reservation_ends_with_a_late_replacement_in_no_block
     auction_payment_seen_in_time(pool, replaced, ("cancelled", "expired", "expired")).await;
 }
 
+/// Late money that finds the winner's reservation still active waits for the
+/// seller, as it does for an order that holds stock. It doesn't cost the
+/// winner the item.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_late_block_during_an_auction_winners_longer_hold_waits_for_the_seller(pool: PgPool) {
+    let late_block = |invoice, deadline| late_payment_report(invoice, deadline, 1);
+    let held = ("pending_payment", "manual_review", "active");
+    auction_payment_seen_in_time(pool, late_block, held).await;
+}
+
 /// An auction payment is seen in time, gone, and seen again, and `last_report`
 /// comes two hours after the reservation's own end. Expects the order's, the
 /// payment's and the reservation's state after the next sweep.
