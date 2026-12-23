@@ -816,7 +816,7 @@ fn notification_intent(row: &ClaimedOutboxRow) -> Result<NotificationIntent<'_>,
         Value::Null => None,
         value => Some(value.clone()),
     };
-    // The 0048 CHECK refuses an unknown reason. An intent carrying one
+    // The 0119 CHECK refuses an unknown reason. An intent carrying one
     // still delivers, without it, so it never stalls the rows behind it.
     let review_reason = match &row.payload["review_reason"] {
         Value::Null => None,

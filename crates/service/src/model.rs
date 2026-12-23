@@ -2181,9 +2181,10 @@ pub struct PaymentRow {
     /// The validated external refund reference. Never serialized on the
     /// payment projection (the order's `external_refund` carries it).
     pub refund_reference: Option<String>,
-    /// Why a late or mismatched settlement sits in `manual_review`
-    /// (`late_settlement` | `refund_required` | `amount_mismatch` |
-    /// `unpinned_legacy`). Projected to both actors.
+    /// Why a payment sits in `manual_review` (`late_settlement` |
+    /// `refund_required` | `amount_mismatch` | `upstream_inconsistent`).
+    /// Migration 0119 also allows `used_elsewhere` and `unpinned_legacy`,
+    /// which nothing writes. Projected to both actors.
     pub review_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -2307,8 +2308,8 @@ pub struct NotificationRow {
     /// the recipient is party to; NULL otherwise. Lets a client word
     /// `order_delivered` for a download rather than a parcel.
     pub order_fulfillment: Option<String>,
-    /// Why a `bitcoin_manual_review` notification was sent (migration
-    /// 0048); NULL on every other type.
+    /// Why a `bitcoin_manual_review` notification was sent (migration 0048,
+    /// values since 0119); NULL on every other type.
     pub review_reason: Option<String>,
 }
 
