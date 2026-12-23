@@ -1756,6 +1756,30 @@ async fn a_seen_payment_is_marked_and_its_item_kept_together(pool: PgPool) {
     );
 }
 
+/// Only an open payment keeps an item longer, and only an item the order holds.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_seen_payment_moves_no_hold_of_a_closed_payment_or_a_free_item(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    for change in [
+        "UPDATE payments SET state = 'expired' WHERE order_id = $1",
+        "UPDATE orders SET stock_held = false WHERE id = $1",
+    ] {
+        let order = ActiveUpstreamOrder::new(&app, &paykit).await;
+        paykit.set_marketplace_status(order.invoice_id, order.report("detected", 0, false));
+        poll_now(&app, order.deadline - chrono::Duration::minutes(1)).await;
+        assert_eq!(order.hold(&pool).await, Some(order.bind_hold), "{change}");
+        sqlx::query(change)
+            .bind(order.order_id)
+            .execute(&pool)
+            .await
+            .expect("change the order");
+
+        paykit.set_marketplace_status(order.invoice_id, order.seen());
+        poll_now(&app, order.deadline - chrono::Duration::seconds(1)).await;
+        assert_eq!(order.hold(&pool).await, Some(order.bind_hold), "{change}");
+    }
+}
+
 /// What upstream reports about the Bitcoin payment of an active request.
 fn bitcoin_payment_report(
     invoice_id: uuid::Uuid,

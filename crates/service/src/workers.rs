@@ -3658,7 +3658,8 @@ const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 /// has already passed. Both are fixed times, so a repeated report moves
 /// nothing, and an unreachable Paykit changes nothing. An auction winner's
 /// reservation follows the order's hold. An order that waits for its seller's
-/// confirmation is no longer `detected` and has its own window.
+/// confirmation is no longer `detected` and has its own window. A payment that
+/// is no longer open, or an order that doesn't hold its item, moves nothing.
 async fn hold_detected_item(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -3672,7 +3673,14 @@ async fn hold_detected_item(
     let Some(order) = fetch_order_for_update(tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
-    if order.state != "pending_payment" || order.paykit_request_state.as_deref() != Some("detected")
+    let payment_state: String = sqlx::query_scalar("SELECT state FROM payments WHERE id = $1")
+        .bind(row.payment_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if order.state != "pending_payment"
+        || order.paykit_request_state.as_deref() != Some("detected")
+        || payment_state != "awaiting_entitlement"
+        || !(order.stock_held || order.auction_aggregate_id.is_some())
     {
         return Ok(());
     }
