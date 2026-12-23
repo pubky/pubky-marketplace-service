@@ -3,10 +3,8 @@
 -- paid in USDT and for a payment Paykit names no address for.
 -- Additive and rerunnable.
 
-BEGIN;
 SET LOCAL lock_timeout = '10s';
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_address TEXT;
 ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_address_check;
 ALTER TABLE orders ADD CONSTRAINT orders_payment_address_check
     CHECK (payment_address ~ '^0x[0-9a-f]{40}$') NOT VALID;
-COMMIT;
