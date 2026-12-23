@@ -370,6 +370,7 @@ fn usdt(
         amount_matched: matched,
         paid_on_time: on_time,
         finalized,
+        not_credited: None,
     }
 }
 

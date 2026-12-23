@@ -478,7 +478,7 @@ mod future_size_tests {
                 unreachable!(),
                 unreachable!(),
                 unreachable!(),
-                false,
+                None,
                 false,
                 unreachable!(),
                 "a",
