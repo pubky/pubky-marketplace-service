@@ -1317,10 +1317,12 @@ working unchanged (Bitcoin only, its projection unchanged).
   again, or `expired` if the order has ended, and the order shows no transfer.
   Until then the transfer is neither accepted nor refunded there (409,
   `not_in_manual_review`), and a seller can't confirm an order that waits with
-  it (`confirmation_observation_mismatch`). One transaction can carry several
-  transfers: orders that show the same hash count as having one each if the
-  amounts differ, if Paykit has credited both, or if neither is credited and
-  Paykit names an address on both. In any other case only one of them counts.
+  it (`confirmation_observation_mismatch`). A transfer that Paykit only stops
+  showing during a review ends nothing: it is marked `disappeared` and the
+  seller decides. One transaction can carry several transfers: orders that show
+  the same hash count as having one each if the amounts differ, if Paykit has
+  credited both, or if neither is credited and Paykit names an address on both.
+  In any other case only one of them counts.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`

@@ -2186,6 +2186,48 @@ async fn a_late_transfer_that_waits_at_a_second_orders_seller_ends_the_review_on
     assert_unpaid(&f, &first, "awaiting_entitlement", "the first").await;
 }
 
+/// Paykit no longer shows the transfer of an order in review, which says
+/// nothing of where it went. The seller sees that and decides as before.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_review_whose_transfer_disappeared_stays_with_the_seller(pool: PgPool) {
+    for (outcome, state) in [
+        ("paid", "confirmed"),
+        ("refunded", "confirmed"),
+        ("abandoned", "expired"),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = late_transfer_in_review(&f).await;
+        let order_id = &active.order.order_id;
+        let review = ("manual_review".into(), Some("late_settlement".into()));
+        let used_elsewhere =
+            mismatched_usdt_status(&active, not_credited_leg("used_elsewhere", false));
+        let nothing = nothing_observed(active.invoice, active.deadline);
+        for (poll, status, disappeared) in [
+            (2, Some(nothing.clone()), true),
+            (3, None, false),
+            (4, Some(used_elsewhere), true),
+            (5, Some(nothing), true),
+        ] {
+            match status {
+                Some(status) => f.paykit.set_marketplace_status(active.invoice, status),
+                None => report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS)),
+            }
+            poll_now(&f.app, at(poll)).await;
+            assert_eq!(payment_and_reason(&pool, order_id).await, review);
+            let view = read_order(&f, &f.seller.token, order_id).await;
+            assert_eq!(view["payment_asset"], json!("USDT"), "poll {poll}");
+            assert_eq!(
+                view["paykit_observation"]["disappeared"],
+                json!(disappeared),
+                "poll {poll}"
+            );
+        }
+        assert_eq!(review_notices(&f).await, 1, "{outcome}");
+        resolve_review(&f, order_id, outcome).await;
+        assert_eq!(payment_and_reason(&pool, order_id).await.0, state);
+    }
+}
+
 /// The other way round: the seller gave the transfer back, or took it as the
 /// payment of the first order, and only then it is reported for a second one.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

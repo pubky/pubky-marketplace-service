@@ -4980,7 +4980,10 @@ async fn follow_payment_address(
 }
 
 /// Keeps what a USDT refund relies on current until one is recorded: whether
-/// Paykit has credited the transfer, and the address it names for a refund.
+/// Paykit still shows the transfer and has credited it, and the address it
+/// names for a refund. A transfer that Paykit no longer shows is only marked
+/// `disappeared`: that can be a reorganised block or a payment server that lost
+/// data, so the seller still decides.
 async fn refresh_unrefunded_transfer(
     tx: &mut Transaction<'_, Postgres>,
     row: &ClaimedPaykitOrder,
@@ -4989,18 +4992,20 @@ async fn refresh_unrefunded_transfer(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let own = usdt.filter(|usdt| refund_destination::is_transfer_of(order, usdt));
-    let said = match own {
-        Some(usdt) => crate::bitcoin_review::observation_json(
+    let said = match (own, usdt) {
+        (Some(usdt), _) => crate::bitcoin_review::observation_json(
             "confirmed",
             usdt.amount_matched,
             &usdt.as_observation(),
             now,
             false,
         ),
-        None => serde_json::json!({}),
+        (None, None) => serde_json::json!({ "disappeared": true }),
+        // A second transfer says nothing about the first.
+        (None, Some(_)) => serde_json::json!({}),
     };
     let stored = order.paykit_observation.as_ref();
-    let mut refreshed = ["txid", "credited"].iter().any(|key| {
+    let mut refreshed = ["txid", "credited", "disappeared"].iter().any(|key| {
         said.get(key)
             .is_some_and(|value| stored.and_then(|stored| stored.get(key)) != Some(value))
     });
