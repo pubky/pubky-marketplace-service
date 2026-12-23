@@ -1601,6 +1601,57 @@ async fn bitcoin_through_the_paykit_method_settles_as_before_and_records_its_rai
     assert_eq!(status, StatusCode::OK, "Bitcoin ships at once: {body}");
 }
 
+/// Only a Bitcoin payment of the quoted amount waits for a block with a longer
+/// hold: a USDT transfer is in one within seconds, and another amount than the
+/// quote goes to review.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn only_a_seen_bitcoin_payment_of_the_quoted_amount_extends_the_hold(pool: PgPool) {
+    let mut other_amount = bitcoin_leg(0, true);
+    other_amount["observed_sats"] = json!(quoted_sats() + 1);
+    let usdt = usdt_leg(0, true, true, false);
+    for (bitcoin, usdt, extends) in [
+        (None, Some(usdt.clone()), false),
+        (Some(other_amount), None, false),
+        (Some(bitcoin_leg(0, true)), None, true),
+        (Some(bitcoin_leg(0, true)), Some(usdt), true),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let report = status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: "detected",
+                bitcoin,
+                usdt,
+                paid_asset: None,
+            },
+        );
+        f.paykit
+            .set_marketplace_status(active.invoice, report.clone());
+        for poll in [1, 2] {
+            poll_now(&f.app, at(poll)).await;
+            let (request_state, hold, bind_hold): (String, DateTime<Utc>, DateTime<Utc>) =
+                sqlx::query_as(
+                    "SELECT paykit_request_state, hold_expires_at, paykit_prepare_expires_at \
+                     + make_interval(secs => paykit_payment_window_seconds + 60) \
+                     FROM orders WHERE id = $1",
+                )
+                .bind(uuid(&active.order.order_id))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(request_state, "detected", "{report}");
+            let expected = if extends {
+                active.deadline + Duration::hours(24)
+            } else {
+                bind_hold
+            };
+            assert_eq!(hold, expected, "poll {poll} of {report}");
+        }
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_for_the_wrong_amount_or_too_late_goes_to_review_never_paid(pool: PgPool) {
     for (matched, on_time) in [(false, true), (true, false)] {

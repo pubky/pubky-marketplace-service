@@ -4,7 +4,7 @@ Status: accepted consumer design for H1 (`pubky/paykit-server#26`).
 
 ## Invariant
 
-Marketplace must not publish an upstream Paykit payment request after inventory has been released. One bind creates one inventory deadline. Activation retries never move it later; a successful activation only shortens it to the request's own deadline.
+Marketplace must not publish an upstream Paykit payment request after inventory has been released. One bind creates one inventory deadline. Activation retries never move it later; a successful activation only shortens it to the request's own deadline. Only an on-time payment that Paykit sees and no block has included yet moves it later, to 24 hours after that deadline at most.
 
 Fork Paykit behavior is unchanged: its prepare request already carries Marketplace's hold deadline. This design applies only to `PAYKIT_SERVER_API=upstream`.
 
@@ -37,7 +37,19 @@ Once activation succeeds, Paykit's `payment_deadline` is known and immutable, an
 
 so the order is released when its request expires, not up to `prepare_expires_at - activated_at` later (about 15 minutes with the defaults, since activation normally lands seconds after the bind). The Shop's "Pay by" and the seller's "restocks" time show this hold, so they match the wallet. Auction orders keep their reservation hold.
 
-One exception keeps the original hold: an order whose payment Paykit has already seen (`paykit_request_state = 'detected'`). Bitcoin is on time by its first sighting, so a payment seen before the deadline can still confirm and pay after it. Marking the order `detected` restores its hold to `prepare_expires_at + payment_window_seconds + 60 seconds`, the original hold, recomputed from the persisted columns, so order reads show the time the sweep uses.
+## While a payment waits for a block
+
+Bitcoin is on time by its first sighting, so a payment seen before the deadline can still confirm and pay after it. Once Paykit has seen one (`paykit_request_state = 'detected'`), its latest report sets the hold:
+
+- **An on-time payment of the right amount, in no block yet:** `payment_deadline + 24 hours`. The buyer has paid and cannot make the block come, so the item is not sold to someone else meanwhile.
+- **No such payment** (it is gone, late, or of another amount): the original hold, `prepare_expires_at + payment_window_seconds + 60 seconds`, recomputed from the persisted columns. If that has passed, the next sweep releases the item. A payment that is seen again extends the hold again.
+- **No report** (Paykit is unreachable): the hold stays as it is, so the item is neither released early nor held past the 24 hours.
+
+Both are fixed times stored in `hold_expires_at`, so polls do not move the hold and order reads show the time the sweep uses. An order whose seller confirms the payment has the 24-hour seller-confirmation window instead, and a USDT transfer keeps the original hold, since it is in a block within seconds.
+
+After 24 hours without a block the order is cancelled and the item is free, like an unpaid one. The poll goes on: a block that comes later is late money, which completes the order while the item is unsold and is otherwise the seller's to refund.
+
+A buyer can reserve an item with a payment that never confirms, for example one with a very low fee. That is limited to 24 hours after the deadline for each order, and ends as soon as the payment is replaced or dropped.
 
 ## Choosing again after a refusal
 
@@ -49,7 +61,7 @@ With less than `MIN_PAYMENT_WINDOW_SECONDS` (300) left the bind is refused (`hol
 
 ## Auction orders
 
-An auction winner's hold is its reservation (`AUCTION_HOLD_SECONDS` from close), not a bind hold, and that deadline never extends. The bind therefore caps the requested window:
+An auction winner's hold is its reservation (`AUCTION_HOLD_SECONDS` from close), not a bind hold, and neither a bind nor an activation extends it. The bind therefore caps the requested window:
 
 `payment_window_seconds = min(bitcoin_payment_window_seconds, reservation expires_at - bind time - 2 × 60 seconds - ACTIVATION_SLACK_SECONDS)`
 
@@ -58,6 +70,8 @@ An auction winner's hold is its reservation (`AUCTION_HOLD_SECONDS` from close),
 It persists that window and caps the shown hold at `reservation expires_at - 60 seconds`. A winner with less than `MIN_PAYMENT_WINDOW_SECONDS` (300) left, or no active reservation, is refused the bitcoin bind (`auction_payment_window_too_short`). The activation guard requires the active reservation and `Marketplace time + persisted window + 2 × 60 seconds <= reservation expires_at`, so activation passes for the slack after the bind, and Paykit's deadline (its activation clock, at most 60 seconds ahead, plus the window) still fits inside the shown hold and never trips the activation-bounds alert. An activation that lands later is refused and the bind voided; the reservation stays active and the winner can bind again with the time left.
 
 Order reads project the activated request's deadline as `paykit_expires_at` (null until activation, and again after a voided activation is re-bound). Marketplace Shop shows it as an auction winner's "Pay by" once present, so the shown deadline equals the wallet's; before activation it shows the reservation-based `hold_expires_at`. `paykit_expires_at` never exceeds `hold_expires_at` for an auction order.
+
+While an on-time payment waits for a block, the reservation and the shown hold both end at `payment_deadline + 24 hours`; when the payment is gone, both get their own end back. A reservation that has already ended is never extended.
 
 ## Activation guard and races
 

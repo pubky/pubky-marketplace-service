@@ -3583,6 +3583,116 @@ async fn mark_paykit_detected(
     Ok(false)
 }
 
+/// How long past its request's deadline an on-time Bitcoin payment keeps its
+/// item reserved while no block has included it.
+const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
+
+/// Sets when a `detected` order's hold ends, from the latest report on its
+/// Bitcoin payment. `seen` is an on-time payment of the right amount that
+/// Paykit still sees: the buyer has done their part and only a block is
+/// missing, so the hold lasts until [`SEEN_PAYMENT_HOLD_SECONDS`] after the
+/// request's deadline. Without one (the payment is gone, late, or of another
+/// amount) the hold is the bind hold again, and the next sweep ends one that
+/// has already passed. Both are fixed times, so a repeated report moves
+/// nothing, and an unreachable Paykit changes nothing. An auction winner's
+/// reservation follows the order's hold. Orders whose seller confirms the
+/// payment have their own window.
+async fn hold_detected_item(
+    state: &AppState,
+    row: &ClaimedPaykitOrder,
+    seen: Option<&crate::payments::PaykitObservation>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    if row.paykit_api != "upstream" || waits_for_seller(row) {
+        return Ok(());
+    }
+    let mut tx = state.pool.begin().await?;
+    // Canonical lock order: payment, then order, then reservation.
+    lock_order_payment(&mut tx, row.id).await?;
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        anyhow::bail!("paykit order {} is missing", row.id);
+    };
+    if order.state != "pending_payment"
+        || order.paykit_request_state.as_deref() != Some("detected")
+        || order.paykit_invoice_id != Some(row.paykit_invoice_id)
+    {
+        return Ok(());
+    }
+    let (Some(hold), Some(deadline), Some(prepare_expires_at), Some(window_seconds)) = (
+        order.hold_expires_at,
+        order.paykit_expires_at,
+        order.paykit_prepare_expires_at,
+        order.paykit_payment_window_seconds,
+    ) else {
+        return Ok(());
+    };
+    let skew = chrono::Duration::seconds(crate::payment_methods::UPSTREAM_HOLD_CLOCK_SKEW_SECONDS);
+    let seen_hold = deadline + chrono::Duration::seconds(SEEN_PAYMENT_HOLD_SECONDS);
+    let mut bind_hold =
+        prepare_expires_at + chrono::Duration::seconds(i64::from(window_seconds)) + skew;
+    let seen = seen.is_some_and(|observation| !observed_differs_from_offer(&order, observation));
+
+    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let Some(reservation_id) =
+            crate::handlers::auction_reservation_id(&mut *tx, order.id).await?
+        else {
+            return Ok(());
+        };
+        let reservation: Option<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT created_at, expires_at FROM reservations \
+             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+               AND status = 'active' FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .bind(auction_aggregate_id)
+        .bind(&order.buyer_pubky)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // A reservation that ended is never resurrected, swept or not.
+        let check_now = now.max(state.clock.now());
+        let Some((created_at, expires_at)) = reservation.filter(|(_, end)| *end > check_now) else {
+            return Ok(());
+        };
+        let own_end =
+            created_at + chrono::Duration::seconds(crate::handlers::auction::AUCTION_HOLD_SECONDS);
+        bind_hold = bind_hold.min(own_end - skew);
+        let until = if seen {
+            expires_at.max(seen_hold)
+        } else {
+            expires_at.min(own_end)
+        };
+        if until != expires_at {
+            sqlx::query("UPDATE reservations SET expires_at = $2, updated_at = $3 WHERE id = $1")
+                .bind(reservation_id)
+                .bind(until)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let until = if seen {
+        hold.max(seen_hold)
+    } else {
+        hold.min(bind_hold)
+    };
+    if until != hold {
+        sqlx::query("UPDATE orders SET hold_expires_at = $2, updated_at = $3 WHERE id = $1")
+            .bind(row.id)
+            .bind(until)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tracing::info!(
+            order_id = %row.id,
+            seen,
+            hold_expires_at = %until,
+            "moved the hold of an order whose payment waits for a block"
+        );
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Applies one matching observation for a `shared_manual` order (§B.8.8):
 /// entry to `awaiting_seller_confirmation` with the hold extended to the
 /// 24-hour seller-confirmation window, or a status-only fact refresh once
@@ -4405,7 +4515,9 @@ async fn apply_status_outcome(
             // the seller-confirmation entry and never a payment authority
             // transition.
             if facts.late_settlement {
-                return mark_paykit_detected(&state.pool, row, now).await;
+                mark_paykit_detected(&state.pool, row, now).await?;
+                hold_detected_item(state, row, None, now).await?;
+                return Ok(false);
             }
             match facts.allocation_mode.as_str() {
                 "shared_manual" => {
@@ -4421,7 +4533,12 @@ async fn apply_status_outcome(
                     ))
                     .await
                 }
-                "exclusive" => mark_paykit_detected(&state.pool, row, now).await,
+                "exclusive" => {
+                    mark_paykit_detected(&state.pool, row, now).await?;
+                    let seen = (facts.amount_matched != Some(false)).then_some(&facts.observation);
+                    hold_detected_item(state, row, seen, now).await?;
+                    Ok(false)
+                }
                 unknown => {
                     tracing::warn!(
                         order_id = %row.id,
@@ -4441,6 +4558,10 @@ async fn apply_status_outcome(
             if waits_for_seller(row) {
                 mark_shared_manual_disappeared(&state.pool, row, now).await
             } else {
+                // The payment that marked the order `detected` is gone.
+                if row.paykit_request_state == "detected" {
+                    hold_detected_item(state, row, None, now).await?;
+                }
                 Ok(false)
             }
         }
@@ -5318,6 +5439,7 @@ const UPSTREAM_ACTIVATED_HOLD: &str = "CASE WHEN auction_aggregate_id IS NULL \
 /// held upstream order gets its bind hold back (latest prepare expiry +
 /// payment window + skew margin): Bitcoin is on time by first sighting, so a
 /// payment seen before the request's deadline may still confirm after it.
+/// [`hold_detected_item`] keeps the item longer while such a payment is seen.
 const MARK_PAYKIT_DETECTED: &str = "UPDATE orders SET paykit_request_state = 'detected', \
      hold_expires_at = CASE WHEN paykit_api = 'upstream' AND auction_aggregate_id IS NULL \
          AND state = 'pending_payment' AND stock_held \
