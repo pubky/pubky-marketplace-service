@@ -801,8 +801,8 @@ pub enum PaykitCommandError {
     StackIdentityMismatch,
     /// Any other refusal (unknown contract state): terminal, alert.
     UnexpectedRejection(String),
-    /// 5xx, transport error, timeout, or a malformed success body:
-    /// retryable under the ordinary lease.
+    /// 5xx, 408, 425, 429, transport error, timeout, or a malformed success
+    /// body: retryable under the ordinary lease.
     Unavailable,
 }
 
@@ -817,6 +817,8 @@ impl PaykitCommandError {
             (409, "activation_total_mismatch") => PaykitCommandError::ActivationTotalMismatch,
             (409, "total_mismatch") => PaykitCommandError::ActivationTotalMismatch,
             (409, "stack_identity_mismatch") => PaykitCommandError::StackIdentityMismatch,
+            // "Not now", never "not ever".
+            (408 | 425 | 429, _) => PaykitCommandError::Unavailable,
             _ if status.is_server_error() => PaykitCommandError::Unavailable,
             _ if status.is_client_error() => PaykitCommandError::UnexpectedRejection(code),
             _ => PaykitCommandError::Unavailable,
@@ -1905,6 +1907,44 @@ impl PaykitClient {
                 Ok(body)
             } else {
                 Err(PaykitCommandError::Unavailable)
+            };
+        }
+        let (status, code) = Self::error_code(response).await;
+        Err(PaykitCommandError::from_status(status, code))
+    }
+
+    /// Withdraws a request that is already out and unpaid, idempotently. The
+    /// server keeps watching its address, so money that crosses the cancel is
+    /// still reported. Once it has seen a payment it refuses with
+    /// `payment_detected`, and a request that is only prepared with
+    /// `invoice_not_activated`: that one is voided.
+    pub async fn cancel_payment_request(
+        &self,
+        creator: &str,
+        invoice_id: uuid::Uuid,
+    ) -> Result<(), PaykitCommandError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Canceled {
+            invoice_id: uuid::Uuid,
+            #[serde(rename = "canceled_at")]
+            _canceled_at: chrono::DateTime<chrono::Utc>,
+        }
+        let response = self
+            .post_signed_to(
+                PaykitApi::Upstream,
+                &self.base_url,
+                "/marketplace/payment-requests/cancel",
+                serde_json::json!({
+                    "creator": pubky_app_key(creator),
+                    "invoice_id": invoice_id,
+                }),
+            )
+            .await?;
+        if response.status().is_success() {
+            return match response.json::<Canceled>().await {
+                Ok(body) if body.invoice_id == invoice_id => Ok(()),
+                _ => Err(PaykitCommandError::Unavailable),
             };
         }
         let (status, code) = Self::error_code(response).await;

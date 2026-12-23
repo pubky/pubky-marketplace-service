@@ -9,10 +9,14 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::paykit_review::{enable_bitcoin, poll_now, status_confirmed, status_detected};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
+use common::paykit_review::{
+    enable_bitcoin, poll_now, status_confirmed, status_detected, OBSERVED_TXID,
+};
 use common::*;
 use marketplace_service::clock::Clock;
-use marketplace_service::payments::attempt_reference;
+use marketplace_service::config::{Config, PaymentConfirmation};
+use marketplace_service::payments::{attempt_reference, PaykitApi};
 use marketplace_service::workers::{drain_outbox, expire_due_payment_windows};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, PgPool};
@@ -380,6 +384,367 @@ async fn cancel_after_activation_expires_the_payment_and_keeps_tail_observation(
     assert_eq!(order_state, "cancelled");
     assert_eq!(payment_state, "manual_review");
     assert_eq!(reason.as_deref(), Some("refund_required"));
+}
+
+/// An upstream order whose request is prepared and not yet activated.
+async fn prepared_upstream_order(pool: &PgPool) -> (TestApp, FakePaykit, TestActor, String, Uuid) {
+    let config = Config {
+        payment_confirmation: PaymentConfirmation::Seller,
+        ..Config::for_tests()
+    };
+    let (app, paykit) =
+        test_app_with_paykit_api_config(pool.clone(), config, PaykitApi::Upstream).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let (order_id, invoice_id) = preparing_order(&app, &paykit, &seller, &buyer).await;
+    (app, paykit, buyer, order_id, invoice_id)
+}
+
+/// An upstream order whose request is out and unpaid.
+async fn sent_upstream_order(pool: &PgPool) -> (TestApp, FakePaykit, TestActor, String, Uuid) {
+    let (app, paykit, buyer, order_id, invoice_id) = prepared_upstream_order(pool).await;
+    drain(&app).await;
+    assert_eq!(paykit.invoice(invoice_id).expect("invoice").state, "active");
+    (app, paykit, buyer, order_id, invoice_id)
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn cancel_withdraws_a_sent_request_and_keeps_watching_it(pool: PgPool) {
+    let (app, paykit, buyer, order_id, invoice_id) = sent_upstream_order(&pool).await;
+
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+
+    let withdrawn = calls_to(&paykit, "/marketplace/payment-requests/cancel");
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(withdrawn[0].body["invoice_id"], json!(invoice_id));
+    assert_eq!(
+        paykit.invoice(invoice_id).expect("invoice").state,
+        "canceled"
+    );
+    assert_eq!(
+        facts(&pool, &order_id).await,
+        (
+            "cancelled".to_string(),
+            "expired".to_string(),
+            Some("active".to_string()),
+            Some("pending".to_string())
+        ),
+        "money that crosses the cancel is still found"
+    );
+    app.clock.advance_seconds(60);
+    drain(&app).await;
+    assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+    assert_eq!(
+        calls_to(&paykit, "/marketplace/payment-requests/cancel").len(),
+        1
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn withdrawing_is_retried_until_paykit_answers(pool: PgPool) {
+    let not_now = [
+        (503, "unavailable"),
+        (429, "rate_limited"),
+        (408, "request_timeout"),
+        (425, "too_early"),
+    ];
+    for (status, code) in not_now {
+        let (app, paykit, buyer, order_id, invoice_id) = sent_upstream_order(&pool).await;
+        let (canceled, body) = cancel(&app, &buyer, &order_id).await;
+        assert_eq!(canceled, StatusCode::OK, "cancel failed: {body}");
+        // First the void isn't answered, then the cancel that follows it.
+        paykit.fail_commands_with(status, code);
+        drain(&app).await;
+        assert_eq!(undelivered(&pool, "paykit.void").await, 1, "void {status}");
+        paykit.clear_command_failure();
+        paykit.set_cancel_failure(Some((status, code)));
+        app.clock.advance_seconds(60);
+        drain(&app).await;
+        assert_eq!(undelivered(&pool, "paykit.void").await, 1, "{status}");
+
+        paykit.set_cancel_failure(None);
+        app.clock.advance_seconds(60);
+        drain(&app).await;
+        assert_eq!(undelivered(&pool, "paykit.void").await, 0, "{status}");
+        assert_eq!(
+            paykit.invoice(invoice_id).expect("invoice").state,
+            "canceled",
+            "{status}"
+        );
+    }
+
+    let (app, paykit, buyer, order_id, _) = sent_upstream_order(&pool).await;
+    paykit.set_cancel_failure(Some((503, "unavailable")));
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+    assert_eq!(undelivered(&pool, "paykit.void").await, 1);
+
+    // Picking the same method again answers with the canceled order and
+    // starts no second request.
+    let (status, body) = send(
+        app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{order_id}/payment-method"),
+        Some(&buyer.token),
+        &json!({ "method": "bitcoin" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["order"]["state"], json!("cancelled"));
+    assert_eq!(calls_to(&paykit, "/prepare").len(), 1);
+
+    // Paykit has seen a payment meanwhile: nothing is left to withdraw, and
+    // the status poll still watches the request.
+    paykit.set_cancel_failure(Some((409, "payment_detected")));
+    app.clock.advance_seconds(60);
+    drain(&app).await;
+    assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+    assert_eq!(facts(&pool, &order_id).await.3.as_deref(), Some("pending"));
+}
+
+/// The buyer pays, then cancels before anyone has seen the payment. It
+/// arrives in a block afterwards and waits for the seller, with the order
+/// still canceled and its unit back in stock.
+async fn payment_on_its_way_at_the_cancel(
+    pool: PgPool,
+    refusal: Option<(u16, &str)>,
+    request_state: &str,
+) {
+    let (app, paykit, buyer, order_id, invoice_id) = sent_upstream_order(&pool).await;
+    paykit.set_cancel_failure(refusal);
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+    assert_eq!(
+        calls_to(&paykit, "/marketplace/payment-requests/cancel").len(),
+        1
+    );
+    assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+    the_payment_waits_for_the_seller(&app, &paykit, &order_id, invoice_id, request_state).await;
+}
+
+/// The deadline the service has for the order's request.
+async fn stored_deadline(pool: &PgPool, order_id: &str) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT paykit_expires_at FROM orders WHERE id = $1")
+        .bind(order_uuid(order_id))
+        .fetch_one(pool)
+        .await
+        .expect("order row exists")
+}
+
+/// Paykit's own deadline for the request.
+fn deadline_at_paykit(paykit: &FakePaykit, invoice_id: Uuid) -> DateTime<Utc> {
+    let invoice = paykit.invoice(invoice_id).expect("invoice");
+    invoice.expires_at.parse().expect("a deadline")
+}
+
+/// Polls the canceled order twice: Paykit has seen nothing yet, then the
+/// payment is in a block.
+async fn the_payment_waits_for_the_seller(
+    app: &TestApp,
+    paykit: &FakePaykit,
+    order_id: &str,
+    invoice_id: Uuid,
+    request_state: &str,
+) {
+    let pool = &app.pool;
+    let (total_sats, seller): (i64, String) =
+        sqlx::query_as("SELECT paykit_total_sats, seller_pubky FROM orders WHERE id = $1")
+            .bind(order_uuid(order_id))
+            .fetch_one(pool)
+            .await
+            .expect("order row exists");
+    let deadline = deadline_at_paykit(paykit, invoice_id);
+    let now = app.clock.now();
+    let mut answer = json!({
+        "invoice_id": invoice_id,
+        "state": "active",
+        "proposal_delivery_state": "delivered",
+        "request_state": request_state,
+        "payment_state": "undetected",
+        "activated_at": now.to_rfc3339(),
+        "payment_deadline": deadline.to_rfc3339(),
+        "bitcoin": null,
+        "outcome": null,
+        "resolved_at": null,
+    });
+    paykit.set_marketplace_status(invoice_id, answer.clone());
+    assert_eq!(poll_now(app, now + Duration::seconds(60)).await, 0);
+    assert_eq!(
+        stored_deadline(pool, order_id).await,
+        Some(deadline.trunc_subsecs(6))
+    );
+
+    answer["payment_state"] = json!("confirmed");
+    answer["bitcoin"] = json!({
+        "txid": OBSERVED_TXID,
+        "observed_sats": total_sats,
+        "confirmations": 1,
+        "amount_matched": true,
+        "paid_on_time": true,
+    });
+    paykit.set_marketplace_status(invoice_id, answer);
+    assert_eq!(poll_now(app, now + Duration::seconds(120)).await, 1);
+    let (order_state, payment_state, ..) = facts(pool, order_id).await;
+    assert_eq!(
+        (order_state.as_str(), payment_state.as_str()),
+        ("cancelled", "manual_review")
+    );
+    let (reason,): (Option<String>,) =
+        sqlx::query_as("SELECT review_reason FROM payments WHERE order_id = $1")
+            .bind(order_uuid(order_id))
+            .fetch_one(pool)
+            .await
+            .expect("payment row exists");
+    assert_eq!(reason.as_deref(), Some("late_settlement"));
+    assert_eq!(listing_available(pool, &seller).await, 1);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_that_follows_the_withdrawal_waits_for_the_seller(pool: PgPool) {
+    payment_on_its_way_at_the_cancel(pool, None, "canceled").await;
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_paykit_saw_before_the_withdrawal_waits_for_the_seller(pool: PgPool) {
+    payment_on_its_way_at_the_cancel(pool, Some((409, "payment_detected")), "accepted").await;
+}
+
+/// The activation never reached Paykit: the void ends the request, also when
+/// Paykit first takes it for active, and no activation follows.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn cancel_voids_a_request_that_was_never_activated(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    for taken_for_active in [false, true] {
+        let seller = new_actor(&app).await;
+        let buyer = new_actor(&app).await;
+        let (order_id, invoice_id) = preparing_order(&app, &paykit, &seller, &buyer).await;
+        let (status, body) = cancel(&app, &buyer, &order_id).await;
+        assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+
+        if taken_for_active {
+            paykit.set_invoice_state(invoice_id, "active");
+            paykit.set_cancel_failure(Some((409, "invoice_not_activated")));
+            drain(&app).await;
+            assert_eq!(undelivered(&pool, "paykit.void").await, 1);
+            paykit.set_invoice_state(invoice_id, "prepared");
+            app.clock.advance_seconds(60);
+        }
+        drain(&app).await;
+        assert_eq!(paykit.invoice(invoice_id).expect("invoice").state, "voided");
+        assert_eq!(undelivered(&pool, "paykit.void").await, 0);
+
+        // A stale copy of the activate row is refused.
+        sqlx::query(
+            "UPDATE outbox SET delivered_at = NULL, lease_until = NULL \
+             WHERE kind = 'paykit.activate'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark reset");
+        drain(&app).await;
+        assert!(calls_to(&paykit, "/activate").is_empty());
+        assert_eq!(
+            facts(&pool, &order_id).await,
+            (
+                "cancelled".to_string(),
+                "expired".to_string(),
+                Some("voided".to_string()),
+                None
+            )
+        );
+    }
+}
+
+/// The activation reached Paykit, but its answer never came back: the order
+/// doesn't know the payment deadline when the buyer cancels it.
+async fn cancel_after_a_lost_activation(
+    pool: &PgPool,
+    refusal: Option<(u16, &str)>,
+) -> (TestApp, FakePaykit, String, Uuid) {
+    let (app, paykit, buyer, order_id, invoice_id) = prepared_upstream_order(pool).await;
+    paykit.set_invoice_state(invoice_id, "active");
+    paykit.set_cancel_failure(refusal);
+    let (status, body) = cancel(&app, &buyer, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+    drain(&app).await;
+    assert_eq!(
+        calls_to(&paykit, "/marketplace/payment-requests/cancel").len(),
+        1
+    );
+    let (order_state, _, activation, request) = facts(pool, &order_id).await;
+    assert_eq!(order_state, "cancelled");
+    assert_eq!(activation.as_deref(), Some("active"));
+    assert_eq!(request.as_deref(), Some("pending"));
+    assert_eq!(stored_deadline(pool, &order_id).await, None);
+    (app, paykit, order_id, invoice_id)
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn cancel_withdraws_a_request_whose_activation_won_the_race(pool: PgPool) {
+    let (app, paykit, order_id, invoice_id) = cancel_after_a_lost_activation(&pool, None).await;
+    assert_eq!(
+        paykit.invoice(invoice_id).expect("invoice").state,
+        "canceled"
+    );
+    the_payment_waits_for_the_seller(&app, &paykit, &order_id, invoice_id, "canceled").await;
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_seen_before_the_lost_activation_was_withdrawn_is_found(pool: PgPool) {
+    let refusal = Some((409, "payment_detected"));
+    let (app, paykit, order_id, invoice_id) = cancel_after_a_lost_activation(&pool, refusal).await;
+    the_payment_waits_for_the_seller(&app, &paykit, &order_id, invoice_id, "accepted").await;
+}
+
+/// Paykit loses the request before any poll has read its deadline: the
+/// latest one it can have had decides when the seller is asked.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_request_lost_before_its_deadline_was_read_goes_to_review(pool: PgPool) {
+    let (app, _paykit, order_id, _) = cancel_after_a_lost_activation(&pool, None).await;
+    let latest: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT paykit_prepare_expires_at + make_interval(secs => paykit_payment_window_seconds) \
+         FROM orders WHERE id = $1",
+    )
+    .bind(order_uuid(&order_id))
+    .fetch_one(&pool)
+    .await
+    .expect("the request's bounds");
+    // The double has no status for the invoice: paykit-server's own 404.
+    assert_eq!(poll_now(&app, latest - Duration::minutes(1)).await, 0);
+    assert_eq!(facts(&pool, &order_id).await.1, "expired");
+    assert_eq!(poll_now(&app, latest + Duration::minutes(1)).await, 1);
+    assert_eq!(facts(&pool, &order_id).await.1, "manual_review");
+}
+
+/// The answer to the activation arrives after the cancel: its deadline is
+/// kept, and no poll has to find it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_activation_answered_after_the_cancel_keeps_its_deadline(pool: PgPool) {
+    let (app, paykit, buyer, order_id, invoice_id) = prepared_upstream_order(&pool).await;
+    let gate = paykit.gate_activate(invoice_id, true);
+    let activation = drain(&app);
+    let meanwhile = async {
+        gate.entered.notified().await;
+        let (status, body) = cancel(&app, &buyer, &order_id).await;
+        assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+        assert_eq!(facts(&pool, &order_id).await.2.as_deref(), Some("voided"));
+        gate.release.notify_one();
+    };
+    tokio::join!(activation, meanwhile);
+    assert_eq!(facts(&pool, &order_id).await.3.as_deref(), Some("pending"));
+    assert_eq!(
+        stored_deadline(&pool, &order_id).await,
+        Some(deadline_at_paykit(&paykit, invoice_id).trunc_subsecs(6))
+    );
+    drain(&app).await;
+    assert_eq!(
+        paykit.invoice(invoice_id).expect("invoice").state,
+        "canceled"
+    );
 }
 
 // Rows 5 and 6 — money observed on the request: the buyer can no longer

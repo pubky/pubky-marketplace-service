@@ -2684,6 +2684,10 @@ struct FakePaykitState {
     /// Error (status, code) returned for EVERY activate/void call, when
     /// forced (the "paykit is down" knob, ahead of any script).
     command_failure: Option<(u16, String)>,
+    /// The answer to every cancel of a sent request, when set.
+    cancel_failure: Option<(u16, String)>,
+    /// The body of a `200` to every cancel, when set.
+    cancel_answer: Option<Value>,
     create_shape: FakePaykitCreateShape,
     /// Upstream preparation lifetime returned by the fake producer.
     upstream_prepare_ttl_seconds: i64,
@@ -2921,6 +2925,17 @@ impl FakePaykit {
 
     pub fn clear_command_failure(&self) {
         self.state.lock().expect("fake paykit lock").command_failure = None;
+    }
+
+    /// Makes every cancel of a sent request answer this error, or accepts it.
+    pub fn set_cancel_failure(&self, failure: Option<(u16, &str)>) {
+        self.state.lock().expect("fake paykit lock").cancel_failure =
+            failure.map(|(status, code)| (status, code.to_string()));
+    }
+
+    /// Makes every cancel answer `200` with this body.
+    pub fn answer_cancels_with(&self, body: Value) {
+        self.state.lock().expect("fake paykit lock").cancel_answer = Some(body);
     }
 
     pub fn set_create_shape(&self, shape: FakePaykitCreateShape) {
@@ -3803,6 +3818,10 @@ async fn serve_upstream_command(
         )
             .into_response();
     }
+    if let (Some(answer), "cancel") = (&guard.cancel_answer, command) {
+        return (StatusCode::OK, axum::Json(answer.clone())).into_response();
+    }
+    let cancel_failure = guard.cancel_failure.clone();
     let Some(invoice) = guard.invoices.get_mut(&invoice_id) else {
         return paykit_error(StatusCode::NOT_FOUND, "not_found");
     };
@@ -3850,8 +3869,29 @@ async fn serve_upstream_command(
             )
                 .into_response()
         }
+        "cancel" => {
+            if let Some((status, code)) = cancel_failure {
+                return paykit_error(
+                    StatusCode::from_u16(status).expect("valid fake status"),
+                    &code,
+                );
+            }
+            match invoice.state.as_str() {
+                "active" | "canceled" => invoice.state = "canceled".into(),
+                "prepared" => return paykit_error(StatusCode::CONFLICT, "invoice_not_activated"),
+                _ => return paykit_error(StatusCode::CONFLICT, "lifecycle_terminal"),
+            }
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "invoice_id": invoice_id,
+                    "canceled_at": chrono::Utc::now().to_rfc3339(),
+                })),
+            )
+                .into_response()
+        }
         "void" => {
-            if invoice.state == "active" {
+            if matches!(invoice.state.as_str(), "active" | "canceled") {
                 return paykit_error(StatusCode::CONFLICT, "invoice_active");
             }
             invoice.state = "voided".into();
@@ -3873,7 +3913,28 @@ async fn serve_upstream_activate(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    serve_upstream_command(state, "activate", headers, body).await
+    let gate = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|parsed| parsed["invoice_id"].as_str()?.parse::<uuid::Uuid>().ok())
+        .and_then(|invoice_id| {
+            let mut guard = state.lock().expect("fake paykit lock");
+            guard.activate_gates.remove(&invoice_id)
+        });
+    let Some(gate) = gate else {
+        return serve_upstream_command(state, "activate", headers, body).await;
+    };
+    let hold = async {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    };
+    if gate.commit_first {
+        let response = serve_upstream_command(state, "activate", headers, body).await;
+        hold.await;
+        response
+    } else {
+        hold.await;
+        serve_upstream_command(state, "activate", headers, body).await
+    }
 }
 
 async fn serve_upstream_void(
@@ -3882,6 +3943,14 @@ async fn serve_upstream_void(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     serve_upstream_command(state, "void", headers, body).await
+}
+
+async fn serve_upstream_cancel(
+    axum::extract::State(state): axum::extract::State<Arc<Mutex<FakePaykitState>>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    serve_upstream_command(state, "cancel", headers, body).await
 }
 
 async fn serve_upstream_resolve(
@@ -4336,6 +4405,8 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
         create_error: None,
         create_error_status: 409,
         command_failure: None,
+        cancel_failure: None,
+        cancel_answer: None,
         create_shape: FakePaykitCreateShape::Full,
         upstream_prepare_ttl_seconds: 15 * 60,
         nonce_sats: 437,
@@ -4412,6 +4483,10 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
         .route(
             "/marketplace/payment-requests/void",
             axum::routing::post(serve_upstream_void),
+        )
+        .route(
+            "/marketplace/payment-requests/cancel",
+            axum::routing::post(serve_upstream_cancel),
         )
         .route(
             "/marketplace/payment-requests/resolve",
