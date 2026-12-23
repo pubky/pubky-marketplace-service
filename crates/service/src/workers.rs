@@ -5036,38 +5036,51 @@ async fn refresh_unrefunded_transfer(
 ///
 /// Bitcoin that came beside the transfer counts from the next poll as if it had
 /// come alone. It stays an operator's if one has it already, and becomes one's
-/// if the seller has closed the review, since no order is resolved twice.
+/// if the seller has closed the review, since no order is resolved twice. Only
+/// a poll finds it, so a closed review doesn't end while Bitcoin can still
+/// come. Returns whether the review ended.
 async fn end_review_without_payment(
     tx: &mut Transaction<'_, Postgres>,
+    row: &ClaimedPaykitOrder,
     payment: &PaymentRow,
     order: &crate::model::OrderRow,
-    bitcoin: Option<&crate::payments::PaykitObservation>,
+    bitcoin: Option<&PaykitStatusOutcome>,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let with_operator: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM paykit_superseded_attempts \
-         WHERE order_id = $1 AND invoice_id = $2)",
+         WHERE order_id = $1 AND invoice_id = $2 AND state <> 'watching')",
     )
     .bind(order.id)
     .bind(order.paykit_invoice_id)
     .fetch_one(&mut **tx)
     .await?;
-    let bitcoin_is_handled = with_operator || payment.state != "manual_review";
-    let request_state = match bitcoin {
-        _ if bitcoin_is_handled => "confirmed",
-        Some(_) => "detected",
-        None => "pending",
+    let closed = payment.state != "manual_review";
+    let money = bitcoin.and_then(bitcoin_money);
+    let waits_for_block = matches!(bitcoin, Some(PaykitStatusOutcome::Detected { .. }));
+    let can_come = waits_for_block || now < row.latest_deadline + chrono::Duration::hours(24);
+    if closed && !with_operator && money.is_none() && can_come {
+        return Ok(false);
+    }
+    let request_state = if closed || with_operator {
+        "confirmed"
+    } else if waits_for_block || money.is_some() {
+        "detected"
+    } else {
+        "pending"
     };
     let order_revision: i64 = sqlx::query_scalar(
         "UPDATE orders SET payment_asset = NULL, payment_network = NULL, \
          payment_amount_minor = NULL, payment_exponent = NULL, payment_quote_basis = NULL, \
          payment_address = NULL, payment_finality = NULL, payment_finality_at = NULL, \
-         paykit_observation = NULL, paykit_second_rail_at = NULL, paykit_request_state = $2, \
+         paykit_observation = NULL, paykit_request_state = $2, \
+         paykit_second_rail_at = CASE WHEN $4 THEN paykit_second_rail_at END, \
          revision = revision + 1, updated_at = $3 WHERE id = $1 RETURNING revision",
     )
     .bind(order.id)
     .bind(request_state)
     .bind(now)
+    .bind(with_operator)
     .fetch_one(&mut **tx)
     .await?;
     // The amount goes back to what the bind asked for: satoshis if the request
@@ -5118,14 +5131,16 @@ async fn end_review_without_payment(
         )
         .await?;
     }
-    if let Some(observation) = bitcoin.filter(|_| bitcoin_is_handled) {
-        flag_second_rail(tx, order, observation, now).await?;
+    if let Some(observation) = money.filter(|_| closed && !with_operator) {
+        let mut unpaid = order.clone();
+        unpaid.payment_asset = None;
+        flag_second_rail(tx, &unpaid, observation, now).await?;
     }
     tracing::info!(
         order_id = %order.id,
         "ended the review of a USDT transfer that counts for another order"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Applies one status to an order bound through `paykit` whose payment is
@@ -5189,9 +5204,10 @@ async fn apply_settled_status(
         tx.rollback().await?;
         return Ok(false);
     }
-    if unrefunded && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await? {
-        let bitcoin = bitcoin.and_then(bitcoin_money);
-        end_review_without_payment(&mut tx, &payment, &order, bitcoin, now).await?;
+    if unrefunded
+        && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await?
+        && end_review_without_payment(&mut tx, row, &payment, &order, bitcoin, now).await?
+    {
         tx.commit().await?;
         return Ok(true);
     }
