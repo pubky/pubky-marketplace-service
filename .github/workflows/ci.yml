@@ -13,9 +13,10 @@ on:
     branches:
       - 'release/**'
       - main
+      - feat/paykit-v02
       - master
   pull_request:
-    branches: [main]
+    branches: [main, feat/paykit-v02]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

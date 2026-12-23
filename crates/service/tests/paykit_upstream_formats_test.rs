@@ -169,6 +169,7 @@ async fn fork_status_v2_bodies_parse_unchanged() {
                         ..PaykitObservation::default()
                     },
                     amount_matched: Some(true),
+                    unanswered: false,
                 },
             },
             Some(PaykitDeliveryState::Delivered),
@@ -193,6 +194,7 @@ async fn fork_status_v2_bodies_parse_unchanged() {
                     ..PaykitObservation::default()
                 },
                 amount_matched: Some(true),
+                unanswered: false,
             },
         }
     );
