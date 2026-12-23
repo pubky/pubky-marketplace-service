@@ -290,15 +290,10 @@ pub struct PaykitStatusFacts {
     /// `detected` one has nowhere else to put it. `None` reads as matched, as
     /// every report did before this field existed.
     pub amount_matched: Option<bool>,
-}
-
-impl PaykitStatusFacts {
-    /// Whether the observed payment is in a block.
-    pub fn has_confirmation(&self) -> bool {
-        self.observation
-            .confirmations
-            .is_some_and(|confirmations| confirmations > 0)
-    }
+    /// The buyer hasn't accepted the request, as when they pay it from another
+    /// wallet. paykit-server accepts it itself once a payment on time is in a
+    /// block. A seller who confirms payments is asked only then.
+    pub unanswered: bool,
 }
 
 /// Whether the payment request reached the buyer's wallet, normalized from
@@ -421,10 +416,8 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money observed before request acceptance reaches status, as
-    /// when the buyer pays from another wallet: paykit-server accepts the
-    /// request itself once a payment on time is in a block.
-    /// This is not payment authority; the worker polls on.
+    /// Matching money in a block before request acceptance reaches status.
+    /// This is not payment authority; worker polls until existing deadline.
     AcceptancePending {
         facts: PaykitStatusFacts,
     },
@@ -2281,8 +2274,9 @@ impl PaykitClient {
                         ..PaykitObservation::default()
                     },
                     amount_matched: Some(bitcoin.amount_matched),
+                    unanswered,
                 };
-                if bitcoin.amount_matched && unanswered && (in_block || !facts.late_settlement) {
+                if in_block && bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }
                 } else if in_block
                     && bitcoin.amount_matched
@@ -2528,6 +2522,7 @@ impl PaykitClient {
                 ..PaykitObservation::default()
             },
             amount_matched: Some(body.amount_matched),
+            unanswered: false,
         };
         let outcome = match body.status.as_deref() {
             Some("undetected") => PaykitStatusOutcome::Undetected,

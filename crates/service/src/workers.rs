@@ -4279,7 +4279,8 @@ async fn apply_upstream_manual_review(
 /// it takes the same route as for any other seller (durable manual review with
 /// the amount-mismatch reason), and an unmatched `detected` sighting stays a
 /// display-only detection. The seller is never shown a short payment as
-/// "waiting for your confirmation".
+/// "waiting for your confirmation". A sighting whose request the buyer hasn't
+/// accepted stays one too: it reaches the seller with its block.
 fn with_seller_confirmation(
     outcome: PaykitStatusOutcome,
     row: &ClaimedPaykitOrder,
@@ -4307,7 +4308,7 @@ fn with_seller_confirmation(
             }
         }
         PaykitStatusOutcome::Detected { facts } => PaykitStatusOutcome::Detected {
-            facts: if facts.amount_matched == Some(false) {
+            facts: if facts.amount_matched == Some(false) || facts.unanswered {
                 facts
             } else {
                 shared(facts)
@@ -4479,13 +4480,6 @@ async fn apply_status_outcome(
             }
         }
         PaykitStatusOutcome::AcceptancePending { facts } => {
-            // The buyer paid on time and only a block is missing: the order
-            // waits for it like one whose request was accepted.
-            if !facts.late_settlement && !facts.has_confirmation() {
-                mark_paykit_detected(&state.pool, row, now).await?;
-                hold_detected_item(state, row, Some(&facts.observation), now).await?;
-                return Ok(false);
-            }
             if row
                 .paykit_expires_at
                 .or(facts.payment_deadline)
