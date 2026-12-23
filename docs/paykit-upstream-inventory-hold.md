@@ -45,6 +45,8 @@ Bitcoin is on time by its first sighting, so a payment seen before the deadline 
 - **No such payment** (it is gone, late, or of another amount): the original hold, `prepare_expires_at + payment_window_seconds + 60 seconds`, recomputed from the persisted columns. If that has passed, the next sweep releases the item. A payment that is seen again extends the hold again.
 - **No report** (Paykit is unreachable): the hold stays as it is, so the item is neither released early nor held past the 24 hours.
 
+A payment in no block yet is only seen, whatever the state of its request and however late it is. It never pays or closes an order, never sends one to review, and never counts as money on a second rail. A payment that the buyer's wallet replaced after the deadline is late: it keeps only the original hold, and once a block has it, it is late money.
+
 Both are fixed times stored in `hold_expires_at`, so polls do not move the hold and order reads show the time the sweep uses. An order whose seller confirms the payment has the 24-hour seller-confirmation window instead, and a USDT transfer keeps the original hold, since it is in a block within seconds.
 
 After 24 hours without a block the order is cancelled and the item is free, like an unpaid one. The poll goes on: a block that comes later is late money, which completes the order while the item is unsold and is otherwise the seller's to refund.
