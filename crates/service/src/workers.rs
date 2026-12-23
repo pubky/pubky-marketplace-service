@@ -3595,15 +3595,15 @@ const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 /// amount) the hold is the bind hold again, and the next sweep ends one that
 /// has already passed. Both are fixed times, so a repeated report moves
 /// nothing, and an unreachable Paykit changes nothing. An auction winner's
-/// reservation follows the order's hold. Orders whose seller confirms the
-/// payment have their own window.
+/// reservation follows the order's hold. An order that waits for its seller's
+/// confirmation is no longer `detected` and has its own window.
 async fn hold_detected_item(
     state: &AppState,
     row: &ClaimedPaykitOrder,
     seen: Option<&crate::payments::PaykitObservation>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    if row.paykit_api != "upstream" || waits_for_seller(row) {
+    if row.paykit_api != "upstream" {
         return Ok(());
     }
     let mut tx = state.pool.begin().await?;
@@ -4479,6 +4479,13 @@ async fn apply_status_outcome(
             }
         }
         PaykitStatusOutcome::AcceptancePending { facts } => {
+            // The buyer paid on time and only a block is missing: the order
+            // waits for it like one whose request was accepted.
+            if !facts.late_settlement && !facts.has_confirmation() {
+                mark_paykit_detected(&state.pool, row, now).await?;
+                hold_detected_item(state, row, Some(&facts.observation), now).await?;
+                return Ok(false);
+            }
             if row
                 .paykit_expires_at
                 .or(facts.payment_deadline)
@@ -4555,13 +4562,13 @@ async fn apply_status_outcome(
         PaykitStatusOutcome::Undetected
         | PaykitStatusOutcome::ActiveUndetected { .. }
         | PaykitStatusOutcome::Refused { .. } => {
+            // The payment that marked the order `detected` is gone.
+            if row.paykit_request_state == "detected" {
+                hold_detected_item(state, row, None, now).await?;
+            }
             if waits_for_seller(row) {
                 mark_shared_manual_disappeared(&state.pool, row, now).await
             } else {
-                // The payment that marked the order `detected` is gone.
-                if row.paykit_request_state == "detected" {
-                    hold_detected_item(state, row, None, now).await?;
-                }
                 Ok(false)
             }
         }

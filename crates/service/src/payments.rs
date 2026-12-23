@@ -292,6 +292,15 @@ pub struct PaykitStatusFacts {
     pub amount_matched: Option<bool>,
 }
 
+impl PaykitStatusFacts {
+    /// Whether the observed payment is in a block.
+    pub fn has_confirmation(&self) -> bool {
+        self.observation
+            .confirmations
+            .is_some_and(|confirmations| confirmations > 0)
+    }
+}
+
 /// Whether the payment request reached the buyer's wallet, normalized from
 /// paykit-server's `paykit_delivery_state`. `cancelled` and
 /// `contract_error` are not delivery facts about a live request and map to
@@ -410,8 +419,10 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money observed before request acceptance reaches status.
-    /// This is not payment authority; worker polls until existing deadline.
+    /// Matching money observed before request acceptance reaches status, as
+    /// when the buyer pays from another wallet: paykit-server accepts the
+    /// request itself once a payment on time is in a block.
+    /// This is not payment authority; the worker polls on.
     AcceptancePending {
         facts: PaykitStatusFacts,
     },
@@ -2238,6 +2249,13 @@ impl PaykitClient {
                 };
             }
             Some(bitcoin) => {
+                // The buyer hasn't answered the request, or no longer can.
+                // That doesn't make a payment on time late.
+                let unanswered = match body.request_state.as_deref() {
+                    None | Some("proposed") => true,
+                    Some("proposal_expired") => bitcoin.paid_on_time,
+                    _ => false,
+                };
                 // With a USDT leg in the status the payment state can speak
                 // for either rail, so a Bitcoin leg confirms only on its own
                 // confirmations.
@@ -2250,7 +2268,7 @@ impl PaykitClient {
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
                     late_settlement: !bitcoin.paid_on_time
-                        || !safe_request
+                        || !(safe_request || unanswered)
                         || payment_state == Some("expired"),
                     payment_deadline: body.payment_deadline,
                     observation: PaykitObservation {
@@ -2261,9 +2279,7 @@ impl PaykitClient {
                     },
                     amount_matched: Some(bitcoin.amount_matched),
                 };
-                if bitcoin.amount_matched
-                    && matches!(body.request_state.as_deref(), None | Some("proposed"))
-                {
+                if bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }
                 } else if bitcoin.amount_matched
                     && (!safe_request || payment_state == Some("expired"))
