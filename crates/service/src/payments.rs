@@ -262,6 +262,10 @@ pub struct PaykitObservation {
     /// The USDT0 amount observed, in millionths (USDT legs only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_units: Option<u64>,
+    /// Whether Paykit credited the transfer to the request (USDT legs only).
+    /// A matching amount alone doesn't say so: a late transfer can have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credited: Option<bool>,
 }
 
 /// The validated per-poll facts: the creator's CURRENT allocation mode —
@@ -368,6 +372,15 @@ impl PaykitUsdtObservation {
         self.included() && self.amount_matched && self.paid_on_time
     }
 
+    /// Reads the transfer as paykit-server reports one that it credited to
+    /// something else: it doesn't pay the order and names no refund address.
+    pub fn mark_used_elsewhere(&mut self) {
+        self.payment_address = None;
+        self.amount_matched = false;
+        self.paid_on_time = false;
+        self.not_credited = Some(BitcoinReviewNotice::UsedElsewhere);
+    }
+
     /// The observation as the shared observation facts carry it.
     pub fn as_observation(&self) -> PaykitObservation {
         PaykitObservation {
@@ -376,6 +389,7 @@ impl PaykitUsdtObservation {
             confirmations: Some(self.confirmations),
             asset: Some(AcceptedAsset::Usdt),
             observed_units: self.observed_units,
+            credited: Some(self.paid()),
         }
     }
 }
@@ -2358,7 +2372,7 @@ impl PaykitClient {
                     Some(value) => Some(wire_units(value).ok_or(())?),
                 };
                 Ok(PaykitUsdtObservation {
-                    tx_hash: usdt.tx_hash.clone(),
+                    tx_hash: usdt.tx_hash.to_ascii_lowercase(),
                     // The address only helps a refund, so one that can't be
                     // read never holds up the payment.
                     payment_address: usdt
