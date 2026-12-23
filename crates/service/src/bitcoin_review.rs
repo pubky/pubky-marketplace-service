@@ -540,15 +540,15 @@ async fn replay_confirmation(
 }
 
 /// What a seller confirmation recorded.
-pub(crate) struct ConfirmedPayment {
-    pub order: OrderRow,
-    pub txid: Option<String>,
-    pub amount_sats: Option<i64>,
-    pub confirmed_at: DateTime<Utc>,
+struct ConfirmedPayment {
+    order: OrderRow,
+    txid: Option<String>,
+    amount_sats: Option<i64>,
+    confirmed_at: DateTime<Utc>,
 }
 
 /// Why a seller confirmation changed nothing.
-pub(crate) enum SellerConfirmFailure {
+enum SellerConfirmFailure {
     /// The order is not inside `awaiting_seller_confirmation` (never was, or
     /// the reaper or another confirmation won).
     NotAwaiting,
@@ -564,7 +564,7 @@ impl SellerConfirmFailure {
         Self::Internal(context.to_string(), error.to_string())
     }
 
-    pub(crate) fn into_response(self) -> Response {
+    fn into_response(self) -> Response {
         match self {
             Self::NotAwaiting => review_error(
                 ErrorCode::InvalidState,
@@ -592,7 +592,7 @@ impl SellerConfirmFailure {
 /// record and the pinned `paykit.resolve` outbox row. On `Err` the caller
 /// rolls back. No network call happens here.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn confirm_awaiting_payment(
+async fn confirm_awaiting_payment(
     tx: &mut Transaction<'_, Postgres>,
     seller_pubky: &str,
     order_id: Uuid,
