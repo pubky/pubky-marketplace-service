@@ -815,7 +815,8 @@ reports it as `payment_confirmation`. An order whose payment started before
 
 **`seller` (the default).** The service still presents the payment request
 and watches for the money, but what it sees is a hint for the seller. Only the
-seller's attestation pays the order:
+seller's attestation pays the order. A Paykit Receipt doesn't, since
+paykit-server issues it itself once the order is paid:
 
 - **Bitcoin (Paykit, upstream):** every order takes the seller-confirmation
   flow below, whatever the shop record says.

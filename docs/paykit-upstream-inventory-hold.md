@@ -55,7 +55,7 @@ A buyer can reserve an item with a payment that never confirms, for example one 
 
 ## Choosing again after a refusal
 
-A sent request that is rejected or canceled before anything was paid gives the buyer the payment choice back. The order keeps its item until the end of the hold it has, and that deadline never moves later: a new payment, on any rail, gets only the time that is left. For another Paykit request the bind caps the window, with the activation slack described below:
+A sent request that is rejected or canceled can no longer be paid in the buyer's wallet, so if nothing was paid before, the buyer gets the payment choice back. The order keeps its item until the end of the hold it has, and that deadline never moves later: a new payment, on any rail, gets only the time that is left. For another Paykit request the bind caps the window, with the activation slack described below:
 
 `payment_window_seconds = min(bitcoin_payment_window_seconds, hold_expires_at - bind time - 60 seconds - ACTIVATION_SLACK_SECONDS)`
 
