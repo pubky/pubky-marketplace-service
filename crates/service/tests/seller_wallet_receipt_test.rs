@@ -507,6 +507,7 @@ fn usdt_report(bitcoin: PaykitStatusOutcome) -> PaykitStatusOutcome {
     PaykitStatusOutcome::UsdtObserved {
         usdt: PaykitUsdtObservation {
             tx_hash: format!("0x{}", "ab".repeat(32)),
+            payment_address: None,
             observed_units: Some(12_500_000),
             confirmations: 3,
             amount_matched: true,

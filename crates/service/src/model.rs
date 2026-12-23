@@ -844,6 +844,8 @@ pub struct OrderRow {
     /// it last changed; NULL for every order not paid in USDT.
     pub payment_finality: Option<String>,
     pub payment_finality_at: Option<DateTime<Utc>>,
+    /// The Arbitrum address a USDT payment came from, when Paykit names it.
+    pub payment_address: Option<String>,
     /// When money was first seen on the rail that did not pay the order.
     /// Never serialized.
     pub paykit_second_rail_at: Option<DateTime<Utc>>,
@@ -1084,6 +1086,7 @@ impl OrderRow {
             usd_conversion_cents: None,
             payment_finality: None,
             payment_finality_at: None,
+            payment_address: None,
             paykit_second_rail_at: None,
             payment_confirmation: None,
             gateway_payment_seen_at: None,
@@ -1429,6 +1432,9 @@ impl OrderRow {
         // Only a USDT payment has finality (S3).
         if let Some(finality) = &self.payment_finality {
             view["payment_finality"] = json!(finality);
+        }
+        if let Some(address) = &self.payment_address {
+            view["payment_address"] = json!(address);
         }
         if let Some(conversion) = self.usd_conversion_view() {
             view["fx_conversion"] = conversion;

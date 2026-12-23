@@ -2488,6 +2488,7 @@ async fn bind_payment_method_inner(
          paykit_operation_id = NULL, paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
          paykit_payment_amounts = NULL, payment_finality = NULL, payment_finality_at = NULL, \
+         payment_address = NULL, \
          paykit_second_rail_at = NULL, usd_conversion_pair = NULL, usd_conversion_source = NULL, \
          usd_conversion_usd_rate = NULL, usd_conversion_currency_rate = NULL, \
          usd_conversion_fetched_at = NULL, usd_conversion_cents = NULL, \

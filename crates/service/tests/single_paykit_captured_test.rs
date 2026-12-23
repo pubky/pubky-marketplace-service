@@ -364,6 +364,7 @@ fn usdt(
 ) -> PaykitUsdtObservation {
     PaykitUsdtObservation {
         tx_hash: TX_HASH.to_string(),
+        payment_address: None,
         observed_units: Some(observed_units),
         confirmations: 2,
         amount_matched: matched,
