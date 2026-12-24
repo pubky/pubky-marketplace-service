@@ -2453,6 +2453,55 @@ async fn a_transfer_that_moved_on_is_neither_accepted_nor_refunded(pool: PgPool)
     }
 }
 
+/// A review the seller has closed waits a day for Bitcoin before it ends. Once
+/// its transfer counts for another order, no report on that transfer changes the
+/// order meanwhile.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_closed_review_follows_no_transfer_that_moved_on(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    let order_id = &first.order.order_id;
+    resolve_review(&f, order_id, "abandoned").await;
+    not_polled_before(&f, &first, 3).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+
+    let before = read_order(&f, &f.seller.token, order_id).await;
+    assert_eq!(before["payment_finality"], json!("pending"));
+    let used_elsewhere = mismatched_usdt_status(&first, not_credited_leg("used_elsewhere", false));
+    let nothing = nothing_observed(first.invoice, first.deadline);
+    for (poll, status) in [(4, nothing), (5, used_elsewhere)] {
+        f.paykit.set_marketplace_status(first.invoice, status);
+        assert_eq!(poll_now(&f.app, at(poll)).await, 0, "poll {poll}");
+        let after = read_order(&f, &f.seller.token, order_id).await;
+        assert_eq!(after, before, "poll {poll}");
+    }
+
+    poll_now(&f.app, first.deadline + Duration::hours(24)).await;
+    assert_unpaid(&f, &first, "expired", "no Bitcoin came").await;
+}
+
+/// The same on an order that takes USDT only: no Bitcoin can come, so the review
+/// ends with the first report.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_closed_review_of_an_order_without_bitcoin_ends_at_once(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let only_usdt = json!({ "bitcoin_enabled": false, "usdt_enabled": true });
+    put_config(&f.app, &f.seller.token, only_usdt).await;
+    let first = late_transfer_in_review(&f).await;
+    let order_id = &first.order.order_id;
+    assert_eq!(facts(&pool, order_id).await.paykit_total_sats, None);
+    resolve_review(&f, order_id, "abandoned").await;
+    not_polled_before(&f, &first, 3).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    poll_now(&f.app, at(2)).await;
+    poll_now(&f.app, at(4)).await;
+    assert_unpaid(&f, &first, "expired", "the first").await;
+}
+
 /// A transfer on time that Paykit didn't credit goes to review at once. It
 /// counts like any other.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

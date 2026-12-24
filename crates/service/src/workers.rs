@@ -5111,7 +5111,9 @@ async fn end_review_without_payment(
     let closed = payment.state != "manual_review";
     let money = bitcoin_money(bitcoin);
     let waits_for_block = matches!(bitcoin, PaykitStatusOutcome::Detected { .. });
-    let can_come = waits_for_block || now < row.latest_deadline + chrono::Duration::hours(24);
+    let can_come = waits_for_block
+        || (order.paykit_total_sats.is_some()
+            && now < row.latest_deadline + chrono::Duration::hours(24));
     if closed && !with_operator && money.is_none() && can_come {
         return Ok(false);
     }
@@ -5276,12 +5278,17 @@ async fn apply_settled_status(
         tx.rollback().await?;
         return Ok(false);
     }
-    if unrefunded
-        && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await?
-        && end_review_without_payment(state, &mut tx, row, &payment, &order, outcome, now).await?
-    {
-        tx.commit().await?;
-        return Ok(true);
+    if unrefunded && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await? {
+        // While a closed review waits for Bitcoin, the transfer it was about
+        // is another order's: nothing reported of it changes this one.
+        let ended =
+            end_review_without_payment(state, &mut tx, row, &payment, &order, outcome, now).await?;
+        if ended {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        return Ok(ended);
     }
     let paid_on = order.payment_asset.as_deref();
     let mut changed = false;
