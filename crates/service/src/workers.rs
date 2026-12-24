@@ -5111,12 +5111,14 @@ async fn keep_reviewed_item(
 /// transfer. The same when the seller has closed the review as `abandoned`:
 /// they owe nothing.
 ///
-/// Whatever else the status shows, Bitcoin above all, then counts as if it had
-/// come alone, and in this transaction: only the review may still have kept the
-/// item, and there may be no other poll. Bitcoin stays an operator's if one has
-/// it already, and becomes one's if the seller has closed the review, since no
-/// order is resolved twice. Only a poll finds it, so a closed review doesn't end
-/// while Bitcoin can still come. Returns whether the review ended.
+/// What else the status shows counts as if it had come alone, Bitcoin and
+/// another transfer alike, and in this transaction: only the review may still
+/// have kept the item, and there may be no other poll.
+///
+/// No order is resolved twice, so once the seller has closed the review, or an
+/// operator has a payment of the request, every payment goes to an operator.
+/// Such an order isn't polled after its review, which therefore ends only when
+/// no payment can come any more. Returns whether anything changed.
 async fn end_review_without_payment(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -5138,18 +5140,35 @@ async fn end_review_without_payment(
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => (Some(usdt), bitcoin.as_ref()),
         bitcoin => (None, bitcoin),
     };
-    let closed = payment.state != "manual_review";
-    let money = bitcoin_money(bitcoin);
-    let waits_for_block = matches!(bitcoin, PaykitStatusOutcome::Detected { .. });
-    let can_come = waits_for_block
-        || (order.paykit_total_sats.is_some()
-            && now < row.latest_deadline + chrono::Duration::hours(24));
-    if closed && !with_operator && money.is_none() && can_come {
-        return Ok(false);
+    let elsewhere = match usdt {
+        Some(usdt) => {
+            refund_destination::transfer_counts_elsewhere(tx, row.id, row.paykit_invoice_id, usdt)
+                .await?
+        }
+        None => false,
+    };
+    let transfer = usdt.filter(|_| !elsewhere);
+    let seen_bitcoin = matches!(bitcoin, PaykitStatusOutcome::Detected { .. });
+    let on_its_way = seen_bitcoin || transfer.is_some_and(|usdt| !usdt.included());
+    let money = bitcoin_money(bitcoin).cloned();
+    let transfer = transfer
+        .filter(|usdt| usdt.included())
+        .map(PaykitUsdtObservation::as_observation);
+    let for_operator = with_operator || payment.state != "manual_review";
+    if for_operator {
+        let mut unpaid = order.clone();
+        unpaid.payment_asset = None;
+        let mut told = false;
+        for payment in [&money, &transfer].into_iter().flatten() {
+            told |= hold_for_operator(tx, &unpaid, payment, now).await?;
+        }
+        if on_its_way || now < row.latest_deadline + chrono::Duration::hours(24) {
+            return Ok(told);
+        }
     }
-    let request_state = if closed || with_operator {
+    let request_state = if for_operator {
         "confirmed"
-    } else if waits_for_block || money.is_some() {
+    } else if seen_bitcoin || money.is_some() {
         "detected"
     } else {
         "pending"
@@ -5216,28 +5235,14 @@ async fn end_review_without_payment(
         )
         .await?;
     }
-    if let Some(observation) = money.filter(|_| closed && !with_operator) {
-        let mut unpaid = order.clone();
-        unpaid.payment_asset = None;
-        flag_second_rail(tx, &unpaid, observation, now).await?;
-    }
     tracing::info!(
         order_id = %order.id,
         "ended the review of a USDT transfer that counts for another order"
     );
-    if closed || with_operator {
+    if for_operator {
         return Ok(true);
     }
-    // Asked for every transfer: its lock comes before the seller's.
-    let another_transfer = match usdt {
-        Some(usdt) => {
-            !refund_destination::transfer_counts_elsewhere(tx, row.id, row.paykit_invoice_id, usdt)
-                .await?
-                && usdt.included()
-        }
-        None => false,
-    };
-    if money.is_some() || waits_for_block || another_transfer {
+    if on_its_way || money.is_some() || transfer.is_some() {
         keep_reviewed_item(state, tx, row, order, now).await?;
     }
     let row = ClaimedPaykitOrder {
@@ -5310,16 +5315,16 @@ async fn apply_settled_status(
         return Ok(false);
     }
     if unrefunded && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await? {
-        // While a closed review waits for Bitcoin, the transfer it was about
-        // is another order's: nothing reported of it changes this one.
-        let ended =
+        // While such a review waits for its end, the transfer it was about is
+        // another order's: nothing reported of it changes this one.
+        let changed =
             end_review_without_payment(state, &mut tx, row, &payment, &order, outcome, now).await?;
-        if ended {
+        if changed {
             tx.commit().await?;
         } else {
             tx.rollback().await?;
         }
-        return Ok(ended);
+        return Ok(changed);
     }
     let paid_on = order.payment_asset.as_deref();
     let mut changed = false;
