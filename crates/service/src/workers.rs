@@ -5888,6 +5888,8 @@ const UPSTREAM_ACTIVATED_HOLD: &str = "CASE WHEN auction_aggregate_id IS NULL \
 const MARK_PAYKIT_DETECTED: &str = "UPDATE orders SET paykit_request_state = 'detected', \
      hold_expires_at = CASE WHEN paykit_api = 'upstream' AND auction_aggregate_id IS NULL \
          AND state = 'pending_payment' AND stock_held \
+         AND EXISTS (SELECT 1 FROM payments p WHERE p.id = orders.payment_id \
+             AND p.state = 'awaiting_entitlement') \
          THEN GREATEST(hold_expires_at, paykit_prepare_expires_at \
              + make_interval(secs => paykit_payment_window_seconds + 60)) \
          ELSE hold_expires_at END, \

@@ -1780,6 +1780,35 @@ async fn a_seen_payment_moves_no_hold_of_a_closed_payment_or_a_free_item(pool: P
     }
 }
 
+/// A payment that is closed before its first sighting marks the order and moves
+/// no hold, also where the seller confirms payments.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_first_sighting_moves_no_hold_of_a_closed_payment(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    for seller_confirms in [false, true] {
+        let order = ActiveUpstreamOrder::new(&app, &paykit).await;
+        sqlx::query("UPDATE payments SET state = 'expired' WHERE order_id = $1")
+            .bind(order.order_id)
+            .execute(&pool)
+            .await
+            .expect("close the payment");
+        sqlx::query("UPDATE orders SET seller_confirms_bitcoin = $2 WHERE id = $1")
+            .bind(order.order_id)
+            .bind(seller_confirms)
+            .execute(&pool)
+            .await
+            .expect("choose who confirms");
+
+        paykit.set_marketplace_status(order.invoice_id, order.seen());
+        poll_now(&app, order.deadline - chrono::Duration::seconds(1)).await;
+        assert_eq!(
+            order.request_state_and_hold(&pool).await,
+            ("detected".into(), Some(order.unpaid_hold)),
+            "seller confirms {seller_confirms}"
+        );
+    }
+}
+
 /// An order names when Bitkit stops taking the approval of its request: a
 /// minute before the deadline, or half the window of a short one. The window is
 /// the one its own request was prepared with, whatever the setting is by then.
