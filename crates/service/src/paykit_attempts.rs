@@ -309,18 +309,14 @@ async fn apply_attempt_status(
     // USDT money on a released attempt is never routed automatically: the
     // released path restores Bitcoin pins and settles in satoshis. A USDT
     // transfer in a block waits for an operator; one that is not in a block
-    // yet, or that counts for another order, leaves the Bitcoin leg to decide.
+    // yet, or that counts elsewhere, leaves the Bitcoin leg to decide.
     let outcome = match outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
-            let elsewhere = usdt.included()
-                && refund_destination::reported_transfer_counts_elsewhere(
-                    &state.pool,
-                    attempt.order_id,
-                    &usdt,
-                )
-                .await?;
-            if usdt.included() && !elsewhere {
-                return hold_released_usdt_for_review(state, attempt, &usdt, now).await;
+            if usdt.included() {
+                let held = hold_released_usdt_for_review(state, attempt, &usdt, now).await?;
+                if let Some(held) = held {
+                    return Ok(held);
+                }
             }
             *bitcoin
         }
@@ -418,13 +414,26 @@ async fn apply_attempt_status(
 }
 
 /// USDT money on a released attempt, held for an operator with the attempt
-/// and order untouched.
+/// and order untouched. `None` if the transfer counts for another order or for
+/// the request this one has now: then there is nothing to hold.
 async fn hold_released_usdt_for_review(
     state: &AppState,
     attempt: &WatchedAttempt,
     usdt: &crate::payments::PaykitUsdtObservation,
     now: DateTime<Utc>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<bool>> {
+    let mut tx = state.pool.begin().await?;
+    if refund_destination::transfer_counts_elsewhere(
+        &mut tx,
+        attempt.order_id,
+        attempt.invoice_id,
+        usdt,
+    )
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     let details = serde_json::json!({
         "status": "usdt_on_released_attempt",
         "observed_at": now,
@@ -440,8 +449,9 @@ async fn hold_released_usdt_for_review(
     .bind(attempt.invoice_id)
     .bind(&details)
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if updated.rows_affected() == 1 {
         tracing::error!(
             order_id = %attempt.order_id,
@@ -450,7 +460,7 @@ async fn hold_released_usdt_for_review(
             "ALERT a USDT transfer is included on a released paykit attempt; held for review"
         );
     }
-    Ok(updated.rows_affected() == 1)
+    Ok(Some(updated.rows_affected() == 1))
 }
 
 /// The released attempt's pins and bind-time quote, read under the row lock.
