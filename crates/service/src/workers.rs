@@ -4753,7 +4753,10 @@ async fn apply_usdt_observation(
         ))
         .await;
     }
-    mark_paykit_detected(db, row, now).await?;
+    // A seen Bitcoin payment marks the order itself, together with its hold.
+    if !matches!(bitcoin, PaykitStatusOutcome::Detected { .. }) {
+        mark_paykit_detected(db, row, now).await?;
+    }
     Box::pin(apply_status_outcome(state, db, row, bitcoin, now)).await
 }
 

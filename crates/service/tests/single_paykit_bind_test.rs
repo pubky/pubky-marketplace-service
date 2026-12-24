@@ -1704,6 +1704,44 @@ async fn only_a_seen_bitcoin_payment_of_the_quoted_amount_extends_the_hold(pool:
     }
 }
 
+/// With a USDT transfer on its way too, the seen Bitcoin payment still marks the
+/// order and moves its hold in one step: when one of the two fails, the next
+/// poll does both.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_bitcoin_payment_seen_beside_usdt_marks_and_holds_together(pool: PgPool) {
+    let state_and_hold = |active: &Active| {
+        sqlx::query_as::<_, (String, DateTime<Utc>)>(
+            "SELECT paykit_request_state, hold_expires_at FROM orders WHERE id = $1",
+        )
+        .bind(uuid(&active.order.order_id))
+        .fetch_one(&pool)
+    };
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let before = state_and_hold(&active).await.unwrap();
+    let report = status_body(
+        active.invoice,
+        active.deadline,
+        StatusSpec {
+            payment_state: "detected",
+            bitcoin: Some(bitcoin_leg(0, true)),
+            usdt: Some(usdt_leg(0, true, true, false)),
+            paid_asset: None,
+        },
+    );
+    f.paykit.set_marketplace_status(active.invoice, report);
+    fail_detected_hold_changes(&pool).await;
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(state_and_hold(&active).await.unwrap(), before);
+
+    restore_detected_hold_changes(&pool).await;
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        state_and_hold(&active).await.unwrap(),
+        ("detected".into(), active.deadline + Duration::hours(24))
+    );
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_for_the_wrong_amount_or_too_late_goes_to_review_never_paid(pool: PgPool) {
     for (matched, on_time) in [(false, true), (true, false)] {

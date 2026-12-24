@@ -1729,26 +1729,14 @@ async fn a_seen_payment_is_marked_and_its_item_kept_together(pool: PgPool) {
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
     let order = ActiveUpstreamOrder::new(&app, &paykit).await;
     paykit.set_marketplace_status(order.invoice_id, order.seen());
-    sqlx::raw_sql(
-        "CREATE FUNCTION test_refuse_hold() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN RAISE EXCEPTION 'the hold cannot move'; END $$; \
-         CREATE TRIGGER test_refuse_hold BEFORE UPDATE OF hold_expires_at ON orders \
-         FOR EACH ROW WHEN (OLD.paykit_request_state = 'detected') \
-         EXECUTE FUNCTION test_refuse_hold();",
-    )
-    .execute(&pool)
-    .await
-    .expect("install failing trigger");
+    fail_detected_hold_changes(&pool).await;
     poll_now(&app, order.deadline - chrono::Duration::minutes(1)).await;
     assert_eq!(
         order.request_state_and_hold(&pool).await,
         ("pending".into(), Some(order.unpaid_hold))
     );
 
-    sqlx::raw_sql("DROP TRIGGER test_refuse_hold ON orders;")
-        .execute(&pool)
-        .await
-        .expect("remove failing trigger");
+    restore_detected_hold_changes(&pool).await;
     poll_now(&app, order.deadline - chrono::Duration::seconds(1)).await;
     assert_eq!(
         order.request_state_and_hold(&pool).await,
