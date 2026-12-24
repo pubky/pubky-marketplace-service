@@ -2824,6 +2824,7 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
         ("new", false, None),
         ("cancelled, in no block for a day", false, Some("detected")),
         ("cancelled, still watched", false, Some("undetected")),
+        ("cancelled, watched to the end", false, Some("undetected")),
         ("with an operator", false, None),
         ("abandoned", true, None),
         ("abandoned, comes later", true, Some("undetected")),
@@ -2846,20 +2847,27 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
                 .set_marketplace_status(first.invoice, bitcoin_beside(&first, Some(leg), "BTC"));
             poll_now(&f.app, at(2)).await;
         }
-        if case == "cancelled, still watched" {
+        if case.starts_with("cancelled, ") && case.contains("watched") {
             // As after a cancellation while the request was prepared, if Paykit
             // had published it. No operator has anything of it.
             sqlx::query(
                 "INSERT INTO paykit_superseded_attempts \
                  (order_id, invoice_id, reference, paykit_api, payment_reference, \
-                  operation_id, payment_window_seconds, asset, total_sats, released_at) \
+                  operation_id, payment_window_seconds, asset, total_sats, released_at, state, \
+                  closed_at) \
                  SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, \
                  paykit_payment_reference, paykit_operation_id, \
-                 paykit_payment_window_seconds, paykit_asset, paykit_total_sats, $2 \
+                 paykit_payment_window_seconds, paykit_asset, paykit_total_sats, $2, $3, \
+                 CASE WHEN $3 <> 'watching' THEN $2 END \
                  FROM orders WHERE id = $1",
             )
             .bind(uuid(order_id))
             .bind(at(0))
+            .bind(if case.ends_with("still watched") {
+                "watching"
+            } else {
+                "closed_unpaid"
+            })
             .execute(&pool)
             .await
             .expect("watched attempt");
@@ -2889,7 +2897,8 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
         }
         let held: Vec<(String, Option<String>, Value)> = sqlx::query_as(
             "SELECT state, review_reason, observation->'paid_asset' \
-             FROM paykit_superseded_attempts WHERE order_id = $1 AND state <> 'watching'",
+             FROM paykit_superseded_attempts \
+             WHERE order_id = $1 AND state NOT IN ('watching', 'closed_unpaid')",
         )
         .bind(uuid(order_id))
         .fetch_all(&pool)

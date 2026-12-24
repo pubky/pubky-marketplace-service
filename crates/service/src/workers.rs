@@ -5098,7 +5098,7 @@ async fn end_review_without_payment(
 ) -> anyhow::Result<bool> {
     let with_operator: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM paykit_superseded_attempts \
-         WHERE order_id = $1 AND invoice_id = $2 AND state <> 'watching')",
+         WHERE order_id = $1 AND invoice_id = $2 AND state IN ('needs_review', 'resolved'))",
     )
     .bind(order.id)
     .bind(order.paykit_invoice_id)
