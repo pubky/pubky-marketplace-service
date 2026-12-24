@@ -2997,7 +2997,14 @@ async fn apply_confirmed_paykit_payment(
         return Ok(false);
     }
     if let Some(usdt) = facts.usdt {
-        if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
+        if refund_destination::transfer_counts_elsewhere(
+            &mut tx,
+            row.id,
+            row.paykit_invoice_id,
+            usdt,
+        )
+        .await?
+        {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -3459,7 +3466,14 @@ async fn apply_confirmed_paykit_payment(
                 return Ok(false);
             }
             if let Some(usdt) = usdt {
-                if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
+                if refund_destination::transfer_counts_elsewhere(
+                    &mut tx,
+                    row.id,
+                    row.paykit_invoice_id,
+                    usdt,
+                )
+                .await?
+                {
                     tx.rollback().await?;
                     return Ok(false);
                 }
@@ -3828,7 +3842,14 @@ async fn apply_shared_manual_observation(
         anyhow::bail!("paykit order {} is missing", row.id);
     };
     if let Some(usdt) = usdt {
-        if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
+        if refund_destination::transfer_counts_elsewhere(
+            &mut tx,
+            row.id,
+            row.paykit_invoice_id,
+            usdt,
+        )
+        .await?
+        {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -4657,7 +4678,14 @@ async fn apply_usdt_observation(
     paid_asset: Option<AcceptedAsset>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    if refund_destination::reported_transfer_counts_elsewhere(db, row.id, usdt).await? {
+    if refund_destination::reported_transfer_counts_elsewhere(
+        db,
+        row.id,
+        row.paykit_invoice_id,
+        usdt,
+    )
+    .await?
+    {
         return Box::pin(apply_status_outcome(state, db, row, bitcoin, now)).await;
     }
     if usdt.included() && bitcoin_money(&bitcoin).is_some() {
@@ -4769,7 +4797,9 @@ async fn apply_dual_rail_review(
         tx.rollback().await?;
         return Ok(false);
     }
-    if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await? {
+    if refund_destination::transfer_counts_elsewhere(&mut tx, row.id, row.paykit_invoice_id, usdt)
+        .await?
+    {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -5201,7 +5231,8 @@ async fn end_review_without_payment(
     // Asked for every transfer: its lock comes before the seller's.
     let another_transfer = match usdt {
         Some(usdt) => {
-            !refund_destination::transfer_counts_elsewhere(tx, row.id, usdt).await?
+            !refund_destination::transfer_counts_elsewhere(tx, row.id, row.paykit_invoice_id, usdt)
+                .await?
                 && usdt.included()
         }
         None => false,
@@ -5313,8 +5344,13 @@ async fn apply_settled_status(
     let other_rail = match (paid_on, usdt, bitcoin) {
         (Some("USDT"), _, bitcoin) => bitcoin.and_then(bitcoin_money).cloned(),
         (_, Some(usdt), _) if usdt.included() => {
-            let elsewhere =
-                refund_destination::transfer_counts_elsewhere(&mut tx, row.id, usdt).await?;
+            let elsewhere = refund_destination::transfer_counts_elsewhere(
+                &mut tx,
+                row.id,
+                row.paykit_invoice_id,
+                usdt,
+            )
+            .await?;
             (!elsewhere).then(|| usdt.as_observation())
         }
         _ => None,

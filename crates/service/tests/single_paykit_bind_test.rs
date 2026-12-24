@@ -4199,29 +4199,66 @@ async fn the_reaper_and_the_buyers_refund_address_race_and_the_refund_stays_open
     }
 }
 
-#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn bitcoin_on_a_released_paykit_attempt_takes_the_late_money_path(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let order = checkout_usd(&f).await;
-    let order_id = order.order_id.clone();
-    let (status, body) = bind(&f, &order_id, "paykit").await;
+/// An order whose first request Paykit had ended before it was activated, so
+/// the buyer paid again. Returns the first invoice too.
+async fn active_order_after_a_released_request(f: &Fixture) -> (Uuid, Active) {
+    let order = checkout_usd(f).await;
+    let (status, body) = bind(f, &order.order_id, "paykit").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let first = facts(&pool, &order_id)
+    let first = facts(&f.app.pool, &order.order_id)
         .await
         .paykit_invoice_id
         .expect("invoice");
     f.paykit.fail_commands_with(409, "invoice_finalized");
-    drain(&f).await;
+    drain(f).await;
     f.paykit.clear_command_failure();
-    assert_eq!(facts(&pool, &order_id).await.payment_method, None);
-    let (status, body) = bind(&f, &order_id, "paykit").await;
+    let released = facts(&f.app.pool, &order.order_id).await;
+    assert_eq!(released.payment_method, None);
+    let (status, body) = bind(f, &order.order_id, "paykit").await;
     assert_eq!(status, StatusCode::OK, "the buyer pays again: {body}");
-    drain(&f).await;
-    let second = facts(&pool, &order_id)
-        .await
-        .paykit_invoice_id
-        .expect("invoice");
-    assert_ne!(first, second);
+    drain(f).await;
+    let bound = facts(&f.app.pool, &order.order_id).await;
+    let invoice = bound.paykit_invoice_id.expect("invoice");
+    assert_ne!(first, invoice);
+    let deadline = bound.paykit_expires_at.expect("deadline pinned");
+    let active = Active {
+        order,
+        invoice,
+        deadline,
+    };
+    (first, active)
+}
+
+/// The seller has decided about the transfer on the order. Paykit still shows it
+/// on the request the order had before, where it is no other payment.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_the_seller_decided_on_is_not_held_again_on_the_request_before(pool: PgPool) {
+    for outcome in ["paid", "refunded"] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let (released, active) = active_order_after_a_released_request(&f).await;
+        let order_id = &active.order.order_id;
+        report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS));
+        poll_now(&f.app, at(1)).await;
+        let (status, body) = confirm_refund_address(&f, order_id, 41).await;
+        assert_eq!(status, StatusCode::OK, "address: {body}");
+        resolve_review(&f, order_id, outcome).await;
+
+        let mut leg = not_credited_leg("request_ended", true);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        let mut status = mismatched_usdt_status(&active, leg);
+        status["invoice_id"] = json!(released);
+        f.paykit.set_marketplace_status(released, status);
+        poll_now(&f.app, at(20)).await;
+        let held = held_attempts(&pool, order_id).await;
+        assert_eq!(held, [("watching".into(), None)], "{outcome}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_on_a_released_paykit_attempt_takes_the_late_money_path(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let (first, active) = active_order_after_a_released_request(&f).await;
+    let order_id = active.order.order_id;
 
     // The first attempt's request was in fact live: Bitcoin lands on it.
     let deadline = Utc::now() + Duration::minutes(30);

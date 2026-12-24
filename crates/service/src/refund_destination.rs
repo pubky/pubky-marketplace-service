@@ -132,9 +132,10 @@ impl ShownTransfer {
     }
 }
 
-/// Whether a reported USDT transfer already counts for another order here, so
-/// that it is no payment of this one. A buyer can report one transfer for
-/// several orders, and Paykit knows nothing of what a seller decided.
+/// Whether a reported USDT transfer already counts for another order here, or
+/// for another request of this one, so that it is no payment of the request it
+/// is reported on. A buyer can report one transfer for several orders, and
+/// Paykit knows nothing of what a seller decided.
 ///
 /// Every transaction that settles an order with the transfer, or puts it in
 /// review, asks this once it holds the payment and order rows and before it
@@ -145,9 +146,11 @@ impl ShownTransfer {
 pub async fn transfer_counts_elsewhere(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
+    invoice_id: Uuid,
     usdt: &PaykitUsdtObservation,
 ) -> Result<bool, sqlx::Error> {
-    counts_elsewhere(tx, order_id, &ShownTransfer::reported(usdt)).await
+    let transfer = ShownTransfer::reported(usdt);
+    counts_elsewhere(tx, order_id, Some(invoice_id), &transfer).await
 }
 
 /// [`transfer_counts_elsewhere`] before a report is applied: if it does, the
@@ -155,10 +158,11 @@ pub async fn transfer_counts_elsewhere(
 pub async fn reported_transfer_counts_elsewhere(
     db: &mut PgConnection,
     order_id: Uuid,
+    invoice_id: Uuid,
     usdt: &PaykitUsdtObservation,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
-    let elsewhere = transfer_counts_elsewhere(&mut tx, order_id, usdt).await?;
+    let elsewhere = transfer_counts_elsewhere(&mut tx, order_id, invoice_id, usdt).await?;
     tx.rollback().await?;
     Ok(elsewhere)
 }
@@ -183,13 +187,14 @@ pub async fn stored_transfer_counts_elsewhere(
     .fetch_one(&mut **tx)
     .await?;
     match ShownTransfer::stored(order, settled) {
-        Some(transfer) => counts_elsewhere(tx, order.id, &transfer).await,
+        Some(transfer) => counts_elsewhere(tx, order.id, order.paykit_invoice_id, &transfer).await,
         None => Ok(false),
     }
 }
 
 /// Whether the transfer counts for another order: it was refunded there, its
-/// seller accepted it, or Paykit credited it and that order wasn't given up.
+/// seller accepted it, or Paykit credited it and that order wasn't given up. An
+/// order that has another request now is another one here too.
 ///
 /// One transaction can carry several transfers, and a status names only the
 /// hash and the amount. Paykit credits a transfer once, and names the address
@@ -200,6 +205,7 @@ pub async fn stored_transfer_counts_elsewhere(
 async fn counts_elsewhere(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
+    invoice_id: Option<Uuid>,
     transfer: &ShownTransfer,
 ) -> Result<bool, sqlx::Error> {
     // Orders with the same transfer lock different rows, so they wait for each
@@ -210,7 +216,8 @@ async fn counts_elsewhere(
         .await?;
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
-         WHERE o.id <> $1 AND o.payment_asset = 'USDT' AND o.payment_method = 'paykit' \
+         WHERE (o.id <> $1 OR o.paykit_invoice_id IS DISTINCT FROM $6) \
+         AND o.payment_asset = 'USDT' AND o.payment_method = 'paykit' \
          AND lower(o.paykit_observation->>'txid') = $2 \
          AND COALESCE((o.paykit_observation->>'observed_units')::bigint = $3, TRUE) \
          AND (o.external_refund IS NOT NULL OR p.state = 'confirmed' \
@@ -232,6 +239,7 @@ async fn counts_elsewhere(
     )
     .bind(transfer.credited)
     .bind(transfer.has_address)
+    .bind(invoice_id)
     .fetch_one(&mut **tx)
     .await
 }
