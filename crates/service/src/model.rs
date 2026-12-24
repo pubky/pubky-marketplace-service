@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use marketplace_domain::Money;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1260,6 +1260,35 @@ impl OrderRow {
         }
     }
 
+    /// When Bitkit stops taking the approval of the order's active request.
+    /// paykit-server asks for it a minute before the payment deadline, or half
+    /// the payment window before it when that is less, so that it still sees a
+    /// payment made then in time. The window is the one the request was
+    /// prepared with.
+    fn paykit_approval_expires_at(&self) -> Option<DateTime<Utc>> {
+        if self.paykit_api.as_deref() != Some("upstream") {
+            return None;
+        }
+        let window = Duration::seconds(i64::from(self.paykit_payment_window_seconds?));
+        Some(self.paykit_expires_at? - Duration::minutes(1).min(window / 2))
+    }
+
+    /// Whether the order still has what the seller's decision about a payment
+    /// in review is sent to paykit-server with.
+    pub fn has_resolution_pins(&self) -> bool {
+        self.paykit_request_reference.is_some()
+            && self.paykit_invoice_id.is_some()
+            && match self.paykit_api.as_deref() {
+                Some("fork") => {
+                    self.paykit_stack_id.is_some() && self.paykit_stack_endpoint.is_some()
+                }
+                Some("upstream") => {
+                    self.paykit_stack_id.is_none() && self.paykit_stack_endpoint.is_none()
+                }
+                _ => false,
+            }
+    }
+
     /// Whether only the seller marks this upstream Paykit order paid. A
     /// retired fork order keeps its creator's allocation mode instead.
     pub fn seller_confirms_paykit_payment(&self) -> bool {
@@ -1363,6 +1392,9 @@ impl OrderRow {
             "paykit_activation_state": self.paykit_activation_state,
             "paykit_total_sats": self.paykit_total_sats,
             "paykit_expires_at": self.paykit_expires_at.map(format_timestamp),
+            "paykit_approval_expires_at": self
+                .paykit_approval_expires_at()
+                .map(format_timestamp),
             "bitcoin_quote": self.bitcoin_quote_view(),
             "fulfillment": self.fulfillment,
             "first_revealed_at": self.first_revealed_at.map(format_timestamp),
@@ -2165,9 +2197,10 @@ pub struct PaymentRow {
     /// The validated external refund reference. Never serialized on the
     /// payment projection (the order's `external_refund` carries it).
     pub refund_reference: Option<String>,
-    /// Why a late or mismatched settlement sits in `manual_review`
-    /// (`late_settlement` | `refund_required` | `amount_mismatch` |
-    /// `unpinned_legacy`). Projected to both actors.
+    /// Why a payment sits in `manual_review` (`late_settlement` |
+    /// `refund_required` | `amount_mismatch` | `upstream_inconsistent`).
+    /// Migration 0119 also allows `used_elsewhere` and `unpinned_legacy`,
+    /// which nothing writes. Projected to both actors.
     pub review_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -2291,8 +2324,8 @@ pub struct NotificationRow {
     /// the recipient is party to; NULL otherwise. Lets a client word
     /// `order_delivered` for a download rather than a parcel.
     pub order_fulfillment: Option<String>,
-    /// Why a `bitcoin_manual_review` notification was sent (migration
-    /// 0048); NULL on every other type.
+    /// Why a `bitcoin_manual_review` notification was sent (migration 0048,
+    /// values since 0119); NULL on every other type.
     pub review_reason: Option<String>,
 }
 

@@ -1072,9 +1072,10 @@ under `upstream` is not observed and its payment is not seen.
 3. **Drain.** Run the gate query below on the production database until it
    returns `0 | 0`. It counts the fork requests that are preparing, active
    (`pending`), `detected` or `awaiting_seller_confirmation`, those whose
-   payment expired but are still inside the 24 h late window or have a
-   detection, and the released attempts still `watching`. Each clears by
-   itself: a payment confirms, or its window and the 24 h late window pass
+   payment expired but are still inside the 24 h late window or, with a
+   detection, inside the 14 days after which Bitcoin nodes drop a payment no
+   block took, and the released attempts still `watching`. Each clears by
+   itself: a payment confirms, or its window and the late window pass
    (a released attempt closes at the first check 24 h after its expiry; a
    detection keeps it watched for up to 7 days, then it moves to
    `needs_review` with an `ALERT` and no longer blocks the gate).
@@ -1088,8 +1089,10 @@ under `upstream` is not observed and its payment is not seen.
              ('preparing', 'pending', 'detected', 'awaiting_seller_confirmation')
          AND (p.state = 'awaiting_entitlement'
               OR (p.state = 'expired'
-                  AND (o.paykit_request_state = 'detected'
-                       OR o.paykit_expires_at + interval '24 hours' > now())))
+                  AND o.paykit_expires_at
+                      + CASE o.paykit_request_state WHEN 'detected'
+                          THEN interval '14 days' ELSE interval '24 hours' END
+                      > now()))
      ) AS orders_in_flight,
      (SELECT count(*) FROM paykit_superseded_attempts
        WHERE state = 'watching') AS released_attempts_watching;
@@ -2163,7 +2166,9 @@ and refund branches):
   `return_received`/`cancelled`) records **independently supplied
   seller evidence** — an external transaction id of at least 8 characters —
   and advances the order to `refunded_external`. The service never claims
-  to have moved funds (ADR-0019 §7). The amount is in what was actually
+  to have moved funds (ADR-0019 §7). While a Paykit payment waits for the
+  seller's decision (`manual_review`) the command is refused: that decision
+  records the refund as well. The amount is in what was actually
   paid and capped at it (`refund_destination::refund_terms`): for an
   order paid on the Bitcoin rail, sats, at most the sats received (the
   observed amount frozen at settlement, else the payable, payment code

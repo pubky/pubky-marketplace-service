@@ -37,6 +37,8 @@ Once activation succeeds, Paykit's `payment_deadline` is known and immutable, an
 
 so the order is released when its request expires, not up to `prepare_expires_at - activated_at` later (about 15 minutes with the defaults, since activation normally lands seconds after the bind). The Shop's "Pay by" and the seller's "restocks" time show this hold, so they match the wallet. Auction orders keep their reservation hold.
 
+A payment has to be seen before the deadline, so Bitkit stops taking the buyer's approval a little earlier: 60 seconds before the deadline, or half of `payment_window_seconds` before it for a window under two minutes. Order reads name that moment as `paykit_approval_expires_at`, from the window this order's request was prepared with (null until activation, like `paykit_expires_at`).
+
 ## While a payment waits for a block
 
 Bitcoin is on time by its first sighting, so a payment seen before the deadline can still confirm and pay after it. Once Paykit has seen one (`paykit_request_state = 'detected'`), its latest report sets the hold:
@@ -49,7 +51,7 @@ A payment that the buyer's wallet replaced after the deadline is late money. Whi
 
 Both are fixed times stored in `hold_expires_at`, so polls do not move the hold and order reads show the time the sweep uses. An order that waits for its seller's confirmation has the 24-hour seller-confirmation window instead, and a USDT transfer keeps the original hold, since it is in a block within seconds.
 
-After 24 hours without a block the order is cancelled and the item is free, like an unpaid one. The poll goes on: a block that comes later is late money, which completes the order while the item is unsold and is otherwise the seller's to refund.
+After 24 hours without a block the order is cancelled and the item is free, like an unpaid one. The poll goes on until 14 days after the deadline, when Bitcoin nodes drop the payment: a block that comes before that is late money, which completes the order while the item is unsold and is otherwise the seller's to refund.
 
 A buyer can reserve an item with a payment that never confirms, for example one with a very low fee. That is limited to 24 hours after the deadline for each order, and ends as soon as the payment is replaced or dropped.
 

@@ -1,3 +1,5 @@
+mod common;
+
 use marketplace_service::handlers::BitcoinReviewNotice;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -90,6 +92,42 @@ async fn migration_0119_bounds_notification_review_reasons_and_is_rerunnable(poo
             error
                 .to_string()
                 .contains("notifications_review_reason_check"),
+            "{reason:?}: {error}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn migration_0119_bounds_payment_review_reasons(pool: PgPool) {
+    let app = common::test_app(pool.clone()).await;
+    let seller = common::new_actor(&app).await;
+    let buyer = common::new_actor(&app).await;
+    let order = common::create_paid_order(&app, &seller, &buyer).await;
+    let set = async |reason: &str| {
+        sqlx::query("UPDATE payments SET review_reason = $2 WHERE order_id = $1::uuid")
+            .bind(&order.order_id)
+            .bind(reason)
+            .execute(&pool)
+            .await
+    };
+    for reason in [
+        "late_settlement",
+        "refund_required",
+        "amount_mismatch",
+        UNUSED,
+        "unpinned_legacy",
+        "upstream_inconsistent",
+    ] {
+        set(reason)
+            .await
+            .unwrap_or_else(|error| panic!("{reason} must be stored: {error}"));
+    }
+    for reason in ["confirmation_failed", "", "LATE_SETTLEMENT"] {
+        let error = set(reason)
+            .await
+            .expect_err("an unknown review reason must be refused");
+        assert!(
+            error.to_string().contains("payments_review_reason_check"),
             "{reason:?}: {error}"
         );
     }

@@ -507,7 +507,19 @@ pub async fn record_external_refund(
             return Ok(Err(refusal));
         }
     }
+    // The seller decides a Paykit payment in review on its own form, which also
+    // records the refund. A record here would leave that review open for good.
+    let in_review = order.state == "cancelled"
+        && order.has_resolution_pins()
+        && sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM payments WHERE id = $1 \
+             AND adapter = 'paykit' AND state = 'manual_review')",
+        )
+        .bind(order.payment_id)
+        .fetch_one(&mut **tx)
+        .await?;
     if !refundable_state
+        || in_review
         || payload.amount_minor > terms.cap_minor
         || recorded_minor.is_none_or(|recorded| payload.amount_minor < recorded)
     {

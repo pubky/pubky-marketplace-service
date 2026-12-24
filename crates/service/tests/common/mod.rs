@@ -4635,6 +4635,27 @@ pub async fn restore_activation_intent_inserts(pool: &PgPool) {
         .expect("fault trigger dropped");
 }
 
+/// Makes every change of a `detected` order's hold fail.
+pub async fn fail_detected_hold_changes(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_detected_hold() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'the hold cannot move'; END $$; \
+         CREATE TRIGGER fail_detected_hold BEFORE UPDATE OF hold_expires_at ON orders \
+         FOR EACH ROW WHEN (OLD.paykit_request_state = 'detected') \
+         EXECUTE FUNCTION fail_detected_hold();",
+    )
+    .execute(pool)
+    .await
+    .expect("fault trigger");
+}
+
+pub async fn restore_detected_hold_changes(pool: &PgPool) {
+    sqlx::query("DROP TRIGGER fail_detected_hold ON orders")
+        .execute(pool)
+        .await
+        .expect("fault trigger dropped");
+}
+
 /// An authenticated actor for a known ed25519 secret (hex).
 pub async fn actor_from_secret(app: &TestApp, secret_hex: &str) -> TestActor {
     let secret: [u8; 32] = hex::decode(secret_hex)

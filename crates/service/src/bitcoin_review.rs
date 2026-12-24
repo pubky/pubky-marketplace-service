@@ -1077,18 +1077,7 @@ async fn resolve_bitcoin_payment_inner(
             "Bitcoin resolution applies only to bitcoin-bound orders.",
         );
     }
-    let pins_present = order.paykit_request_reference.is_some()
-        && order.paykit_invoice_id.is_some()
-        && match order.paykit_api.as_deref() {
-            Some("fork") => {
-                order.paykit_stack_id.is_some() && order.paykit_stack_endpoint.is_some()
-            }
-            Some("upstream") => {
-                order.paykit_stack_id.is_none() && order.paykit_stack_endpoint.is_none()
-            }
-            _ => false,
-        };
-    if !pins_present {
+    if !order.has_resolution_pins() {
         return audited_resolve_refusal(
             &state,
             &actor.0,
