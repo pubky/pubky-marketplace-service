@@ -1851,6 +1851,55 @@ async fn held_attempts(pool: &PgPool, order_id: &str) -> Vec<(String, Option<Str
     .expect("held attempts")
 }
 
+/// An entry of the order's own request among the released ones, in this state.
+async fn record_released_request(pool: &PgPool, order_id: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO paykit_superseded_attempts \
+         (order_id, invoice_id, reference, paykit_api, payment_reference, operation_id, \
+          payment_window_seconds, asset, total_sats, released_at, state, closed_at, \
+          review_reason, observation, resolution_outcome, resolution_note, resolved_by, \
+          resolved_at) \
+         SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, \
+          paykit_payment_reference, paykit_operation_id, paykit_payment_window_seconds, \
+          paykit_asset, paykit_total_sats, $2, $3, CASE WHEN $3 <> 'watching' THEN $2 END, \
+          CASE WHEN $3 = 'resolved' THEN 'detected_unconfirmed' END, \
+          CASE WHEN $3 = 'resolved' THEN jsonb_build_object('txid', $4) END, \
+          CASE WHEN $3 = 'resolved' THEN 'dismissed' END, \
+          CASE WHEN $3 = 'resolved' THEN 'dropped' END, \
+          CASE WHEN $3 = 'resolved' THEN 'operator' END, \
+          CASE WHEN $3 = 'resolved' THEN $2 END \
+         FROM orders WHERE id = $1",
+    )
+    .bind(uuid(order_id))
+    .bind(at(0))
+    .bind(state)
+    .bind(BTC_TXID)
+    .execute(pool)
+    .await
+    .expect("released request");
+}
+
+/// The transactions of the payments an operator has of the order, the newest
+/// one first.
+async fn with_operator(pool: &PgPool, order_id: &str) -> Vec<String> {
+    let entry: Option<Value> = sqlx::query_scalar(
+        "SELECT observation FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND state = 'needs_review' AND review_reason = 'payment_settled'",
+    )
+    .bind(uuid(order_id))
+    .fetch_optional(pool)
+    .await
+    .expect("operator's entry");
+    let mut payments = vec![];
+    let mut entry = entry.as_ref();
+    while let Some(details) = entry {
+        let seen = details.get("observation").unwrap_or(details);
+        payments.push(seen["txid"].as_str().expect("a transaction").to_owned());
+        entry = details.pointer("/held_before/observation");
+    }
+    payments
+}
+
 /// A transfer that Paykit says has paid for something else.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_used_elsewhere_pays_nothing(pool: PgPool) {
@@ -2850,27 +2899,12 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
         if case.starts_with("cancelled, ") && case.contains("watched") {
             // As after a cancellation while the request was prepared, if Paykit
             // had published it. No operator has anything of it.
-            sqlx::query(
-                "INSERT INTO paykit_superseded_attempts \
-                 (order_id, invoice_id, reference, paykit_api, payment_reference, \
-                  operation_id, payment_window_seconds, asset, total_sats, released_at, state, \
-                  closed_at) \
-                 SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, \
-                 paykit_payment_reference, paykit_operation_id, \
-                 paykit_payment_window_seconds, paykit_asset, paykit_total_sats, $2, $3, \
-                 CASE WHEN $3 <> 'watching' THEN $2 END \
-                 FROM orders WHERE id = $1",
-            )
-            .bind(uuid(order_id))
-            .bind(at(0))
-            .bind(if case.ends_with("still watched") {
+            let state = if case.ends_with("still watched") {
                 "watching"
             } else {
                 "closed_unpaid"
-            })
-            .execute(&pool)
-            .await
-            .expect("watched attempt");
+            };
+            record_released_request(&pool, order_id, state).await;
         }
         let with_operator_since = facts(&pool, order_id).await.paykit_second_rail_at;
         not_polled_before(&f, &first, 4).await;
@@ -3481,6 +3515,36 @@ async fn money_on_the_other_rail_after_settlement_is_held_for_an_operator_once(p
         1,
         "flagged once"
     );
+}
+
+/// The order's request was released once and is its current one again. Whatever
+/// became of the released one, money on the other rail reaches an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_on_the_other_rail_is_held_whatever_became_of_the_request_before(pool: PgPool) {
+    for before in ["watching", "closed_unpaid", "resolved"] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        record_released_request(&pool, order_id, before).await;
+        let leg = usdt_leg(1, true, true, false);
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg.clone()),
+        );
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(facts(&pool, order_id).await.state, "paid", "{before}");
+        assert_eq!(with_operator(&pool, order_id).await, [""; 0], "{before}");
+
+        f.paykit
+            .set_marketplace_status(active.invoice, bitcoin_beside(&active, Some(leg), "USDT"));
+        poll_now(&f.app, at(2)).await;
+        let mut held = vec![BTC_TXID];
+        if before == "resolved" {
+            held.push(BTC_TXID);
+        }
+        assert_eq!(with_operator(&pool, order_id).await, held, "{before}");
+        assert!(facts(&pool, order_id).await.paykit_second_rail_at.is_some());
+    }
 }
 
 /// Bitcoin on time that is in no block yet is not money on a second rail, also

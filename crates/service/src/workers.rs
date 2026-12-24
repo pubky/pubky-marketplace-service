@@ -5377,28 +5377,85 @@ async fn flag_second_rail(
     observation: &crate::payments::PaykitObservation,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    let first = sqlx::query(
-        "UPDATE orders SET paykit_second_rail_at = $2, updated_at = $2 \
-         WHERE id = $1 AND paykit_second_rail_at IS NULL",
-    )
-    .bind(order.id)
-    .bind(now)
-    .execute(&mut **tx)
-    .await?;
-    if first.rows_affected() != 1 {
+    if order.paykit_second_rail_at.is_some()
+        || !hold_for_operator(tx, order, observation, now).await?
+    {
         return Ok(false);
     }
+    sqlx::query("UPDATE orders SET paykit_second_rail_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(order.id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(true)
+}
+
+/// Whether an operator has this payment as confirmed money, in the entry `held`
+/// or in one held before it.
+fn on_record(held: &Value, payment: &crate::payments::PaykitObservation) -> bool {
+    let details = &held["observation"];
+    let seen = details.get("observation").unwrap_or(details);
+    let same_transaction = payment.txid.as_deref().is_none_or(|txid| {
+        seen["txid"]
+            .as_str()
+            .is_some_and(|seen| seen.eq_ignore_ascii_case(txid))
+    });
+    let same_amount = seen["observed_units"]
+        .as_u64()
+        .zip(payment.observed_units)
+        .is_none_or(|(seen, units)| seen == units);
+    let confirmed = matches!(
+        held["review_reason"].as_str(),
+        Some("payment_settled" | "other_rail")
+    );
+    confirmed && same_transaction && same_amount
+        || details
+            .get("held_before")
+            .is_some_and(|before| on_record(before, payment))
+}
+
+/// Holds a payment that the order can't take for an operator, on its request.
+/// One that comes after another payment of the request, decided or not, brings
+/// the request back to the operator, with what was held before beside it.
+/// Returns false if the operator has the payment already, or if the order lacks
+/// the request to hold it on. The caller holds the order row.
+async fn hold_for_operator(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &crate::model::OrderRow,
+    observation: &crate::payments::PaykitObservation,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
     crate::paykit_attempts::record_released_attempt(tx, order.id, now).await?;
-    let details = serde_json::json!({
+    let held: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_strip_nulls(jsonb_build_object('review_reason', review_reason, \
+             'observation', observation, 'resolution_outcome', resolution_outcome, \
+             'resolution_note', resolution_note, 'resolved_by', resolved_by, \
+             'resolved_at', resolved_at)) \
+         FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND invoice_id = $2 AND state IN ('needs_review', 'resolved') \
+         FOR UPDATE",
+    )
+    .bind(order.id)
+    .bind(order.paykit_invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let mut details = serde_json::json!({
         "status": "second_rail",
         "paid_asset": order.payment_asset,
         "observed_at": now,
         "observation": observation,
     });
-    sqlx::query(
+    if let Some(held) = held {
+        if on_record(&held, observation) {
+            return Ok(false);
+        }
+        details["held_before"] = held;
+    }
+    let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
-         review_reason = 'payment_settled', observation = $3, closed_at = $4 \
-         WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
+         review_reason = 'payment_settled', observation = $3, closed_at = $4, \
+         resolution_outcome = NULL, resolution_note = NULL, resolved_by = NULL, \
+         resolved_at = NULL WHERE order_id = $1 AND invoice_id = $2",
     )
     .bind(order.id)
     .bind(order.paykit_invoice_id)
@@ -5406,12 +5463,21 @@ async fn flag_second_rail(
     .bind(now)
     .execute(&mut **tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        tracing::error!(
+            order_id = %order.id,
+            other_rail = ?observation.asset,
+            code = "paykit_second_rail_not_recorded",
+            "ALERT money confirmed that did not pay the order of its request could not be held for review"
+        );
+        return Ok(false);
+    }
     tracing::error!(
         order_id = %order.id,
         paid_asset = ?order.payment_asset,
         other_rail = ?observation.asset,
         code = "paykit_second_rail_paid_after_settlement",
-        "ALERT money confirmed on the rail that did not pay a settled order; held for review"
+        "ALERT money confirmed that did not pay the order of its request; held for review"
     );
     Ok(true)
 }
