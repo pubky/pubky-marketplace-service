@@ -39,7 +39,9 @@ poll asks the same once before, in a transaction of its own that locks nothing
 else. The lock comes before the refund hash, the seller lock and every
 reservation, drop, listing and variant row. Two orders with one transfer hold
 different rows and serialize at this lock; the second sees what the first
-decided. Nothing waits for another order's row while holding it.
+decided. Nothing waits for another order's row while holding it. A poll that
+ends a review applies the rest of its report in the same transaction, so it can
+hold the lock of the review's transfer and then take that of a newer one.
 `single_paykit_bind_test` runs two refunds, and a refund and a settlement, over
 one transfer at once.
 

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::clock::format_timestamp;
@@ -153,11 +153,11 @@ pub async fn transfer_counts_elsewhere(
 /// [`transfer_counts_elsewhere`] before a report is applied: if it does, the
 /// report is read as one without the transfer.
 pub async fn reported_transfer_counts_elsewhere(
-    pool: &PgPool,
+    db: &mut PgConnection,
     order_id: Uuid,
     usdt: &PaykitUsdtObservation,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let elsewhere = transfer_counts_elsewhere(&mut tx, order_id, usdt).await?;
     tx.rollback().await?;
     Ok(elsewhere)

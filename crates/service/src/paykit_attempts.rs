@@ -314,7 +314,7 @@ async fn apply_attempt_status(
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
             let elsewhere = usdt.included()
                 && refund_destination::reported_transfer_counts_elsewhere(
-                    &state.pool,
+                    &mut *state.pool.acquire().await?,
                     attempt.order_id,
                     &usdt,
                 )

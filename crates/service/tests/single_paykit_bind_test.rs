@@ -407,6 +407,55 @@ async fn active_order(f: &Fixture) -> Active {
     }
 }
 
+/// The same for the winner of a test's n-th auction, whose item is held by the
+/// reservation. It offers as much USDT as the other orders.
+async fn active_auction_order(f: &Fixture, n: u64) -> Active {
+    let pool = &f.app.pool;
+    let (order_id, _) = auction_winning_order(&f.app, &f.seller, &f.buyer, n).await;
+    let now = f.app.clock.now();
+    f.fx.set_body(fx_body(RATE, now.timestamp_millis()));
+    seed_fx_samples(pool, now).await;
+    let (status, body) = send(
+        f.app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{order_id}/payment-method"),
+        Some(&f.buyer.token),
+        &json!({
+            "method": "paykit",
+            "delivery_address_envelope": {
+                "key_id": TEST_DELIVERY_KEY_ID,
+                "envelope": test_envelope(1),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drain(f).await;
+    sqlx::query(
+        "UPDATE orders SET paykit_payment_amounts = \
+         jsonb_set(paykit_payment_amounts, '{USDT}', to_jsonb($2::bigint)) WHERE id = $1",
+    )
+    .bind(uuid(&order_id))
+    .bind(i64::try_from(TOTAL_USDT_UNITS).expect("units"))
+    .execute(pool)
+    .await
+    .expect("offered USDT");
+    let bound = facts(pool, &order_id).await;
+    let payment_id = sqlx::query_scalar("SELECT id::text FROM payments WHERE order_id = $1")
+        .bind(uuid(&order_id))
+        .fetch_one(pool)
+        .await
+        .expect("payment row");
+    Active {
+        invoice: bound.paykit_invoice_id.expect("invoice pinned"),
+        deadline: bound.paykit_expires_at.expect("deadline pinned"),
+        order: PendingOrder {
+            order_id,
+            payment_id,
+        },
+    }
+}
+
 /// The poll instant for the n-th poll of a test: every call is past the
 /// previous call's poll interval.
 fn at(n: i64) -> DateTime<Utc> {
@@ -1847,29 +1896,11 @@ async fn a_late_usdt_transfer_paykit_did_not_credit_waits_for_the_seller(pool: P
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn an_auction_winners_uncredited_usdt_is_reviewed_while_the_item_is_held(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;
-    let (order_id, _) = auction_winning_order(&f.app, &f.seller, &f.buyer, 1).await;
-    let now = f.app.clock.now();
-    f.fx.set_body(fx_body(RATE, now.timestamp_millis()));
-    seed_fx_samples(&pool, now).await;
-    let (status, body) = send(
-        f.app.router.clone(),
-        "POST",
-        &format!("/v0/orders/{order_id}/payment-method"),
-        Some(&f.buyer.token),
-        &json!({
-            "method": "paykit",
-            "delivery_address_envelope": {
-                "key_id": TEST_DELIVERY_KEY_ID,
-                "envelope": test_envelope(1),
-            },
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    drain(&f).await;
-    let bound = facts(&pool, &order_id).await;
-    let invoice = bound.paykit_invoice_id.expect("invoice pinned");
-    let deadline = bound.paykit_expires_at.expect("deadline pinned");
+    let Active {
+        order: PendingOrder { order_id, .. },
+        invoice,
+        deadline,
+    } = active_auction_order(&f, 1).await;
 
     f.paykit.set_marketplace_status(
         invoice,
@@ -2838,6 +2869,216 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
             assert_expires_unpaid(&f, &first, case).await;
         }
         assert_unpaid(&f, &first, "expired", case).await;
+    }
+}
+
+/// What is there of the order's own when its review ends.
+#[derive(Clone, Copy, Debug)]
+enum Money {
+    Bitcoin,
+    BitcoinInNoBlock,
+    AnotherTransfer,
+}
+
+/// Ends the review of `active` at `now` with a payment there, when only that
+/// review still kept the item. The sweeps come right after the poll, as in the
+/// worker. The order ends paid.
+async fn assert_payment_keeps_the_item(
+    f: &Fixture,
+    active: &Active,
+    seller_confirms: bool,
+    money: Money,
+    now: DateTime<Utc>,
+    case: &str,
+) {
+    let order_id = &active.order.order_id;
+    let poll_and_sweep = |now| async move {
+        poll_now(&f.app, now).await;
+        expire_due_payment_windows(&f.app.state, now)
+            .await
+            .expect("expiry runs");
+        expire_due_reservations(&f.app.pool, now)
+            .await
+            .expect("sweep");
+    };
+    assert_eq!(
+        payment_and_reason(&f.app.pool, order_id).await.0,
+        "manual_review",
+        "{case}"
+    );
+    let hold = hold_expires_at(&f.app.pool, order_id).await;
+    assert!(hold.is_none_or(|hold| hold <= now), "{case}: {hold:?}");
+
+    let mut paid = bitcoin_beside(active, None, "BTC");
+    if matches!(money, Money::AnotherTransfer) {
+        let mut leg = usdt_leg(1, true, true, false);
+        leg["tx_hash"] = json!(format!("0x{0}{0}", uuid(order_id).simple()));
+        paid = usdt_status(active.invoice, active.deadline, leg);
+    }
+    let mut status = paid.clone();
+    if matches!(money, Money::BitcoinInNoBlock) {
+        status["payment_state"] = json!("detected");
+        status["bitcoin"] = bitcoin_leg(0, true);
+        status["paid_asset"] = Value::Null;
+    }
+    f.paykit.set_marketplace_status(active.invoice, status);
+    poll_and_sweep(now).await;
+    let stored: (String, String, bool) = sqlx::query_as(
+        "SELECT o.state, o.paykit_request_state, COALESCE(r.status = 'active', o.stock_held) \
+         FROM orders o LEFT JOIN reservations r ON r.listing_aggregate_id = o.auction_aggregate_id \
+         WHERE o.id = $1",
+    )
+    .bind(uuid(order_id))
+    .fetch_one(&f.app.pool)
+    .await
+    .expect("order row");
+    let (state, request_state) = match (seller_confirms, money) {
+        (true, _) => ("pending_payment", "awaiting_seller_confirmation"),
+        (false, Money::BitcoinInNoBlock) => ("pending_payment", "detected"),
+        (false, _) => ("paid", "confirmed"),
+    };
+    let held = state == "pending_payment";
+    assert_eq!(stored, (state.into(), request_state.into(), held), "{case}");
+
+    f.paykit.set_marketplace_status(active.invoice, paid);
+    poll_and_sweep(now + Duration::minutes(10)).await;
+    if seller_confirms {
+        let (status, body) = confirm(f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
+    if matches!(money, Money::AnotherTransfer) {
+        let stored = facts(&f.app.pool, order_id).await;
+        assert_eq!(stored.state, "paid", "{case}");
+        assert_eq!(stored.payment_asset.as_deref(), Some("USDT"), "{case}");
+    } else {
+        assert_paid_with_bitcoin(f, active, case).await;
+    }
+}
+
+/// A payment is there when a review ends, and the payment window is long over.
+/// It counts in the same poll, so no sweep releases the item before that.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_at_the_end_of_a_review_keeps_the_item(pool: PgPool) {
+    const MONEY: [Money; 3] = [
+        Money::Bitcoin,
+        Money::BitcoinInNoBlock,
+        Money::AnotherTransfer,
+    ];
+    for n in 0..36_usize {
+        let [auction, seller_confirms] = [1, 2].map(|bit| n & bit != 0);
+        let money = MONEY[n / 4 % 3];
+        let hold = ["over", "over for days", "none"][n / 12];
+        let case =
+            format!("{money:?}, auction {auction}, seller confirms {seller_confirms}, hold {hold}");
+        let f = if seller_confirms {
+            seller_fixture(pool.clone()).await
+        } else {
+            fixture(pool.clone(), Setup::both()).await
+        };
+        let first = if auction {
+            active_auction_order(&f, n as u64).await
+        } else {
+            active_order(&f).await
+        };
+        report_late_transfer(&f, &first, None);
+        poll_now(&f.app, at(1)).await;
+        not_polled_before(&f, &first, 4).await;
+        let second = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        poll_now(&f.app, at(3)).await;
+
+        let mut now = first.deadline + Duration::hours(2);
+        if hold == "over for days" {
+            now += Duration::days(3);
+        }
+        if hold == "none" {
+            sqlx::query("UPDATE orders SET hold_expires_at = NULL WHERE id = $1")
+                .bind(uuid(&first.order.order_id))
+                .execute(&pool)
+                .await
+                .expect("no hold");
+        }
+        assert_payment_keeps_the_item(&f, &first, seller_confirms, money, now, &case).await;
+    }
+}
+
+/// The review ends in one step with the payment. When the payment fails, the
+/// order is still in review, and the next poll does both.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_review_ends_only_together_with_the_bitcoin_that_is_there(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    let order_id = &first.order.order_id;
+    not_polled_before(&f, &first, 4).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    poll_now(&f.app, at(3)).await;
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_payment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'the payment fails'; END $$; \
+         CREATE TRIGGER fail_payment BEFORE UPDATE ON payments \
+         FOR EACH ROW WHEN (NEW.state = 'confirmed') EXECUTE FUNCTION fail_payment();",
+    )
+    .execute(&pool)
+    .await
+    .expect("fault trigger");
+    f.paykit
+        .set_marketplace_status(first.invoice, bitcoin_beside(&first, None, "BTC"));
+    poll_now(&f.app, at(5)).await;
+    assert_eq!(
+        payment_and_reason(&pool, order_id).await,
+        ("manual_review".into(), Some("late_settlement".into()))
+    );
+    let stored = facts(&pool, order_id).await;
+    assert_eq!(stored.payment_asset.as_deref(), Some("USDT"));
+
+    sqlx::query("DROP TRIGGER fail_payment ON payments")
+        .execute(&pool)
+        .await
+        .expect("fault trigger dropped");
+    poll_now(&f.app, at(6)).await;
+    assert_paid_with_bitcoin(&f, &first, "the next poll").await;
+}
+
+/// The seller let their day to confirm a transfer pass, which leaves the order
+/// in review without a hold. The transfer then counts for another order.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_keeps_the_item_after_the_sellers_day_ran_out(pool: PgPool) {
+    for (n, auction, money) in [
+        (1, false, Money::Bitcoin),
+        (2, false, Money::BitcoinInNoBlock),
+        (3, true, Money::Bitcoin),
+        (4, true, Money::BitcoinInNoBlock),
+        (5, true, Money::AnotherTransfer),
+    ] {
+        let case = format!("{money:?}, auction {auction}");
+        let f = seller_fixture(pool.clone()).await;
+        let first = late_transfer_in_review(&f).await;
+        not_polled_before(&f, &first, 9).await;
+        let second = if auction {
+            active_auction_order(&f, n).await
+        } else {
+            active_order(&f).await
+        };
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        poll_now(&f.app, at(2)).await;
+        report_transfer(&f, &first, &second, usdt_leg(1, true, false, false));
+        poll_now(&f.app, at(3)).await;
+        let (status, body) = try_refund(&f, &first).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+
+        let now = at(4) + Duration::hours(24);
+        let routed = marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+            &f.app.state,
+            now,
+        )
+        .await
+        .expect("window reaper runs");
+        assert_eq!(routed, 1, "{case}");
+        let hold = hold_expires_at(&pool, &second.order.order_id).await;
+        assert_eq!(hold, None, "{case}");
+        assert_payment_keeps_the_item(&f, &second, true, money, now, &case).await;
     }
 }
 
