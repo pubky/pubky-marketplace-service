@@ -372,15 +372,6 @@ impl PaykitUsdtObservation {
         self.included() && self.amount_matched && self.paid_on_time
     }
 
-    /// Reads the transfer as paykit-server reports one that it credited to
-    /// something else: it doesn't pay the order and names no refund address.
-    pub fn mark_used_elsewhere(&mut self) {
-        self.payment_address = None;
-        self.amount_matched = false;
-        self.paid_on_time = false;
-        self.not_credited = Some(BitcoinReviewNotice::UsedElsewhere);
-    }
-
     /// The observation as the shared observation facts carry it.
     pub fn as_observation(&self) -> PaykitObservation {
         PaykitObservation {
@@ -2255,6 +2246,10 @@ impl PaykitClient {
             Some("accepted" | "proof_submitted" | "active_recurring")
         );
         let usdt = multi_asset.usdt;
+        // A transfer that paid for something else is no payment of this order.
+        let used_elsewhere = body
+            .usdt_arbitrum
+            .is_some_and(|usdt| usdt.not_credited.as_deref() == Some("used_elsewhere"));
         let bitcoin_outcome = match body.bitcoin {
             None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected { payment_deadline },
             None => {
@@ -2333,7 +2328,7 @@ impl PaykitClient {
                 }
             }
         };
-        let outcome = match usdt {
+        let outcome = match usdt.filter(|_| !used_elsewhere) {
             Some(usdt) => PaykitStatusOutcome::UsdtObserved {
                 usdt,
                 bitcoin: Box::new(bitcoin_outcome),
@@ -2394,7 +2389,6 @@ impl PaykitClient {
                     // A reason this version does not know is reviewed like
                     // the wrong amount.
                     not_credited: match usdt.not_credited.as_deref() {
-                        Some("used_elsewhere") => Some(BitcoinReviewNotice::UsedElsewhere),
                         Some("late" | "request_ended" | "seller_disconnected") => {
                             Some(BitcoinReviewNotice::LateSettlement)
                         }

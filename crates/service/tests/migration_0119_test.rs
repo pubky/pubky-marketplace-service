@@ -30,17 +30,19 @@ async fn insert(pool: &PgPool, review_reason: Option<&str>) -> Result<(), sqlx::
     .map(|_| ())
 }
 
-const REVIEW_REASONS: [&str; 6] = [
+/// The check allows it; the service has no notice for it.
+const UNUSED: &str = "used_elsewhere";
+
+const REVIEW_REASONS: [&str; 5] = [
     "late_settlement",
     "amount_mismatch",
-    "used_elsewhere",
     "confirmation_failed",
     "seller_confirmation_window_elapsed",
     "seller_response_overdue",
 ];
 
 #[test]
-fn the_notice_vocabulary_is_the_0119_check() {
+fn the_notice_vocabulary_is_in_the_0119_check() {
     let notices: Vec<&str> = BitcoinReviewNotice::ALL
         .into_iter()
         .map(BitcoinReviewNotice::as_str)
@@ -52,12 +54,17 @@ fn the_notice_vocabulary_is_the_0119_check() {
             Some(reason)
         );
     }
-    assert_eq!(BitcoinReviewNotice::parse("refund_required"), None);
+    for reason in ["refund_required", UNUSED] {
+        assert_eq!(BitcoinReviewNotice::parse(reason), None);
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn migration_0119_bounds_notification_review_reasons_and_is_rerunnable(pool: PgPool) {
-    for reason in std::iter::once(None).chain(REVIEW_REASONS.map(Some)) {
+    for reason in [None, Some(UNUSED)]
+        .into_iter()
+        .chain(REVIEW_REASONS.map(Some))
+    {
         insert(&pool, reason)
             .await
             .unwrap_or_else(|error| panic!("{reason:?} must insert: {error}"));

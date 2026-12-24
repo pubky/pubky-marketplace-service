@@ -1297,31 +1297,39 @@ working unchanged (Bitcoin only, its projection unchanged).
   block does not count for its request although the amount is right
   (`usdt_arbitrum.not_credited`, with `amount_matched` false). The payment goes
   to `manual_review` and the seller decides; it never completes the order.
-  `used_elsewhere` (the transfer already paid for something else) is a
-  `review_reason` of its own. `late`, `request_ended` and
-  `seller_disconnected` are reviewed as `late_settlement`, and an unknown value
-  as `amount_mismatch`.
+  `late`, `request_ended` and `seller_disconnected` are reviewed as
+  `late_settlement`, and an unknown value as `amount_mismatch`. A transfer that
+  already paid for something else (`used_elsewhere`) is no payment: the status
+  is read as one without USDT.
 - **One transfer for several orders.** A buyer can report the same transfer for
   more than one order, and Paykit can credit one that was too late for an
   earlier order to a later one. It counts once here: as soon as it is credited
-  to an order, or a seller has accepted or refunded it on one, it is
-  `used_elsewhere` on every other. An order closed as `abandoned` without a
-  refund doesn't count. The order keeps what Paykit said of the transfer
-  (`paykit_observation`: its hash, its amount and `credited`), and the check
-  runs in the transaction that settles, resolves or refunds an order, one at a
-  time for each transfer. An order already in review, or closed as `abandoned`
-  without a refund, takes the reason and the seller is told again. A refund is
-  refused there with that reason (409), and so is accepting the transfer while
-  the order doesn't show the reason yet; a seller who was told can still
-  resolve as `paid` to give the item away. A seller can't confirm such an order
-  either (`confirmation_observation_mismatch`): it goes to review. An order from
-  before the service kept Paykit's word is refused in the same way until the
-  next report brings it. One transaction can carry several transfers: orders
-  that show the same hash count as having one each if the amounts differ, if
-  Paykit has credited both, or if neither is credited and Paykit names an
-  address on both. In any other case only one of them counts: money that did
-  arrive twice is returned from the wallet and the order resolved as
-  `abandoned`.
+  to an order, or a seller has accepted or refunded it on one, it is no payment
+  of any other. That order goes on waiting and expires as usual, Bitcoin beside
+  the transfer counts as if it had come alone, and nobody is asked. An order
+  closed as `abandoned` without a refund doesn't count. The order keeps what
+  Paykit said of the transfer (`paykit_observation`: its hash, its amount and
+  `credited`), and the check runs in the transaction that settles, resolves or
+  refunds an order, one at a time for each transfer. If the transfer comes to
+  count for another order while one waits for its seller's decision, or after
+  its review was closed as `abandoned` without a refund, the next poll ends
+  that review (`payment.review_ended`): the payment is `awaiting_entitlement`
+  again, or `expired` if the order has ended, and the order shows no transfer.
+  Until then the transfer is neither accepted nor refunded there (409,
+  `not_in_manual_review`), and a seller can't confirm an order that waits with
+  it (`confirmation_observation_mismatch`). Any other payment that is there
+  when the review ends, Bitcoin or another transfer, counts in the same
+  transaction, and while it waits for a block the item stays reserved for
+  another day. Once the seller has closed the review, or an operator has a
+  payment of the request, such a payment goes to an operator instead
+  ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)), and
+  the review ends a day after the payment deadline at the earliest, because the
+  order isn't polled after it. A transfer that Paykit only stops
+  showing during a review ends nothing: it is marked `disappeared` and the
+  seller decides. One transaction can carry several transfers: orders that show
+  the same hash count as having one each if the amounts differ, if Paykit has
+  credited both, or if neither is credited and Paykit names an address on both.
+  In any other case only one of them counts.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`
@@ -1343,8 +1351,7 @@ working unchanged (Bitcoin only, its projection unchanged).
 - **Both rails paid.** Money confirmed on both rails before the order settled
   routes the payment to the existing manual-review path (`amount_mismatch`,
   the seller notified, the hold kept): the rail paykit-server names as paid
-  first is the order's paid rail (none if that is a transfer that counts for
-  another order), the other rail is named beside it in the
+  first is the order's paid rail, the other rail is named beside it in the
   seller's `paykit_observation` (`other_rail_asset`, `other_rail_amount`,
   `other_rail_reference`), and nothing is refunded or settled automatically.
   Money on the other rail after the order settled, or while a USDT payment
@@ -1362,8 +1369,7 @@ working unchanged (Bitcoin only, its projection unchanged).
   resolve as `paid`) and `refund_amount_unrecordable` (a USD order
   whose USDT terms carry no paid exponent that converts to cents, or that
   received less than one cent, so the amount cannot be recorded as a refund:
-  return it from the wallet and resolve as `abandoned`). The fourth is
-  `used_elsewhere` (see "One transfer for several orders"). A USDT amount
+  return it from the wallet and resolve as `abandoned`). A USDT amount
   between two cents is not refused: it is recorded as the lower cent, as
   `refund.record_external` caps it. Less than one cent caps
   `refund.record_external` at 0, so a seller's record is refused as well.
@@ -1449,11 +1455,10 @@ USDT rail); every other order is unchanged. It is not gated by
   `refunded` resolution toward Paykit is an annotation only (it does not verify
   or execute a refund).
 - **Refusals** (closed `error.reason` tokens): `invalid_refund_destination`
-  (422), `refund_destination_required` (409), `invalid_refund_reference`
-  (422) and `used_elsewhere` (409); on every rail, `refund_unit_mismatch`
-  (409, the `amount_unit` sent is not the order's `refund_cap.unit`) and
-  `refund_unit_required` (409, a sats refund of a fiat-priced order sent
-  without `amount_unit`). A wrong sender, order method or payment state is a
+  (422), `refund_destination_required` (409) and `invalid_refund_reference`
+  (422); on every rail, `refund_unit_mismatch` (409, the `amount_unit` sent is
+  not the order's `refund_cap.unit`) and `refund_unit_required` (409, a sats
+  refund of a fiat-priced order sent without `amount_unit`). A wrong sender, order method or payment state is a
   plain `UNAUTHORIZED` or `INVALID_STATE`.
 - **Storage.** `order_refund_destinations` (migration 0054), one row per order.
 
