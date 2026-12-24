@@ -210,6 +210,19 @@ async fn a_review_without_a_form_leaves_the_refund_to_the_command(pool: PgPool) 
         .execute(&app.pool)
         .await
         .expect("a payment in review");
+        if adapter == "paypal" {
+            // The buyer had started to pay with Paykit before.
+            sqlx::query(
+                "UPDATE orders SET paykit_api = 'upstream', \
+                 paykit_invoice_id = gen_random_uuid(), paykit_request_reference = 'request', \
+                 paykit_payment_reference = gen_random_uuid(), paykit_operation_id = 'upstream-op', \
+                 paykit_payment_window_seconds = 1800, paykit_asset = 'BTC' WHERE id = $1::uuid",
+            )
+            .bind(&order_id)
+            .execute(&app.pool)
+            .await
+            .expect("a request's pins");
+        }
         assert_eq!(
             record(&app, &seller, &order_id, SAT_PAYABLE_SATS, Some("sat")).await,
             Ok(()),
