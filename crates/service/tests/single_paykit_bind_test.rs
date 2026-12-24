@@ -1889,6 +1889,55 @@ async fn held_attempts(pool: &PgPool, order_id: &str) -> Vec<(String, Option<Str
     .expect("held attempts")
 }
 
+/// An entry of the order's own request among the released ones, in this state.
+async fn record_released_request(pool: &PgPool, order_id: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO paykit_superseded_attempts \
+         (order_id, invoice_id, reference, paykit_api, payment_reference, operation_id, \
+          payment_window_seconds, asset, total_sats, released_at, state, closed_at, \
+          review_reason, observation, resolution_outcome, resolution_note, resolved_by, \
+          resolved_at) \
+         SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, \
+          paykit_payment_reference, paykit_operation_id, paykit_payment_window_seconds, \
+          paykit_asset, paykit_total_sats, $2, $3, CASE WHEN $3 <> 'watching' THEN $2 END, \
+          CASE WHEN $3 = 'resolved' THEN 'detected_unconfirmed' END, \
+          CASE WHEN $3 = 'resolved' THEN jsonb_build_object('txid', $4) END, \
+          CASE WHEN $3 = 'resolved' THEN 'dismissed' END, \
+          CASE WHEN $3 = 'resolved' THEN 'dropped' END, \
+          CASE WHEN $3 = 'resolved' THEN 'operator' END, \
+          CASE WHEN $3 = 'resolved' THEN $2 END \
+         FROM orders WHERE id = $1",
+    )
+    .bind(uuid(order_id))
+    .bind(at(0))
+    .bind(state)
+    .bind(BTC_TXID)
+    .execute(pool)
+    .await
+    .expect("released request");
+}
+
+/// The transactions of the payments an operator has of the order, the newest
+/// one first.
+async fn with_operator(pool: &PgPool, order_id: &str) -> Vec<String> {
+    let entry: Option<Value> = sqlx::query_scalar(
+        "SELECT observation FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND state = 'needs_review' AND review_reason = 'payment_settled'",
+    )
+    .bind(uuid(order_id))
+    .fetch_optional(pool)
+    .await
+    .expect("operator's entry");
+    let mut payments = vec![];
+    let mut entry = entry.as_ref();
+    while let Some(details) = entry {
+        let seen = details.get("observation").unwrap_or(details);
+        payments.push(seen["txid"].as_str().expect("a transaction").to_owned());
+        entry = details.pointer("/held_before/observation");
+    }
+    payments
+}
+
 /// A transfer that Paykit says has paid for something else.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_used_elsewhere_pays_nothing(pool: PgPool) {
@@ -2049,6 +2098,11 @@ async fn not_credited_never_decides_whether_usdt_pays(pool: PgPool) {
 /// The transaction of a transfer the buyer sent for this order.
 fn transfer_for(active: &Active) -> String {
     format!("0x{0}{0}", active.invoice.simple())
+}
+
+/// The transaction of a second transfer the buyer sent for this order.
+fn second_transfer_for(active: &Active) -> String {
+    format!("0x{0}{0}", uuid(&active.order.order_id).simple())
 }
 
 /// Reports the order's transfer as too late, with the address paykit-server
@@ -2520,53 +2574,43 @@ async fn a_transfer_that_moved_on_is_neither_accepted_nor_refunded(pool: PgPool)
     }
 }
 
-/// A review the seller has closed waits a day for Bitcoin before it ends. Once
-/// its transfer counts for another order, no report on that transfer changes the
-/// order meanwhile.
+/// A review the seller has closed waits a day for another payment before it
+/// ends, also when the order takes USDT only. Once its transfer counts for
+/// another order, no report on that transfer changes the order meanwhile.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_closed_review_follows_no_transfer_that_moved_on(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let first = late_transfer_in_review(&f).await;
-    let order_id = &first.order.order_id;
-    resolve_review(&f, order_id, "abandoned").await;
-    not_polled_before(&f, &first, 3).await;
-    let second = active_order(&f).await;
-    report_paid_by_the_transfer_for(&f, &first, &second);
-    poll_now(&f.app, at(2)).await;
-    assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+    for bitcoin in [true, false] {
+        let case = format!("takes Bitcoin {bitcoin}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let assets = json!({ "bitcoin_enabled": bitcoin, "usdt_enabled": true });
+        put_config(&f.app, &f.seller.token, assets).await;
+        let first = late_transfer_in_review(&f).await;
+        let order_id = &first.order.order_id;
+        let sats = facts(&pool, order_id).await.paykit_total_sats;
+        assert_eq!(sats.is_some(), bitcoin, "{case}");
+        resolve_review(&f, order_id, "abandoned").await;
+        not_polled_before(&f, &first, 3).await;
+        let second = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
 
-    let before = read_order(&f, &f.seller.token, order_id).await;
-    assert_eq!(before["payment_finality"], json!("pending"));
-    let used_elsewhere = mismatched_usdt_status(&first, not_credited_leg("used_elsewhere", false));
-    let nothing = nothing_observed(first.invoice, first.deadline);
-    for (poll, status) in [(4, nothing), (5, used_elsewhere)] {
-        f.paykit.set_marketplace_status(first.invoice, status);
-        assert_eq!(poll_now(&f.app, at(poll)).await, 0, "poll {poll}");
-        let after = read_order(&f, &f.seller.token, order_id).await;
-        assert_eq!(after, before, "poll {poll}");
+        let before = read_order(&f, &f.seller.token, order_id).await;
+        assert_eq!(before["payment_finality"], json!("pending"), "{case}");
+        let used_elsewhere =
+            mismatched_usdt_status(&first, not_credited_leg("used_elsewhere", false));
+        let nothing = nothing_observed(first.invoice, first.deadline);
+        for (poll, status) in [(4, nothing), (5, used_elsewhere)] {
+            f.paykit.set_marketplace_status(first.invoice, status);
+            assert_eq!(poll_now(&f.app, at(poll)).await, 0, "{case}, poll {poll}");
+            let after = read_order(&f, &f.seller.token, order_id).await;
+            assert_eq!(after, before, "{case}, poll {poll}");
+        }
+
+        poll_now(&f.app, first.deadline + Duration::hours(24)).await;
+        assert_unpaid(&f, &first, "expired", &case).await;
+        assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
     }
-
-    poll_now(&f.app, first.deadline + Duration::hours(24)).await;
-    assert_unpaid(&f, &first, "expired", "no Bitcoin came").await;
-}
-
-/// The same on an order that takes USDT only: no Bitcoin can come, so the review
-/// ends with the first report.
-#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_closed_review_of_an_order_without_bitcoin_ends_at_once(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let only_usdt = json!({ "bitcoin_enabled": false, "usdt_enabled": true });
-    put_config(&f.app, &f.seller.token, only_usdt).await;
-    let first = late_transfer_in_review(&f).await;
-    let order_id = &first.order.order_id;
-    assert_eq!(facts(&pool, order_id).await.paykit_total_sats, None);
-    resolve_review(&f, order_id, "abandoned").await;
-    not_polled_before(&f, &first, 3).await;
-    let second = active_order(&f).await;
-    report_paid_by_the_transfer_for(&f, &first, &second);
-    poll_now(&f.app, at(2)).await;
-    poll_now(&f.app, at(4)).await;
-    assert_unpaid(&f, &first, "expired", "the first").await;
 }
 
 /// A transfer on time that Paykit didn't credit goes to review at once. It
@@ -2917,27 +2961,12 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
         if case.starts_with("cancelled, ") && case.contains("watched") {
             // As after a cancellation while the request was prepared, if Paykit
             // had published it. No operator has anything of it.
-            sqlx::query(
-                "INSERT INTO paykit_superseded_attempts \
-                 (order_id, invoice_id, reference, paykit_api, payment_reference, \
-                  operation_id, payment_window_seconds, asset, total_sats, released_at, state, \
-                  closed_at) \
-                 SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, \
-                 paykit_payment_reference, paykit_operation_id, \
-                 paykit_payment_window_seconds, paykit_asset, paykit_total_sats, $2, $3, \
-                 CASE WHEN $3 <> 'watching' THEN $2 END \
-                 FROM orders WHERE id = $1",
-            )
-            .bind(uuid(order_id))
-            .bind(at(0))
-            .bind(if case.ends_with("still watched") {
+            let state = if case.ends_with("still watched") {
                 "watching"
             } else {
                 "closed_unpaid"
-            })
-            .execute(&pool)
-            .await
-            .expect("watched attempt");
+            };
+            record_released_request(&pool, order_id, state).await;
         }
         let with_operator_since = facts(&pool, order_id).await.paykit_second_rail_at;
         not_polled_before(&f, &first, 4).await;
@@ -2987,6 +3016,7 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
             beside,
         );
         assert_eq!(held, [operator], "{case}");
+        poll_now(&f.app, first.deadline + Duration::hours(26)).await;
         if !abandoned {
             let since = facts(&pool, order_id).await.paykit_second_rail_at;
             assert_eq!(since, with_operator_since, "told once: {case}");
@@ -2994,6 +3024,108 @@ async fn bitcoin_beside_a_review_that_ended_counts_as_usual(pool: PgPool) {
             assert_expires_unpaid(&f, &first, case).await;
         }
         assert_unpaid(&f, &first, "expired", case).await;
+    }
+}
+
+/// A second transfer comes with the end of a review whose first one paid another
+/// order. It counts like Bitcoin: as if it had come alone, or for an operator
+/// once the seller has closed the review or an operator has a payment. That is
+/// so after the last poll for a new payment as well. If the second one counts
+/// elsewhere too, nothing paid the order.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn another_transfer_at_the_end_of_a_review_counts_as_usual(pool: PgPool) {
+    const REVIEWS: [&str; 4] = ["open", "cancelled", "abandoned", "with an operator"];
+    for n in 0..24_usize {
+        let review = REVIEWS[n % 4];
+        let late = n / 4 % 2 == 1;
+        let transfer = ["in a block", "in no block at first", "counts elsewhere"][n / 8];
+        let case = format!("{review}, {transfer}, after the last poll {late}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = if review == "cancelled" {
+            late_transfer_of_a_cancelled_order(&f).await
+        } else {
+            late_transfer_in_review(&f).await
+        };
+        let order_id = &first.order.order_id;
+        if review == "abandoned" {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+        let mut held = vec![];
+        if review == "with an operator" {
+            let mut leg = not_credited_leg("late", false);
+            leg["tx_hash"] = json!(transfer_for(&first));
+            f.paykit
+                .set_marketplace_status(first.invoice, bitcoin_beside(&first, Some(leg), "BTC"));
+            poll_now(&f.app, at(2)).await;
+            held.push(BTC_TXID.to_owned());
+        }
+        assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
+        not_polled_before(&f, &first, 5).await;
+        let paid = |active: &Active, transfer: String| {
+            let mut leg = usdt_leg(1, true, true, false);
+            leg["tx_hash"] = json!(transfer);
+            let status = usdt_status(active.invoice, active.deadline, leg);
+            f.paykit.set_marketplace_status(active.invoice, status);
+        };
+        let second = active_order(&f).await;
+        paid(&second, transfer_for(&first));
+        if transfer == "counts elsewhere" {
+            let third = active_order(&f).await;
+            paid(&third, second_transfer_for(&first));
+            poll_now(&f.app, at(4)).await;
+            assert_eq!(facts(&pool, &third.order.order_id).await.state, "paid");
+        }
+        poll_now(&f.app, at(4)).await;
+        assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+
+        let end = first.deadline + Duration::hours(25);
+        let mut poll = if late { end } else { at(6) };
+        if transfer == "in no block at first" {
+            let mut leg = usdt_leg(0, true, true, false);
+            leg["tx_hash"] = json!(second_transfer_for(&first));
+            let mut status = mismatched_usdt_status(&first, leg);
+            status["payment_state"] = json!("detected");
+            f.paykit.set_marketplace_status(first.invoice, status);
+            poll_now(&f.app, poll).await;
+            assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
+            poll += Duration::minutes(5);
+        }
+        let mut leg = not_credited_leg("late", false);
+        leg["tx_hash"] = json!(second_transfer_for(&first));
+        f.paykit
+            .set_marketplace_status(first.invoice, mismatched_usdt_status(&first, leg));
+        for n in 0..3 {
+            poll_now(&f.app, poll + Duration::minutes(5 * n)).await;
+        }
+        let ordinary = matches!(review, "open" | "cancelled");
+        if transfer != "counts elsewhere" && ordinary {
+            let expected = ("manual_review".into(), Some("late_settlement".into()));
+            assert_eq!(
+                payment_and_reason(&pool, order_id).await,
+                expected,
+                "{case}"
+            );
+            let view = read_order(&f, &f.seller.token, order_id).await;
+            assert_eq!(
+                view["paykit_observation"]["txid"],
+                json!(second_transfer_for(&first))
+            );
+            assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
+            continue;
+        }
+        if transfer != "counts elsewhere" {
+            held.insert(0, second_transfer_for(&first));
+        }
+        assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
+        poll_now(&f.app, end + Duration::hours(1)).await;
+        assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
+        let cancelled = facts(&pool, order_id).await.state == "cancelled";
+        assert_eq!(cancelled, matches!(review, "cancelled" | "abandoned"));
+        if !cancelled {
+            assert_unpaid(&f, &first, "awaiting_entitlement", &case).await;
+            assert_expires_unpaid(&f, &first, &case).await;
+        }
+        assert_unpaid(&f, &first, "expired", &case).await;
     }
 }
 
@@ -3037,7 +3169,7 @@ async fn assert_payment_keeps_the_item(
     let mut paid = bitcoin_beside(active, None, "BTC");
     if matches!(money, Money::AnotherTransfer) {
         let mut leg = usdt_leg(1, true, true, false);
-        leg["tx_hash"] = json!(format!("0x{0}{0}", uuid(order_id).simple()));
+        leg["tx_hash"] = json!(second_transfer_for(active));
         paid = usdt_status(active.invoice, active.deadline, leg);
     }
     let mut status = paid.clone();
@@ -3271,6 +3403,37 @@ async fn bitcoin_beside_an_unrefunded_transfer_is_held_for_an_operator(pool: PgP
             );
         }
         assert_eq!(payment_and_reason(&pool, order_id).await, before);
+        let (status, body) = try_refund(&f, &active).await;
+        assert_eq!(status, StatusCode::OK, "abandoned {abandoned}: {body}");
+    }
+}
+
+/// The same for another transfer. The first one stays what the seller decides on.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn another_transfer_beside_an_unrefunded_one_is_held_for_an_operator(pool: PgPool) {
+    for abandoned in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = late_transfer_in_review(&f).await;
+        let order_id = &active.order.order_id;
+        if abandoned {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+        let before = read_order(&f, &f.seller.token, order_id).await;
+        let mut leg = usdt_leg(1, true, true, true);
+        leg["tx_hash"] = json!(second_transfer_for(&active));
+        let status = usdt_status(active.invoice, active.deadline, leg);
+        f.paykit.set_marketplace_status(active.invoice, status);
+        for (poll, news) in [(2, 1), (3, 0)] {
+            let case = format!("abandoned {abandoned}, poll {poll}");
+            assert_eq!(poll_now(&f.app, at(poll)).await, news, "{case}");
+            assert_eq!(
+                with_operator(&pool, order_id).await,
+                [second_transfer_for(&active)],
+                "{case}"
+            );
+            let after = read_order(&f, &f.seller.token, order_id).await;
+            assert_eq!(after, before, "{case}");
+        }
         let (status, body) = try_refund(&f, &active).await;
         assert_eq!(status, StatusCode::OK, "abandoned {abandoned}: {body}");
     }
@@ -3575,6 +3738,36 @@ async fn money_on_the_other_rail_after_settlement_is_held_for_an_operator_once(p
         1,
         "flagged once"
     );
+}
+
+/// The order's request was released once and is its current one again. Whatever
+/// became of the released one, money on the other rail reaches an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_on_the_other_rail_is_held_whatever_became_of_the_request_before(pool: PgPool) {
+    for before in ["watching", "closed_unpaid", "resolved"] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        record_released_request(&pool, order_id, before).await;
+        let leg = usdt_leg(1, true, true, false);
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg.clone()),
+        );
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(facts(&pool, order_id).await.state, "paid", "{before}");
+        assert_eq!(with_operator(&pool, order_id).await, [""; 0], "{before}");
+
+        f.paykit
+            .set_marketplace_status(active.invoice, bitcoin_beside(&active, Some(leg), "USDT"));
+        poll_now(&f.app, at(2)).await;
+        let mut held = vec![BTC_TXID];
+        if before == "resolved" {
+            held.push(BTC_TXID);
+        }
+        assert_eq!(with_operator(&pool, order_id).await, held, "{before}");
+        assert!(facts(&pool, order_id).await.paykit_second_rail_at.is_some());
+    }
 }
 
 /// Bitcoin on time that is in no block yet is not money on a second rail, also

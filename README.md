@@ -1320,9 +1320,14 @@ working unchanged (Bitcoin only, its projection unchanged).
   again, or `expired` if the order has ended, and the order shows no transfer.
   Until then the transfer is neither accepted nor refunded there (409,
   `not_in_manual_review`), and a seller can't confirm an order that waits with
-  it (`confirmation_observation_mismatch`). Bitcoin that is there when the
-  review ends counts in the same transaction, and while it waits for a block
-  the item stays reserved for another day. A transfer that Paykit only stops
+  it (`confirmation_observation_mismatch`). Any other payment that is there
+  when the review ends, Bitcoin or another transfer, counts in the same
+  transaction, and while it waits for a block the item stays reserved for
+  another day. Once the seller has closed the review, or an operator has a
+  payment of the request, such a payment goes to an operator instead
+  ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)), and
+  the review ends a day after the payment deadline at the earliest, because the
+  order isn't polled after it. A transfer that Paykit only stops
   showing during a review ends nothing: it is marked `disappeared` and the
   seller decides. One transaction can carry several transfers: orders that show
   the same hash count as having one each if the amounts differ, if Paykit has
