@@ -3340,30 +3340,61 @@ async fn a_payment_keeps_the_item_after_the_sellers_day_ran_out(pool: PgPool) {
 }
 
 /// The transfer came after the order had ended, so its review is still polled
-/// when polls for late Bitcoin have stopped, 14 days after the deadline. The
-/// Bitcoin that is there when the review ends counts all the same.
+/// when polls for late payments have stopped, 14 days after the deadline. A
+/// payment that is there when the review ends counts all the same, and one that
+/// waits for a block is waited for.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn bitcoin_counts_when_a_review_ends_after_the_last_poll_for_it(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let first = active_order(&f).await;
-    let order_id = &first.order.order_id;
-    cancel_order(&f, &first).await;
-    report_late_transfer(&f, &first, None);
-    poll_now(&f.app, first.deadline + Duration::hours(1)).await;
-    let (state, _) = payment_and_reason(&pool, order_id).await;
-    assert_eq!(state, "manual_review");
-    let second = active_order(&f).await;
-    report_paid_by_the_transfer_for(&f, &first, &second);
-    poll_now(&f.app, at(2)).await;
-    assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+async fn a_payment_counts_when_a_review_ends_after_the_last_poll_for_it(pool: PgPool) {
+    for (bitcoin, in_no_block_at_first) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let case = format!("Bitcoin {bitcoin}, in no block at first {in_no_block_at_first}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = active_order(&f).await;
+        let order_id = &first.order.order_id;
+        cancel_order(&f, &first).await;
+        report_late_transfer(&f, &first, None);
+        poll_now(&f.app, first.deadline + Duration::hours(1)).await;
+        let review = payment_and_reason(&pool, order_id).await;
+        assert_eq!(review.0, "manual_review", "{case}");
+        let second = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
 
-    f.paykit
-        .set_marketplace_status(first.invoice, bitcoin_beside(&first, None, "BTC"));
-    let last = first.deadline + Duration::days(14);
-    for minutes in [0, 10, 20] {
-        poll_now(&f.app, last + Duration::minutes(minutes)).await;
+        let last = first.deadline + Duration::days(14);
+        let other_leg = |confirmations| {
+            let mut leg = usdt_leg(confirmations, true, false, false);
+            leg["tx_hash"] = json!(second_transfer_for(&first));
+            leg
+        };
+        if in_no_block_at_first {
+            let mut status = nothing_observed(first.invoice, first.deadline);
+            status["payment_state"] = json!("detected");
+            if bitcoin {
+                status["bitcoin"] = bitcoin_leg(0, true);
+            } else {
+                status["usdt_arbitrum"] = other_leg(0);
+            }
+            f.paykit.set_marketplace_status(first.invoice, status);
+            poll_now(&f.app, last).await;
+            assert_eq!(payment_and_reason(&pool, order_id).await, review, "{case}");
+        }
+        let status = if bitcoin {
+            bitcoin_beside(&first, None, "BTC")
+        } else {
+            mismatched_usdt_status(&first, other_leg(1))
+        };
+        f.paykit.set_marketplace_status(first.invoice, status);
+        for minutes in [10, 20, 30] {
+            poll_now(&f.app, last + Duration::minutes(minutes)).await;
+        }
+        let stored = facts(&pool, order_id).await;
+        assert_eq!(stored.state, "paid", "{case}");
+        let paid_in = if bitcoin { "BTC" } else { "USDT" };
+        assert_eq!(stored.payment_asset.as_deref(), Some(paid_in), "{case}");
+        assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
     }
-    assert_paid_with_bitcoin(&f, &first, "the first").await;
 }
 
 /// Bitcoin that is confirmed while the seller still owes the USDT is held for an

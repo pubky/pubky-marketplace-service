@@ -5205,6 +5205,11 @@ async fn end_review_without_payment(
             return Ok(told);
         }
     }
+    // Polls for a payment on its way end 14 days after the deadline, and the
+    // item is kept for one of them. Until a block has it, the review stays.
+    if on_its_way && now >= row.latest_deadline + chrono::Duration::days(13) {
+        return Ok(false);
+    }
     let request_state = if for_operator {
         "confirmed"
     } else if seen_bitcoin || money.is_some() {
