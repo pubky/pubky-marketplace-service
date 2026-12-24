@@ -5263,7 +5263,7 @@ async fn end_review_without_payment(
 ///   terminal;
 /// - money on the rail that did not pay the order, which can no longer be
 ///   taken, is held for review exactly like money on a released attempt of a
-///   settled order;
+///   settled order. So is another transfer than the one a review is about;
 /// - what a refund relies on, while the payment isn't settled
 ///   ([`refresh_unrefunded_transfer`]). Once the transfer counts for another
 ///   order, the review ends ([`end_review_without_payment`]).
@@ -5327,8 +5327,11 @@ async fn apply_settled_status(
         return Ok(changed);
     }
     let paid_on = order.payment_asset.as_deref();
+    // Another transfer of the request than the one the review is about.
+    let another =
+        usdt.filter(|usdt| unrefunded && !refund_destination::is_transfer_of(&order, usdt));
     let mut changed = false;
-    if paid_on == Some("USDT") {
+    if paid_on == Some("USDT") && another.is_none() {
         match usdt {
             Some(usdt) if usdt.finalized => {
                 changed |= set_payment_finality(&mut tx, row.id, "final", now).await?;
@@ -5365,6 +5368,18 @@ async fn apply_settled_status(
     }
     if let Some(observation) = other_rail {
         changed |= flag_second_rail(&mut tx, &order, &observation, now).await?;
+    }
+    if let Some(usdt) = another.filter(|usdt| usdt.included()) {
+        let elsewhere = refund_destination::transfer_counts_elsewhere(
+            &mut tx,
+            row.id,
+            row.paykit_invoice_id,
+            usdt,
+        )
+        .await?;
+        if !elsewhere {
+            changed |= hold_for_operator(&mut tx, &order, &usdt.as_observation(), now).await?;
+        }
     }
     if changed {
         tx.commit().await?;

@@ -3314,6 +3314,37 @@ async fn bitcoin_beside_an_unrefunded_transfer_is_held_for_an_operator(pool: PgP
     }
 }
 
+/// The same for another transfer. The first one stays what the seller decides on.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn another_transfer_beside_an_unrefunded_one_is_held_for_an_operator(pool: PgPool) {
+    for abandoned in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = late_transfer_in_review(&f).await;
+        let order_id = &active.order.order_id;
+        if abandoned {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+        let before = read_order(&f, &f.seller.token, order_id).await;
+        let mut leg = usdt_leg(1, true, true, true);
+        leg["tx_hash"] = json!(second_transfer_for(&active));
+        let status = usdt_status(active.invoice, active.deadline, leg);
+        f.paykit.set_marketplace_status(active.invoice, status);
+        for (poll, news) in [(2, 1), (3, 0)] {
+            let case = format!("abandoned {abandoned}, poll {poll}");
+            assert_eq!(poll_now(&f.app, at(poll)).await, news, "{case}");
+            assert_eq!(
+                with_operator(&pool, order_id).await,
+                [second_transfer_for(&active)],
+                "{case}"
+            );
+            let after = read_order(&f, &f.seller.token, order_id).await;
+            assert_eq!(after, before, "{case}");
+        }
+        let (status, body) = try_refund(&f, &active).await;
+        assert_eq!(status, StatusCode::OK, "abandoned {abandoned}: {body}");
+    }
+}
+
 /// paykit-server names the address only without a doubt, so it can come after
 /// the review has started, and go again.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
