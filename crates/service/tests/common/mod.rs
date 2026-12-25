@@ -41,6 +41,7 @@ use marketplace_service::http::build_router;
 use marketplace_service::locks::{
     LocksClientBinding, LocksKeys, LocksLifecycleClient, LocksLookupOutcome, LocksRuntime,
 };
+use marketplace_service::payment_attempt::MarketplaceContract;
 use marketplace_service::payments::{
     paykit_signature_preimage, PaykitApi, PaykitClient, PaykitStatusOutcome, PaykitStatusSource,
     PaymentsRuntime, PaypalIpnVerifier, SellerSecretCipher,
@@ -4581,8 +4582,8 @@ pub async fn test_app_with_payments_full(pool: PgPool) -> (TestApp, FakePaykit, 
 }
 
 /// A payments-enabled app whose Paykit client dials a live paykit-server at
-/// `paykit_base_url`. The clock starts at the current second: paykit-server
-/// refuses a payment request whose `expires_at` is in its past.
+/// `paykit_base_url`. On Paykit v0.2 that server takes only the multi-asset
+/// request. The clock starts at the current second, like the server's own.
 pub async fn test_app_with_live_paykit(pool: PgPool, paykit_base_url: &str) -> TestApp {
     let ipn = spawn_fake_paypal_ipn().await;
     let runtime = Arc::new(PaymentsRuntime {
@@ -4597,7 +4598,9 @@ pub async fn test_app_with_live_paykit(pool: PgPool, paykit_base_url: &str) -> T
     });
     let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("current second");
     let clock = Arc::new(AdjustableClock::new(now));
-    let state = AppState::new(pool.clone(), clock.clone(), Config::for_tests())
+    let mut config = Config::for_tests();
+    config.paykit_marketplace_contract = MarketplaceContract::MultiAsset;
+    let state = AppState::new(pool.clone(), clock.clone(), config)
         .with_payments(Some(runtime))
         .with_homeserver(Some(Arc::new(CommandMirrorHomeserver)));
     TestApp {
