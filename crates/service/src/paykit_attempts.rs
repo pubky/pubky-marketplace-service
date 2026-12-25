@@ -960,6 +960,10 @@ pub struct NeedsReview {
     pub invoice_id: Uuid,
     pub seller_pubky: String,
     pub buyer_pubky: String,
+    pub order_state: String,
+    /// Whether the order is on this request, so that a payment on it is the
+    /// order's unless it was held as another one.
+    pub order_on_request: bool,
     pub review_reason: String,
     /// The satoshi total the attempt asked for; NULL when it offered no
     /// Bitcoin (a USDT-only request).
@@ -968,11 +972,25 @@ pub struct NeedsReview {
     pub closed_at: DateTime<Utc>,
 }
 
+impl NeedsReview {
+    /// Whether the order is paid and nothing says that this entry is about
+    /// another payment than the one that paid it.
+    pub fn may_have_paid_the_order(&self) -> bool {
+        matches!(
+            self.review_reason.as_str(),
+            "detected_unconfirmed" | "upstream_inconsistent"
+        ) && !matches!(self.order_state.as_str(), "pending_payment" | "cancelled")
+    }
+}
+
 /// Every released attempt waiting for an operator, oldest first.
 pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, h.review_reason, \
-         h.total_sats, h.observation, h.closed_at \
+        "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, \
+         o.state AS order_state, \
+         (o.paykit_invoice_id IS NOT DISTINCT FROM h.invoice_id \
+             AND o.paykit_request_state IS NOT NULL) AS order_on_request, \
+         h.review_reason, h.total_sats, h.observation, h.closed_at \
          FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
          WHERE h.state = 'needs_review' ORDER BY h.closed_at, h.order_id, h.invoice_id",
     )
@@ -984,7 +1002,9 @@ pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewOutcome {
     /// The buyer's money was returned; the note is the external refund
-    /// reference. Allowed for every review reason.
+    /// reference. Allowed for every review reason, but not for an
+    /// `upstream_inconsistent` entry whose order has come back to the request:
+    /// the money is the order's then.
     Refunded,
     /// No refund is due; the note is the reason. Allowed for
     /// `detected_unconfirmed` and `upstream_inconsistent` only: a detection
@@ -1035,6 +1055,10 @@ pub async fn resolve_needs_review(
         anyhow::bail!("the operator must be 1 to 128 characters");
     }
     let mut tx = pool.begin().await?;
+    // An order that comes back to the request holds the same locks, so it either
+    // sees this refund or is seen here.
+    crate::workers::lock_order_payment(&mut tx, order_id).await?;
+    let order = fetch_order_for_update(&mut tx, order_id).await?;
     let reason: Option<String> = sqlx::query_scalar(
         "SELECT review_reason FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
@@ -1057,6 +1081,17 @@ pub async fn resolve_needs_review(
         anyhow::bail!(
             "{reason} is confirmed money the order did not take: it closes only as refunded \
              with the refund reference"
+        );
+    }
+    if outcome == ReviewOutcome::Refunded
+        && reason == "upstream_inconsistent"
+        && order.is_some_and(|order| is_on_request(&order, invoice_id))
+    {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "the order has come back to this request, so a payment on it is the order's: \
+             dismiss the entry. If money was returned already, tell the seller, who records \
+             that refund on the order"
         );
     }
     let resolved = sqlx::query(

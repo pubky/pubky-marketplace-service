@@ -58,12 +58,15 @@ A released attempt is first checked on the next Paykit poll pass. After each che
 
 ```bash
 # Everything waiting for review, one JSON object per line: order, invoice,
-# seller, buyer, reason, invoice total (`null` when the attempt offered no Bitcoin), frozen observation (txid,
-# confirmations, and observed sats, or for USDT observed units and the payment address if
-# Paykit named one), and when it was held.
+# seller, buyer, the order's state, whether the order is on this request
+# (`order_on_request`), reason, invoice total (`null` when the attempt offered no
+# Bitcoin), frozen observation (txid, confirmations, and observed sats, or for USDT
+# observed units and the payment address if Paykit named one), and when it was held.
 cargo run -p marketplace-service --bin paykit-attempts-admin -- list
 
 # The buyer's extra payment was returned: record the external refund reference.
+# Refused for upstream_inconsistent if the order is on this request again. Warns
+# if the order is paid and the entry may be about the payment that paid it.
 PAYKIT_ADMIN_OPERATOR=<operator> cargo run -p marketplace-service --bin paykit-attempts-admin -- \
   resolve <order_id> <invoice_id> refunded '<refund reference>'
 
@@ -79,6 +82,6 @@ For each entry:
 1. Read the persisted evidence. Money reasons carry a frozen observation (`txid`, `observed_sats`) to confirm on-chain against the invoice total; `upstream_inconsistent` carries the exact lifecycle reason instead.
 2. `payment_settled` and `other_rail`: the seller holds funds the order cannot take. Ask the seller to return them to the buyer, then record the refund reference.
 3. `detected_unconfirmed`: if the transaction was dropped or replaced, dismiss with the reason. If it has since confirmed, the buyer's money is real: have the seller refund it and resolve as `refunded` with the reference.
-4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`.
+4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request (`order_on_request`) and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`. If you returned money before the order came back, tell the seller, who records that refund on the order, and dismiss the entry.
 
 A resolution is recorded once for what the entry holds; return a payment under `held_before` too, unless it has a resolution there. Resolving an entry that is not waiting for review fails, and the row is left unchanged. `dismissed` is refused for `payment_settled` and `other_rail`, which close only as `refunded`; the database enforces the same rule.

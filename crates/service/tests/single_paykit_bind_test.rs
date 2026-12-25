@@ -5038,6 +5038,98 @@ async fn a_late_report_holds_nothing(pool: PgPool, unclear: bool) {
     assert_eq!(facts(&pool, order_id).await.state, "paid");
 }
 
+fn attempts_admin(pool: &PgPool, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_paykit-attempts-admin"))
+        .args(args)
+        .env("DATABASE_URL", test_database_url(pool))
+        .env("PAYKIT_ADMIN_OPERATOR", "operator")
+        .output()
+        .expect("admin binary runs")
+}
+
+/// What the operator is shown of the entry on this request, and what recording a
+/// refund there answers.
+fn listed_then_refunded(pool: &PgPool, order_id: &str, invoice: Uuid) -> (Value, Value, String) {
+    let list = attempts_admin(pool, &["list"]);
+    assert!(list.status.success());
+    let entry = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|entry| entry["invoice_id"] == json!(invoice))
+        .expect("the entry");
+    let invoice = invoice.to_string();
+    let refund = new_refund_hash();
+    let answer = attempts_admin(pool, &["resolve", order_id, &invoice, "refunded", &refund]);
+    let said = String::from_utf8_lossy(&answer.stderr);
+    let answer = match (answer.status.success(), said.contains("warning: ")) {
+        (true, true) => "warned",
+        (true, false) => "recorded",
+        (false, _) => "refused",
+    };
+    (
+        entry["order_state"].clone(),
+        entry["order_on_request"].clone(),
+        answer.into(),
+    )
+}
+
+/// Paykit couldn't say what a request had received, and then its order came back
+/// to it. The operator sees that. Money on the request is the order's, so no
+/// refund is recorded there, before the order is paid and after it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_records_no_refund_where_the_order_takes_the_money(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(1)).await;
+    f.paykit.clear_marketplace_status_failure();
+    paykit_answers_the_void(&f).await;
+    for state in ["cancelled", "paid"] {
+        assert_eq!(
+            listed_then_refunded(&pool, order_id, active.invoice),
+            (json!(state), json!(true), "refused".into())
+        );
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("needs_review".into(), Some("upstream_inconsistent".into()))]
+        );
+        poll_now(&f.app, at(2)).await;
+    }
+    operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
+}
+
+/// An order can be paid and still have money that goes back: a second payment, or
+/// one on a request it has left. Both refunds are recorded. If nothing says that
+/// the order was paid with other money, the operator is warned.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_records_a_refund_beside_the_payment_of_an_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let (released, active) = active_order_after_a_released_request(&f).await;
+    let order_id = &active.order.order_id;
+    let leg = usdt_leg(1, true, true, true);
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, leg.clone()),
+    );
+    poll_now(&f.app, at(1)).await;
+    f.paykit
+        .set_marketplace_status(active.invoice, bitcoin_beside(&active, Some(leg), "USDT"));
+    poll_now(&f.app, at(2)).await;
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(20)).await;
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, active.invoice),
+        (json!("paid"), json!(true), "recorded".into())
+    );
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, released),
+        (json!("paid"), json!(false), "warned".into())
+    );
+}
+
 /// An order has left two requests, and a transfer shows up on each. Two are both
 /// held for an operator. The same one is held once.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
