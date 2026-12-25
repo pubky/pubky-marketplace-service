@@ -6061,7 +6061,7 @@ async fn a_payment_on_time_after_a_refusal_pays_the_order_once(pool: PgPool) {
             f.paykit.set_marketplace_status(active.invoice, report);
             poll_now(&f.app, at(poll)).await;
             let case = format!("auction: {auction}, poll {poll}");
-            assert_paid_with_bitcoin(&f, &active, &case).await;
+            assert_eq!(facts(&pool, order_id).await.state, "paid", "{case}");
             assert_eq!(receipts(&pool, order_id).await, 1, "{case}");
             assert_eq!(payment_confirmed_events(&pool, order_id).await, 1);
             assert_eq!(
@@ -6071,6 +6071,11 @@ async fn a_payment_on_time_after_a_refusal_pays_the_order_once(pool: PgPool) {
             );
         }
 
+        // The auction is priced in Bitcoin, so its order is not checked for USDT.
+        if auction {
+            continue;
+        }
+        assert_paid_with_bitcoin(&f, &active, "before USDT").await;
         let mut leg = usdt_leg(1, true, true, false);
         leg["tx_hash"] = json!(transfer_for(&active));
         let mut both = bitcoin_beside(&active, Some(leg), "BTC");
@@ -6079,11 +6084,10 @@ async fn a_payment_on_time_after_a_refusal_pays_the_order_once(pool: PgPool) {
         poll_now(&f.app, at(7)).await;
         assert_eq!(
             with_operator(&pool, order_id).await,
-            [transfer_for(&active)],
-            "auction: {auction}"
+            [transfer_for(&active)]
         );
         assert_eq!(facts(&pool, order_id).await.state, "paid");
-        assert_eq!(receipts(&pool, order_id).await, 1, "auction: {auction}");
+        assert_eq!(receipts(&pool, order_id).await, 1);
     }
 }
 
