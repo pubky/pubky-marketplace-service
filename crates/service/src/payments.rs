@@ -266,6 +266,9 @@ pub struct PaykitObservation {
     /// A matching amount alone doesn't say so: a late transfer can have one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited: Option<bool>,
+    /// The address the transfer came from, if Paykit names it (USDT legs only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_address: Option<String>,
 }
 
 /// The validated per-poll facts: the creator's CURRENT allocation mode —
@@ -381,6 +384,7 @@ impl PaykitUsdtObservation {
             asset: Some(AcceptedAsset::Usdt),
             observed_units: self.observed_units,
             credited: Some(self.paid()),
+            payment_address: self.payment_address.clone(),
         }
     }
 }

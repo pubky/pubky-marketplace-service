@@ -194,14 +194,18 @@ pub async fn stored_transfer_counts_elsewhere(
 
 /// Whether the transfer counts for another order: it was refunded there, its
 /// seller accepted it, or Paykit credited it and that order wasn't given up. An
-/// order that has another request now is another one here too.
+/// order that has another request now is another one here too. The transfer
+/// also counts for a request it is held on for an operator, who gives it back
+/// or has done so, and for an order whose review names it beside Bitcoin: the
+/// seller gives it back whatever they decide.
 ///
 /// One transaction can carry several transfers, and a status names only the
 /// hash and the amount. Paykit credits a transfer once, and names the address
 /// of one it didn't credit on one order only. So two credited orders have a
 /// transfer each, and so have two uncredited ones with an address. An address
 /// says nothing next to a credit: the transfer may have moved there since it
-/// was read.
+/// was read. A review keeps no address of a transfer beside Bitcoin, so there
+/// only two credits tell equal ones apart.
 async fn counts_elsewhere(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
@@ -228,7 +232,28 @@ async fn counts_elsewhere(
                           THEN COALESCE(o.paykit_observation->'credited' = 'true', \
                                p.state = 'confirmed' AND p.resolution_outcome IS NULL) \
                           ELSE $5 AND o.payment_address IS NOT NULL \
-                               AND o.paykit_observation->'credited' = 'false' END, FALSE))",
+                               AND o.paykit_observation->'credited' = 'false' END, FALSE)) \
+         OR EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+         CROSS JOIN LATERAL jsonb_path_query(\
+             jsonb_build_object('review_reason', h.review_reason, 'observation', h.observation), \
+             '$.** ? (@.review_reason == \"payment_settled\" \
+                      || @.review_reason == \"other_rail\").observation.observation') held \
+         WHERE (h.order_id <> $1 OR h.invoice_id IS DISTINCT FROM $6) \
+         AND h.state IN ('needs_review', 'resolved') \
+         AND held->>'asset' = 'USDT' AND lower(held->>'txid') = $2 \
+         AND COALESCE((held->>'observed_units')::bigint = $3, TRUE) \
+         AND NOT COALESCE(CASE WHEN $4 THEN held->'credited' = 'true' \
+                          ELSE $5 AND held->>'payment_address' IS NOT NULL \
+                               AND held->'credited' = 'false' END, FALSE)) \
+         OR EXISTS (SELECT 1 FROM orders b \
+         WHERE (b.id <> $1 OR b.paykit_invoice_id IS DISTINCT FROM $6) \
+         AND b.paykit_second_rail_at IS NOT NULL \
+         AND b.paykit_observation->>'other_rail_asset' = 'USDT' \
+         AND lower(b.paykit_observation->>'other_rail_reference') = $2 \
+         AND COALESCE((b.paykit_observation->>'other_rail_amount')::bigint = $3, TRUE) \
+         AND NOT COALESCE(CASE WHEN $4 \
+                          THEN b.paykit_observation->'other_rail_credited' = 'true' \
+                          END, FALSE))",
     )
     .bind(order_id)
     .bind(&transfer.tx_hash)
