@@ -3911,7 +3911,8 @@ async fn report_bitcoin(
         ReportedFor::Open => deadline + Duration::seconds(1),
         ReportedFor::Expired => {
             let expired = expire_due_payment_windows(&f.app.state, deadline + Duration::hours(1));
-            assert_eq!(expired.await.expect("expiry runs"), 1);
+            expired.await.expect("expiry runs");
+            assert_eq!(facts(&f.app.pool, order_id).await.state, "cancelled");
             deadline + Duration::hours(2)
         }
         ReportedFor::CancelledByBuyer => {
