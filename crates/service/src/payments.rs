@@ -418,7 +418,9 @@ pub enum PaykitStatusOutcome {
     Refused {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
-    /// Seen, but not money to settle, close or review the order on yet.
+    /// Seen, but not money to settle, close or review the order on yet. A
+    /// Bitcoin payment of the right amount that is in no block yet never reads
+    /// as more than this.
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -428,7 +430,7 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money observed before request acceptance reaches status.
+    /// Matching money in a block before request acceptance reaches status.
     /// This is not payment authority; worker polls until existing deadline.
     AcceptancePending {
         facts: PaykitStatusFacts,
@@ -2106,9 +2108,10 @@ impl PaykitClient {
     /// `1d731a345f89ab4d6fb26a6ff15dd5b9a564ff2c` (typed lifecycle error
     /// envelopes on top of the published status contract).
     ///
-    /// A cancelled order (`order_cancelled`) had its request canceled with it.
-    /// That says nothing about a payment, so one on it counts as on an accepted
-    /// request.
+    /// What became of a request says nothing about a Bitcoin payment on it: one
+    /// on a declined or canceled request counts as on an accepted one, and only
+    /// its time can make it late. A cancelled order (`order_cancelled`) had its
+    /// request canceled with it, which is no refusal.
     pub async fn marketplace_payment_status(
         &self,
         seller_pubky: &str,
@@ -2242,6 +2245,7 @@ impl PaykitClient {
             .payment_deadline
             .expect("active status requires a payment deadline");
         let request_state = match body.request_state.as_deref() {
+            Some("rejected" | "canceled") if body.bitcoin.is_some() => Some("accepted"),
             Some("canceled") if order_cancelled => Some("accepted"),
             other => other,
         };
@@ -2270,6 +2274,10 @@ impl PaykitClient {
                     _ => (PaykitStatusOutcome::Unavailable, delivery),
                 };
             }
+            // An active request has a payment state, so this says nothing.
+            Some(_) if body.payment_state.is_none() => {
+                return (PaykitStatusOutcome::Unavailable, delivery);
+            }
             Some(bitcoin) => {
                 // The buyer hasn't answered the request, or no longer can.
                 // That doesn't make a payment on time late.
@@ -2287,15 +2295,9 @@ impl PaykitClient {
                     }
                     other => other,
                 };
-                // paykit-server accepts an unanswered request itself, but only
-                // once its payment on time is in a block.
-                let waits_for_block =
-                    unanswered && bitcoin.paid_on_time && bitcoin.confirmations == 0;
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
-                    late_settlement: !bitcoin.paid_on_time
-                        || !(safe_request || unanswered)
-                        || payment_state == Some("expired"),
+                    late_settlement: !bitcoin.paid_on_time || payment_state == Some("expired"),
                     payment_deadline: body.payment_deadline,
                     observation: PaykitObservation {
                         txid: Some(bitcoin.txid),
@@ -2306,7 +2308,9 @@ impl PaykitClient {
                     amount_matched: Some(bitcoin.amount_matched),
                     unanswered,
                 };
-                if bitcoin.amount_matched && waits_for_block {
+                if bitcoin.amount_matched && bitcoin.confirmations == 0 {
+                    // It counts from its first block, however late it is and
+                    // whatever became of its request.
                     PaykitStatusOutcome::Detected { facts }
                 } else if bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }

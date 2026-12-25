@@ -1348,7 +1348,9 @@ working unchanged (Bitcoin only, its projection unchanged).
   `fulfillment.mark_ready` and `fulfillment.confirm_pickup` are refused with
   `INVALID_STATE` and `error.reason: "payment_not_final"`. The poller keeps
   polling a paid `paykit` order for finality, and for money on the rail that
-  did not pay it until the request's observation tail ends.
+  did not pay it until the request's observation tail ends: 24 hours after the
+  deadline, or 14 days if Paykit saw Bitcoin beside the USDT while it waited for
+  a block or the order for its seller.
 - **Unknown requests.** Paykit-server may lose a request, for example when its
   database comes back from a backup, and then answers `404 not_found`. The
   poller keeps asking until the payment deadline. After it the buyer may have
@@ -1592,10 +1594,10 @@ published stays `pending` after the cancel for the same reason. On the
 upstream API the `paykit.void` row then withdraws it from the buyer's wallet
 (`POST /marketplace/payment-requests/cancel`), also after such a race, and
 paykit-server keeps watching its address. The request is then `canceled`, which
-changes nothing for a payment: for a cancelled order it reads as an accepted
-one. The retired fork API cannot retract a published request. Once money is
-observed (`detected`, `awaiting_seller_confirmation`, `confirmed`) the buyer's
-cancel is refused.
+changes nothing for a payment: with one on it, a declined or canceled request
+reads as an accepted one. The retired fork API cannot retract a published
+request. Once money is observed (`detected`, `awaiting_seller_confirmation`,
+`confirmed`) the buyer's cancel is refused.
 
 ### `shared_manual` checkout and manual-review resolution (W1.15)
 
