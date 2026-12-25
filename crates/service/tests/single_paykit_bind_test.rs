@@ -2016,15 +2016,9 @@ async fn usdt_seen_just_as_the_seller_confirms_bitcoin_reaches_an_operator(pool:
     );
 }
 
-/// The seller doesn't answer for the Bitcoin and then closes its review without
-/// a refund. An operator gets the USDT that came beside it.
-#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn usdt_beside_bitcoin_that_the_seller_gave_up_reaches_an_operator(pool: PgPool) {
-    let f = seller_fixture(pool.clone()).await;
-    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
-    let order_id = &active.order.order_id;
-    poll_now(&f.app, since + Duration::hours(16)).await;
-    let over = since + Duration::hours(25);
+/// The seller doesn't answer for the Bitcoin until `over`, and then closes its
+/// review without a refund.
+async fn give_bitcoin_up(f: &Fixture, order_id: &str, over: DateTime<Utc>) {
     let routed = marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
         &f.app.state,
         over,
@@ -2032,7 +2026,41 @@ async fn usdt_beside_bitcoin_that_the_seller_gave_up_reaches_an_operator(pool: P
     .await
     .expect("window reaper runs");
     assert_eq!(routed, 1);
-    resolve_review(&f, order_id, "abandoned").await;
+    resolve_review(f, order_id, "abandoned").await;
+    assert_eq!(facts(&f.app.pool, order_id).await.state, "cancelled");
+}
+
+/// The report that shows the USDT is still on its way when the seller gives the
+/// Bitcoin up, which cancels the order. An operator gets the USDT all the same.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_seen_just_as_the_seller_gives_bitcoin_up_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    let over = since + Duration::hours(25);
+    poll_slowly(&f, active.invoice, since + Duration::hours(16), async {
+        give_bitcoin_up(&f, order_id, over).await;
+    })
+    .await;
+
+    poll_now(&f.app, over + Duration::hours(1)).await;
+    assert_eq!(
+        with_operator(&pool, order_id).await,
+        [transfer_for(&active)]
+    );
+    assert_eq!(facts(&pool, order_id).await.state, "cancelled");
+}
+
+/// The seller has given the Bitcoin up after its USDT was reported. An operator
+/// gets that USDT.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_beside_bitcoin_that_the_seller_gave_up_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    poll_now(&f.app, since + Duration::hours(16)).await;
+    let over = since + Duration::hours(25);
+    give_bitcoin_up(&f, order_id, over).await;
 
     for hours in [1, 2] {
         poll_now(&f.app, over + Duration::hours(hours)).await;

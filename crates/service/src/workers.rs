@@ -4237,9 +4237,9 @@ async fn refresh_inside_seller_window(
 /// its finality `reverted`. Nothing advances the order. An order that entered
 /// on Bitcoin gets `None`: its caller applies the report's Bitcoin leg instead.
 /// The order only notes that Paykit saw USDT beside it, also if its seller has
-/// decided meanwhile. That survives every later report, and once paid or
-/// abandoned the order is polled for 14 days after the deadline instead of a day,
-/// so the settled poll holds the transfer for review.
+/// decided meanwhile or it was cancelled. That survives every later report, and
+/// once paid or abandoned the order is polled for 14 days after the deadline
+/// instead of a day, so the settled poll holds the transfer for review.
 async fn refresh_usdt_inside_seller_window(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -4247,6 +4247,22 @@ async fn refresh_usdt_inside_seller_window(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<bool>> {
     let mut tx = pool.begin().await?;
+    lock_order_payment(&mut tx, row.id).await?;
+    let noted = sqlx::query(
+        "UPDATE orders SET paykit_observation = \
+             COALESCE(paykit_observation, '{}') || '{\"other_rail_detected\": true}' \
+         WHERE id = $1 AND paykit_invoice_id = $2 AND paykit_request_reference = $3 \
+         AND payment_asset = 'BTC'",
+    )
+    .bind(row.id)
+    .bind(row.paykit_invoice_id)
+    .bind(&row.paykit_request_reference)
+    .execute(&mut *tx)
+    .await?;
+    if noted.rows_affected() == 1 {
+        tx.commit().await?;
+        return Ok(None);
+    }
     if !lock_polled_request(&mut tx, row).await? {
         tx.rollback().await?;
         return Ok(Some(false));
@@ -4256,24 +4272,16 @@ async fn refresh_usdt_inside_seller_window(
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
+    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
+        tx.rollback().await?;
+        return Ok(Some(false));
+    }
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
     if order.payment_asset.as_deref() != Some("USDT") {
-        sqlx::query(
-            "UPDATE orders SET paykit_observation = \
-                 COALESCE(paykit_observation, '{}') || '{\"other_rail_detected\": true}' \
-             WHERE id = $1",
-        )
-        .bind(row.id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        return Ok(None);
-    }
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
         tx.rollback().await?;
-        return Ok(Some(false));
+        return Ok(None);
     }
     let observation = usdt.as_observation();
     let observation_doc = crate::bitcoin_review::observation_json(
