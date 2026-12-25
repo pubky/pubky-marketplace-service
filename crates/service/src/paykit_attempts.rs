@@ -238,7 +238,8 @@ pub async fn verify_due_released_attempts(
 /// neither polls paykit nor waits for a due check, so an unavailable status
 /// endpoint cannot hold an unconfirmed detection open. The frozen
 /// observation stays for the operator. A detection that the order itself follows
-/// after it came back to the request, or that has paid it, is not theirs.
+/// after it came back to the request, or that has paid it, is not theirs. On the
+/// fork API it still is: the cutover waits until no attempt is `watching`.
 async fn escalate_stale_detections(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<u64> {
     let escalated: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "UPDATE paykit_superseded_attempts h SET state = 'needs_review', \
