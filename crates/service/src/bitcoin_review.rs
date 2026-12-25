@@ -2083,7 +2083,8 @@ pub(crate) async fn materialize_lapsed_auction_hold(
 /// with `review_reason=late_settlement` instead, and the seller's `paid`
 /// resolution completes it. Stock gone stamps `refund_required` and never
 /// pays. A still-held pending order keeps the existing `manual_review` path
-/// with `review_reason=late_settlement` and does not reacquire.
+/// with `review_reason=late_settlement` and does not reacquire. Money that came
+/// `on_time` on a request that such an order has left completes the order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_late_money(
     tx: &mut Transaction<'_, Postgres>,
@@ -2092,6 +2093,7 @@ pub(crate) async fn apply_late_money(
     order: &OrderRow,
     not_credited: Option<BitcoinReviewNotice>,
     seller_decides: bool,
+    on_time: bool,
     command_id: Uuid,
     event_actor: &str,
     now: DateTime<Utc>,
@@ -2151,6 +2153,19 @@ pub(crate) async fn apply_late_money(
         order.stock_held
     };
     if order.state == "pending_payment" && held {
+        if on_time {
+            return Box::pin(complete_late_order(
+                tx,
+                keys,
+                payment,
+                order,
+                command_id,
+                event_actor,
+                now,
+            ))
+            .await
+            .map(|processed_at| LateMoneyOutcome::CompletedOrder { processed_at });
+        }
         let reason = BitcoinReviewNotice::LateSettlement;
         hold_for_seller(tx, payment, order, reason, command_id, event_actor, now).await?;
         return Ok(LateMoneyOutcome::HeldLateSettlement { processed_at: now });

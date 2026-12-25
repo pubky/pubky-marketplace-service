@@ -17,7 +17,7 @@ A released invoice can still receive money, for example when an activation commi
 | --- | --- | --- |
 | `watching` | No terminal answer yet. | The poller. |
 | `closed_unpaid` | No money by 24 h after the attempt's expiry. | Nobody. |
-| `late_money` | Confirmed money took the late-money path: the order completed late, entered `manual_review` (`late_settlement`, `refund_required`, or `amount_mismatch`), or was cancelled with `refund_required`. The paid attempt, with its quote, is the order's attempt of record. | The seller, through the existing manual-review resolution, when the payment is in `manual_review`. |
+| `late_money` | Confirmed money took the late-money path: the order completed, late or because the payment was on time and [nothing else was chosen](paykit-upstream-inventory-hold.md#choosing-again-after-a-refusal), entered `manual_review` (`late_settlement`, `refund_required`, or `amount_mismatch`), or was cancelled with `refund_required`. The paid attempt, with its quote, is the order's attempt of record. | The seller, through the existing manual-review resolution, when the payment is in `manual_review`. |
 | `needs_review` | Money the order cannot take, or a detection that never confirmed. See `review_reason`. | An operator. |
 | `resolved` | An operator recorded the outcome. | Nobody. |
 
