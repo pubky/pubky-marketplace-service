@@ -4017,7 +4017,9 @@ async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
         (Open, "accepted", true, 1, false, paid),
         (Open, "proposal_expired", true, 0, false, waits),
         (Open, "rejected", true, 0, false, waits),
-        (Open, "rejected", true, 1, false, late),
+        (Open, "rejected", true, 1, false, paid),
+        (Open, "canceled", true, 1, false, paid),
+        (Open, "rejected", false, 1, false, late),
         (Open, "accepted", false, 0, false, waits),
         (Open, "accepted", false, 1, false, late),
         (Open, "proposal_expired", false, 0, false, waits),
@@ -4039,6 +4041,7 @@ async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
         (Open, "accepted", true, 1, true, both_rails),
         (Open, "rejected", true, 0, true, paid),
         (Open, "rejected", true, 1, true, both_rails),
+        (Open, "canceled", true, 1, true, both_rails),
         (Expired, "accepted", false, 0, true, paid),
         (Expired, "rejected", false, 0, true, paid),
         (Expired, "rejected", false, 1, true, both_rails_ended),
@@ -4056,11 +4059,12 @@ async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
     }
 }
 
-/// The buyer's cancel also cancels the request. That doesn't change what a
-/// payment on it does.
+/// The buyer can decline a request in their wallet. Their cancel of the order
+/// cancels it too, as does the seller who changes the account payments go to.
+/// None of it changes what a payment does.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_request_canceled_with_its_order_counts_like_an_accepted_one(pool: PgPool) {
-    let order = ReportedFor::CancelledByBuyer;
+async fn a_payment_on_a_declined_request_counts_like_one_on_an_accepted(pool: PgPool) {
+    use ReportedFor::{CancelledByBuyer, Open};
     for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
         for (on_time, confirmations, usdt) in [
             (true, 0, false),
@@ -4070,47 +4074,65 @@ async fn a_request_canceled_with_its_order_counts_like_an_accepted_one(pool: PgP
             (true, 1, true),
             (false, 0, true),
         ] {
-            let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
-            let accepted =
-                report_bitcoin(&f, order, "accepted", on_time, confirmations, usdt).await;
-            let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
-            let canceled =
-                report_bitcoin(&f, order, "canceled", on_time, confirmations, usdt).await;
-            assert_eq!(
-                canceled, accepted,
-                "{confirmation:?}, on time {on_time}, {confirmations} confirmations, USDT {usdt}"
-            );
+            let report = async |order, request_state| {
+                let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+                report_bitcoin(&f, order, request_state, on_time, confirmations, usdt).await
+            };
+            for (order, request_state) in [
+                (Open, "rejected"),
+                (Open, "canceled"),
+                (CancelledByBuyer, "canceled"),
+            ] {
+                assert_eq!(
+                    report(order, request_state).await,
+                    report(order, "accepted").await,
+                    "{order:?}, {request_state}, {confirmation:?}, on time {on_time}, \
+                     {confirmations} confirmations, USDT {usdt}"
+                );
+            }
         }
     }
 }
 
-/// An open order's request can be canceled without its buyer, for example when
-/// the seller changes the account payments go to. Money that still arrives on
-/// it waits for the seller, once a block has it.
+/// The buyer declines a request and pays it on time all the same. The payment
+/// pays the order once, with its first block. USDT that comes beside it goes to
+/// an operator.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn bitcoin_on_a_canceled_request_of_an_open_order_waits_for_the_seller(pool: PgPool) {
-    for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
-        for confirmations in [0, 1] {
-            let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
-            let (payment, review) = if confirmations == 0 {
-                ("awaiting_entitlement", None)
-            } else {
-                ("manual_review", Some("late_settlement".into()))
-            };
-            assert_eq!(
-                report_bitcoin(
-                    &f,
-                    ReportedFor::Open,
-                    "canceled",
-                    true,
-                    confirmations,
-                    false
-                )
-                .await,
-                ("pending_payment".into(), payment.into(), review),
-                "{confirmation:?}, {confirmations} confirmations"
-            );
-        }
+async fn a_payment_on_time_on_a_declined_request_pays_the_order_once(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    let receipts = "SELECT COUNT(*) FROM receipts WHERE order_id = $1";
+    for (poll, confirmations, usdt) in [(1, 0, false), (2, 1, false), (3, 1, false), (4, 3, true)] {
+        let mut report = status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: if confirmations == 0 {
+                    "detected"
+                } else {
+                    "confirmed"
+                },
+                bitcoin: Some(bitcoin_leg(confirmations, true)),
+                usdt: usdt.then(|| usdt_leg(1, true, true, false)),
+                paid_asset: Some("BTC"),
+            },
+        );
+        report["request_state"] = json!("rejected");
+        f.paykit.set_marketplace_status(active.invoice, report);
+        poll_now(&f.app, at(poll)).await;
+
+        let paid = i64::from(confirmations > 0);
+        let stored = facts(&pool, order_id).await;
+        assert_eq!(
+            (stored.state.as_str(), stored.payment_asset.as_deref()),
+            [("pending_payment", None), ("paid", Some("BTC"))][usize::from(confirmations > 0)],
+            "poll {poll}"
+        );
+        assert_eq!(count(&pool, receipts, order_id).await, paid, "poll {poll}");
+        assert_eq!(payment_confirmed_events(&pool, order_id).await, paid);
+        let operators = held_attempts(&pool, order_id).await;
+        assert_eq!(operators.len(), usize::from(usdt), "poll {poll}");
     }
 }
 

@@ -1594,10 +1594,10 @@ published stays `pending` after the cancel for the same reason. On the
 upstream API the `paykit.void` row then withdraws it from the buyer's wallet
 (`POST /marketplace/payment-requests/cancel`), also after such a race, and
 paykit-server keeps watching its address. The request is then `canceled`, which
-changes nothing for a payment: for a cancelled order it reads as an accepted
-one. The retired fork API cannot retract a published request. Once money is
-observed (`detected`, `awaiting_seller_confirmation`, `confirmed`) the buyer's
-cancel is refused.
+changes nothing for a payment: with one on it, a declined or canceled request
+reads as an accepted one. The retired fork API cannot retract a published
+request. Once money is observed (`detected`, `awaiting_seller_confirmation`,
+`confirmed`) the buyer's cancel is refused.
 
 ### `shared_manual` checkout and manual-review resolution (W1.15)
 

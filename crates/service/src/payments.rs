@@ -2108,9 +2108,10 @@ impl PaykitClient {
     /// `1d731a345f89ab4d6fb26a6ff15dd5b9a564ff2c` (typed lifecycle error
     /// envelopes on top of the published status contract).
     ///
-    /// A cancelled order (`order_cancelled`) had its request canceled with it.
-    /// That says nothing about a payment, so one on it counts as on an accepted
-    /// request.
+    /// What became of a request says nothing about a Bitcoin payment on it: one
+    /// on a declined or canceled request counts as on an accepted one, and only
+    /// its time can make it late. A cancelled order (`order_cancelled`) had its
+    /// request canceled with it, which is no refusal.
     pub async fn marketplace_payment_status(
         &self,
         seller_pubky: &str,
@@ -2244,6 +2245,7 @@ impl PaykitClient {
             .payment_deadline
             .expect("active status requires a payment deadline");
         let request_state = match body.request_state.as_deref() {
+            Some("rejected" | "canceled") if body.bitcoin.is_some() => Some("accepted"),
             Some("canceled") if order_cancelled => Some("accepted"),
             other => other,
         };
@@ -2295,9 +2297,7 @@ impl PaykitClient {
                 };
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
-                    late_settlement: !bitcoin.paid_on_time
-                        || !(safe_request || unanswered)
-                        || payment_state == Some("expired"),
+                    late_settlement: !bitcoin.paid_on_time || payment_state == Some("expired"),
                     payment_deadline: body.payment_deadline,
                     observation: PaykitObservation {
                         txid: Some(bitcoin.txid),
