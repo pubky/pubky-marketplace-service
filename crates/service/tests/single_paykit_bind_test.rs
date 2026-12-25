@@ -4765,6 +4765,112 @@ async fn a_transfer_beside_one_an_operator_has_counts_for_its_order(pool: PgPool
     assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
 }
 
+/// The buyer cancels an order whose activation had gone through, though its
+/// answer was lost. Paykit doesn't take the request back yet, so for now the
+/// order has left it.
+async fn cancelled_with_a_live_request(f: &Fixture) -> Active {
+    let order = checkout_usd(f).await;
+    let (status, body) = bind(f, &order.order_id, "paykit").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let invoice = facts(&f.app.pool, &order.order_id)
+        .await
+        .paykit_invoice_id
+        .expect("invoice");
+    f.paykit.set_invoice_state(invoice, "active");
+    let deadline = f.paykit.invoice(invoice).expect("invoice").expires_at;
+    let active = Active {
+        order,
+        invoice,
+        deadline: deadline.parse().expect("deadline"),
+    };
+    f.paykit.set_cancel_failure(Some((503, "unavailable")));
+    cancel_order(f, &active).await;
+    assert_eq!(request_state(f, &active).await, None);
+    let status = usdt_status(invoice, active.deadline, usdt_leg(1, true, true, false));
+    f.paykit.set_marketplace_status(invoice, status);
+    active
+}
+
+async fn request_state(f: &Fixture, active: &Active) -> Option<String> {
+    facts(&f.app.pool, &active.order.order_id)
+        .await
+        .paykit_request_state
+}
+
+/// Paykit now answers the void of a request that is live after all.
+async fn paykit_answers_the_void(f: &Fixture) {
+    f.paykit.set_cancel_failure(None);
+    f.app.clock.advance_seconds(200);
+    drain(f).await;
+}
+
+/// An operator has the transfer of a cancelled order, or has given it back, when
+/// the order's request turns out to be live. The transfer doesn't pay the order.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_an_operator_has_pays_no_order_that_was_cancelled(pool: PgPool) {
+    for refunded in [false, true] {
+        let case = format!("refunded {refunded}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = cancelled_with_a_live_request(&f).await;
+        let order_id = &active.order.order_id;
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("needs_review".into(), Some("other_rail".into()))],
+            "{case}"
+        );
+        if refunded {
+            operator_refunds(&pool, order_id).await;
+        }
+        let kept = released_requests(&pool, order_id).await;
+
+        paykit_answers_the_void(&f).await;
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(facts(&pool, order_id).await.state, "cancelled", "{case}");
+        assert_unpaid(&f, &active, "expired", &case).await;
+        assert_eq!(request_state(&f, &active).await, None, "{case}");
+        assert_eq!(released_requests(&pool, order_id).await, kept, "{case}");
+    }
+}
+
+/// The request turns out to be live while a report on it is on its way to the
+/// operator, and the transfer pays the order first. Nobody gives it back.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_that_paid_its_order_meanwhile_is_not_held(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    let payments = f.app.state.payments.clone().expect("payments runtime");
+    let report = payments
+        .paykit
+        .as_ref()
+        .expect("client")
+        .marketplace_payment_status(&f.seller.pubky, active.invoice, None, true)
+        .await;
+    let source = SlowStatus {
+        payments,
+        slow: active.invoice,
+        report: Mutex::new(Some(report)),
+        asked: Arc::new(Notify::new()),
+        answer: Arc::new(Notify::new()),
+    };
+    let slow_poll = verify_due_paykit_payments(&f.app.state, &source, at(1));
+    let meanwhile = async {
+        source.asked.notified().await;
+        paykit_answers_the_void(&f).await;
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(facts(&pool, order_id).await.state, "paid");
+        source.answer.notify_one();
+    };
+    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
+    assert_eq!(applied.expect("the slow poll runs"), 0);
+    assert_eq!(
+        held_attempts(&pool, order_id).await,
+        [("watching".into(), None)]
+    );
+    assert_eq!(facts(&pool, order_id).await.state, "paid");
+}
+
 /// An order has left two requests, and a transfer shows up on each. Two are both
 /// held for an operator. The same one is held once.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

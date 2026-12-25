@@ -44,8 +44,10 @@ decided. Nothing waits for another order's row while holding it. A poll that
 ends a review applies the rest of its report in the same transaction, so it can
 hold the lock of the review's transfer and then take that of a newer one. So
 does a poll that finds another transfer beside the one in review. A transfer on
-a request its order has left is held for an operator under this lock too,
-without the order's rows: only the row of that request is written after it.
+a request its order has left is held for an operator under the same locks, and
+the row of that request is written after them. A cancelled order that goes back
+to such a request locks the payment and order rows too. Whichever comes second
+sees the first, so a transfer never is both an operator's and the order's.
 `single_paykit_bind_test` runs two refunds, and a refund and a settlement, over
 one transfer at once.
 

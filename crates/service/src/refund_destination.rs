@@ -238,7 +238,7 @@ async fn counts_elsewhere(
                       || @.review_reason == \"other_rail\").observation.observation') held \
          WHERE (h.order_id <> $1 OR h.invoice_id IS DISTINCT FROM $6) \
          AND h.state IN ('needs_review', 'resolved') \
-         AND lower(held->>'txid') = $2 \
+         AND held->>'asset' = 'USDT' AND lower(held->>'txid') = $2 \
          AND COALESCE((held->>'observed_units')::bigint = $3, TRUE) \
          AND NOT COALESCE(CASE WHEN $4 THEN held->'credited' = 'true' \
                           ELSE $5 AND held->>'payment_address' IS NOT NULL \

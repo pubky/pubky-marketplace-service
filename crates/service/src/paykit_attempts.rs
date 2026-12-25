@@ -414,7 +414,9 @@ async fn apply_attempt_status(
 }
 
 /// USDT money on a released attempt, held for an operator with the attempt
-/// and order untouched. `None` if the transfer counts for another order or for
+/// and order untouched. Nothing is held once the order poller tracks the
+/// invoice again, as in [`route_released_settlement`]: the transfer is the
+/// order's then. `None` if the transfer counts for another order or for
 /// another request of this one: then there is nothing to hold.
 async fn hold_released_usdt_for_review(
     state: &AppState,
@@ -423,6 +425,14 @@ async fn hold_released_usdt_for_review(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<bool>> {
     let mut tx = state.pool.begin().await?;
+    crate::workers::lock_order_payment(&mut tx, attempt.order_id).await?;
+    let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
+        anyhow::bail!("released paykit attempt names a missing order");
+    };
+    if order.paykit_invoice_id == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
+        tx.rollback().await?;
+        return Ok(Some(false));
+    }
     if refund_destination::transfer_counts_elsewhere(
         &mut tx,
         attempt.order_id,
