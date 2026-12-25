@@ -1342,7 +1342,8 @@ working unchanged (Bitcoin only, its projection unchanged).
   `INVALID_STATE` and `error.reason: "payment_not_final"`. The poller keeps
   polling a paid `paykit` order for finality, and for money on the rail that
   did not pay it until the request's observation tail ends: 24 hours after the
-  deadline, or 14 days if Paykit saw a Bitcoin payment that waits for a block.
+  deadline, or 14 days if Paykit saw Bitcoin beside the USDT while it waited for
+  a block or the order for its seller.
 - **Unknown requests.** Paykit-server may lose a request, for example when its
   database comes back from a backup, and then answers `404 not_found`. The
   poller keeps asking until the payment deadline. After it the buyer may have

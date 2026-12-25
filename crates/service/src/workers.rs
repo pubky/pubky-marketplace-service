@@ -2628,12 +2628,12 @@ async fn claim_due_paykit_orders(
     // the poll refreshes facts and can never transition them to `paid`.
     // An order bound through `paykit` that is already paid keeps polling for
     // its USDT finality and, until the request's observation tail ends, for
-    // money on the rail that did not pay it. If that is a Bitcoin payment that
-    // waits for a block, the tail is as long as for a detected order. A USDT
-    // payment that waits for its seller, or whose review was closed without a
-    // refund, is polled too: the refund address can still change, and the
-    // transfer can still pay another order. paykit-server settles that within
-    // about seven days.
+    // money on the rail that did not pay it. With Bitcoin noted beside a USDT
+    // payment ([`remember_bitcoin_beside`]) the tail is as long as for a
+    // detected order. A USDT payment that waits for its seller, or whose review
+    // was closed without a refund, is polled too: the refund address can still
+    // change, and the transfer can still pay another order. paykit-server
+    // settles that within about seven days.
     sqlx::query_as(&format!(
         "UPDATE orders o SET paykit_last_checked_at = $1, updated_at = updated_at \
          WHERE id IN (\
@@ -4085,8 +4085,9 @@ async fn apply_shared_manual_observation(
 /// `awaiting_seller_confirmation`: refreshes the live facts (confirmations
 /// progress, a refreshed observation after a disappearance) without ever
 /// advancing the order and without touching the observation frozen at
-/// entry (A1). The caller holds the payment row lock. Returns whether the
-/// order was still inside.
+/// entry (A1). A note on Bitcoin beside the payment stays
+/// ([`remember_bitcoin_beside`]). The caller holds the payment row lock.
+/// Returns whether the order was still inside.
 async fn refresh_seller_confirmation_facts(
     tx: &mut Transaction<'_, Postgres>,
     row: &ClaimedPaykitOrder,
@@ -4095,7 +4096,9 @@ async fn refresh_seller_confirmation_facts(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let refreshed = sqlx::query(
-        "UPDATE orders SET paykit_observation = $2, updated_at = $3 \
+        "UPDATE orders SET updated_at = $3, \
+         paykit_observation = $2 || jsonb_strip_nulls(jsonb_build_object(\
+             'other_rail_detected', paykit_observation->'other_rail_detected')) \
          WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation'",
     )
     .bind(row.id)
@@ -4536,10 +4539,14 @@ async fn apply_paykit_status_outcome<'a>(
     if let Some(delivery) = delivery {
         record_paykit_delivery(&state.pool, row, delivery).await?;
     }
-    let bitcoin_waits = matches!(
+    // An operator gets Bitcoin beside USDT once a block has it and the order is
+    // paid. Until then it is only noted.
+    let bitcoin_beside = matches!(
         &outcome,
         PaykitStatusOutcome::UsdtObserved { bitcoin, .. }
             if matches!(**bitcoin, PaykitStatusOutcome::Detected { .. })
+                || row.paykit_request_state == "awaiting_seller_confirmation"
+                    && bitcoin_money(bitcoin).is_some()
     );
     let changed = match row.paykit_request_state.as_str() {
         "confirmed" => apply_settled_status(state, row, &outcome, now).await?,
@@ -4551,16 +4558,17 @@ async fn apply_paykit_status_outcome<'a>(
             Box::pin(apply_status_outcome(state, &mut db, row, outcome, now)).await?
         }
     };
-    if bitcoin_waits {
-        remember_waiting_bitcoin(&state.pool, row).await?;
+    if bitcoin_beside {
+        remember_bitcoin_beside(&state.pool, row).await?;
     }
     Ok(changed)
 }
 
-/// Notes on an order with a USDT payment that Paykit also sees Bitcoin which no
-/// block has yet. The order is polled for that block past its other reasons
+/// Notes on an order with a USDT payment that Paykit also sees Bitcoin that no
+/// operator can have yet: no block has it, or the seller still decides about the
+/// USDT. The order is polled for it past its other reasons
 /// ([`claim_due_paykit_orders`]), so the second payment reaches an operator.
-async fn remember_waiting_bitcoin(pool: &PgPool, row: &ClaimedPaykitOrder) -> anyhow::Result<()> {
+async fn remember_bitcoin_beside(pool: &PgPool, row: &ClaimedPaykitOrder) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE orders SET paykit_observation = \
              jsonb_set(paykit_observation, '{other_rail_detected}', 'true') \

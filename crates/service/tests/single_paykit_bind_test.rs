@@ -3883,6 +3883,50 @@ async fn bitcoin_beside_a_usdt_payment_reaches_an_operator_whenever_its_block_co
     }
 }
 
+/// A seller can confirm USDT more than a day after the deadline. An operator
+/// still gets the Bitcoin that Paykit saw beside it while the seller decided:
+/// from its block on, first seen in a block, or missing from a later report.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_seen_while_the_seller_decides_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let mut ends = vec![];
+    for (first, meanwhile) in [(Some(0), Some(1)), (None, Some(1)), (Some(0), None)] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let report = |bitcoin_confirmations: Option<u32>| {
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: bitcoin_confirmations.map(|count| bitcoin_leg(count, true)),
+                    usdt: Some(usdt_leg(1, true, true, true)),
+                    paid_asset: Some("USDT"),
+                },
+            )
+        };
+        let entered = active.deadline + Duration::minutes(1);
+        for (reported, polled_at) in [(first, entered), (meanwhile, entered + Duration::hours(12))]
+        {
+            f.paykit
+                .set_marketplace_status(active.invoice, report(reported));
+            poll_now(&f.app, polled_at).await;
+        }
+        assert_eq!(held_attempts(&pool, order_id).await, []);
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let paid = facts(&pool, order_id).await;
+        assert_eq!(paid.state, "paid");
+        assert_eq!(paid.payment_asset.as_deref(), Some("USDT"));
+
+        f.paykit
+            .set_marketplace_status(active.invoice, report(Some(2)));
+        poll_now(&f.app, entered + Duration::hours(24)).await;
+        ends.push(with_operator(&pool, order_id).await);
+    }
+    assert_eq!(ends, [[BTC_TXID]; 3]);
+}
+
 /// The order a Bitcoin payment is reported for.
 #[derive(Clone, Copy, Debug)]
 enum ReportedFor {
