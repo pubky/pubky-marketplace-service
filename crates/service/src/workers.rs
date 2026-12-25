@@ -1557,9 +1557,9 @@ async fn lock_polled_request(
 /// payment on it expires, so the status poll's observation tail keeps
 /// watching and any settlement is late money. `payment_deadline` is the
 /// activation's, when its answer arrived; otherwise the first poll reads it.
-/// An order whose request has money that an operator gives back stays voided,
-/// or the poll could settle it with that money. Returns whether the order was
-/// re-tracked.
+/// An order whose request has money that an operator gives back, or gave back
+/// for whatever reason, stays voided, or the poll could settle it with that
+/// money. Returns whether the order was re-tracked.
 async fn track_invoice_live_after_void(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
@@ -1577,7 +1577,8 @@ async fn track_invoice_live_after_void(
          AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
              WHERE h.order_id = $1 AND h.invoice_id = $2 \
              AND h.state IN ('needs_review', 'resolved') \
-             AND h.review_reason IN ('payment_settled', 'other_rail'))",
+             AND (h.review_reason IN ('payment_settled', 'other_rail') \
+                  OR h.resolution_outcome = 'refunded'))",
     )
     .bind(order_id)
     .bind(invoice_id)

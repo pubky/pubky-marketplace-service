@@ -35,7 +35,7 @@ A request has one row. A payment that comes after another one was held there, re
 
 A USDT transfer held as `payment_settled` or `other_rail` counts for that request, also under `held_before` and after its refund. It pays no other order and no other request of the same order, it isn't held for a second one, and a review of it on another order ends. A transfer of the same transaction with another amount is another one. With the same amount it is another one if Paykit has credited both, or if it has credited neither and names an address (`payment_address`) for both.
 
-A cancelled order can come back to a request that was live after all. It doesn't if a payment on that request is held as `payment_settled` or `other_rail`: the operator gives that payment back, and the order stays unpaid. If the order came back first, the payment is the order's and isn't held.
+A cancelled order can come back to a request that was live after all. It doesn't if a payment on that request is held as `payment_settled` or `other_rail`, or if an entry of any reason is resolved as `refunded`: the payment goes back to the buyer, and the order stays unpaid. If the order came back first, the payment is the order's and isn't held. An open `upstream_inconsistent` entry doesn't keep the order off its request.
 
 ## Polling cadence
 
@@ -79,6 +79,6 @@ For each entry:
 1. Read the persisted evidence. Money reasons carry a frozen observation (`txid`, `observed_sats`) to confirm on-chain against the invoice total; `upstream_inconsistent` carries the exact lifecycle reason instead.
 2. `payment_settled` and `other_rail`: the seller holds funds the order cannot take. Ask the seller to return them to the buyer, then record the refund reference.
 3. `detected_unconfirmed`: if the transaction was dropped or replaced, dismiss with the reason. If it has since confirmed, the buyer's money is real: have the seller refund it and resolve as `refunded` with the reference.
-4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, dismiss with the operator finding; if money exists, refund it before resolving as `refunded`.
+4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`.
 
 A resolution is recorded once for what the entry holds; return a payment under `held_before` too, unless it has a resolution there. Resolving an entry that is not waiting for review fails, and the row is left unchanged. `dismissed` is refused for `payment_settled` and `other_rail`, which close only as `refunded`; the database enforces the same rule.

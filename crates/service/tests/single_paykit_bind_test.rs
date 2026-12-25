@@ -4627,6 +4627,10 @@ async fn released_requests(pool: &PgPool, order_id: &str) -> Vec<Value> {
 
 /// The operator records that what they have of the order was given back.
 async fn operator_refunds(pool: &PgPool, order_id: &str) {
+    operator_decides(pool, order_id, ReviewOutcome::Refunded).await;
+}
+
+async fn operator_decides(pool: &PgPool, order_id: &str, outcome: ReviewOutcome) {
     let invoice: Uuid = sqlx::query_scalar(
         "SELECT invoice_id FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND state = 'needs_review'",
@@ -4639,7 +4643,7 @@ async fn operator_refunds(pool: &PgPool, order_id: &str) {
         pool,
         uuid(order_id),
         invoice,
-        ReviewOutcome::Refunded,
+        outcome,
         &new_refund_hash(),
         "operator",
         at(0),
@@ -4905,6 +4909,39 @@ async fn a_transfer_an_operator_has_pays_no_order_that_was_cancelled(pool: PgPoo
         assert_eq!(request_state(&f, &active).await, None, "{case}");
         assert_eq!(released_requests(&pool, order_id).await, kept, "{case}");
     }
+}
+
+/// Paykit couldn't say what a cancelled order's request had received, and an
+/// operator looked into it. If they gave money back, the order stays off the
+/// request. If they found none, or still look, it comes back.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_given_back_after_an_unclear_answer_pays_no_order_that_was_cancelled(pool: PgPool) {
+    let mut ends = vec![];
+    for decision in [
+        None,
+        Some(ReviewOutcome::Dismissed),
+        Some(ReviewOutcome::Refunded),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = cancelled_with_a_live_request(&f).await;
+        let order_id = &active.order.order_id;
+        f.paykit
+            .fail_marketplace_status_with(503, "recovery_required");
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("needs_review".into(), Some("upstream_inconsistent".into()))]
+        );
+        if let Some(outcome) = decision {
+            operator_decides(&pool, order_id, outcome).await;
+        }
+
+        f.paykit.clear_marketplace_status_failure();
+        paykit_answers_the_void(&f).await;
+        poll_now(&f.app, at(2)).await;
+        ends.push(facts(&pool, order_id).await.state);
+    }
+    assert_eq!(ends, ["paid", "paid", "cancelled"]);
 }
 
 /// The request turns out to be live while a report on it is on its way to the
