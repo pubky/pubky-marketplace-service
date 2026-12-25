@@ -5229,10 +5229,10 @@ async fn an_operator_records_no_refund_where_the_order_takes_the_money(pool: PgP
     operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
 }
 
-/// The same, but the seller closes the review of that money without a refund. The
-/// order takes it no more, so the operator can record that it was returned.
+/// The same if the seller closes the review of that money without a refund: it is
+/// still the order's, so its refund is recorded there, where it counts.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn an_operator_records_a_refund_of_a_payment_the_seller_gave_up(pool: PgPool) {
+async fn a_payment_the_seller_gave_up_is_refunded_on_its_order(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;
     let active = cancelled_with_a_live_request(&f).await;
     let order_id = &active.order.order_id;
@@ -5243,15 +5243,17 @@ async fn an_operator_records_a_refund_of_a_payment_the_seller_gave_up(pool: PgPo
     paykit_answers_the_void(&f).await;
     report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS));
     poll_now(&f.app, at(2)).await;
-    for answer in ["refused", "recorded"] {
-        assert_eq!(
-            listed_then_refunded(&pool, order_id, active.invoice),
-            (json!("cancelled"), json!(true), answer.into())
-        );
-        if answer == "refused" {
-            resolve_review(&f, order_id, "abandoned").await;
-        }
-    }
+    resolve_review(&f, order_id, "abandoned").await;
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, active.invoice),
+        (json!("cancelled"), json!(true), "refused".into())
+    );
+    let (status, body) = confirm_refund_address(&f, order_id, 41).await;
+    assert_eq!(status, StatusCode::OK, "address: {body}");
+    let (status, body) = try_refund(&f, &active).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_pays_no_second_order(&f, &active, 3, "refunded").await;
+    operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
 }
 
 /// Bitcoin comes on the request of a cancelled order that offered only USDT, and

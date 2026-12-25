@@ -65,9 +65,8 @@ A released attempt is first checked on the next Paykit poll pass. After each che
 cargo run -p marketplace-service --bin paykit-attempts-admin -- list
 
 # The buyer's extra payment was returned: record the external refund reference.
-# Refused for upstream_inconsistent if the order is on this request again, unless
-# its seller has abandoned the payment. Warns if the order is paid and the entry
-# may be about the payment that paid it.
+# Refused for upstream_inconsistent if the order is on this request again. Warns
+# if the order is paid and the entry may be about the payment that paid it.
 PAYKIT_ADMIN_OPERATOR=<operator> cargo run -p marketplace-service --bin paykit-attempts-admin -- \
   resolve <order_id> <invoice_id> refunded '<refund reference>'
 
