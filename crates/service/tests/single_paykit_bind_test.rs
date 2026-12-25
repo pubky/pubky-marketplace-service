@@ -4747,24 +4747,31 @@ async fn transfer_with_an_operator(f: &Fixture, leg: Value, poll: i64) -> Active
 }
 
 /// Bitcoin and USDT both come on a request that its order has left. The
-/// operator's entry names both.
+/// operator's entry names both, also if the Bitcoin has no block yet.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn an_operator_sees_both_payments_on_a_request_its_order_has_left(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let (released, active) = active_order_after_a_released_request(&f).await;
-    let order_id = &active.order.order_id;
-    let leg = usdt_leg(1, true, true, false);
-    let mut both = bitcoin_beside(&active, Some(leg), "BTC");
-    both["invoice_id"] = json!(released);
-    f.paykit.set_marketplace_status(released, both);
-    poll_now(&f.app, at(1)).await;
-    assert_eq!(
-        held_attempts(&pool, order_id).await,
-        [("needs_review".into(), Some("other_rail".into()))]
-    );
-    let entry = &released_requests(&pool, order_id).await[0]["observation"];
-    assert_eq!(entry["observation"]["txid"], json!(TX_HASH));
-    assert_eq!(entry["bitcoin"]["txid"], json!(BTC_TXID));
+    for confirmations in [3, 0] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let (released, active) = active_order_after_a_released_request(&f).await;
+        let order_id = &active.order.order_id;
+        let spec = StatusSpec {
+            payment_state: "confirmed",
+            bitcoin: Some(bitcoin_leg(confirmations, true)),
+            usdt: Some(usdt_leg(1, true, true, false)),
+            paid_asset: Some(["USDT", "BTC"][usize::from(confirmations > 0)]),
+        };
+        let both = status_body(released, active.deadline, spec);
+        f.paykit.set_marketplace_status(released, both);
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("needs_review".into(), Some("other_rail".into()))]
+        );
+        let entry = &released_requests(&pool, order_id).await[0]["observation"];
+        assert_eq!(entry["observation"]["txid"], json!(TX_HASH));
+        assert_eq!(entry["bitcoin"]["txid"], json!(BTC_TXID));
+        assert_eq!(entry["bitcoin"]["confirmations"], json!(confirmations));
+    }
 }
 
 /// All that is kept of the order's released requests.

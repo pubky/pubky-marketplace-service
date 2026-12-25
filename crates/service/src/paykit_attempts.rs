@@ -317,7 +317,10 @@ async fn apply_attempt_status(
     let outcome = match outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
             if usdt.included() {
-                let bitcoin = crate::workers::bitcoin_money(&bitcoin);
+                let bitcoin = match bitcoin.as_ref() {
+                    PaykitStatusOutcome::Detected { facts } => Some(&facts.observation),
+                    bitcoin => crate::workers::bitcoin_money(bitcoin),
+                };
                 let held =
                     hold_released_usdt_for_review(state, attempt, &usdt, bitcoin, now).await?;
                 if let Some(held) = held {
