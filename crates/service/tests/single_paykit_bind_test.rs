@@ -4988,16 +4988,32 @@ async fn money_given_back_after_an_unclear_answer_pays_no_order_that_was_cancell
 /// operator, and the transfer pays the order first. Nobody gives it back.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_transfer_that_paid_its_order_meanwhile_is_not_held(pool: PgPool) {
+    a_late_report_holds_nothing(pool, false).await;
+}
+
+/// The same with a report that doesn't say what the request received: no operator
+/// looks for money that has paid the order.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_unclear_answer_about_an_order_paid_meanwhile_is_not_held(pool: PgPool) {
+    a_late_report_holds_nothing(pool, true).await;
+}
+
+async fn a_late_report_holds_nothing(pool: PgPool, unclear: bool) {
     let f = fixture(pool.clone(), Setup::both()).await;
     let active = cancelled_with_a_live_request(&f).await;
     let order_id = &active.order.order_id;
     let payments = f.app.state.payments.clone().expect("payments runtime");
+    if unclear {
+        f.paykit
+            .fail_marketplace_status_with(503, "recovery_required");
+    }
     let report = payments
         .paykit
         .as_ref()
         .expect("client")
         .marketplace_payment_status(&f.seller.pubky, active.invoice, None, true)
         .await;
+    f.paykit.clear_marketplace_status_failure();
     let source = SlowStatus {
         payments,
         slow: active.invoice,

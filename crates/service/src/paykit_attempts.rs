@@ -413,6 +413,12 @@ async fn apply_attempt_status(
     }
 }
 
+/// Whether the order poller tracks this request, for a released one again: then
+/// a payment on it is the order's.
+fn is_on_request(order: &OrderRow, invoice_id: Uuid) -> bool {
+    order.paykit_invoice_id == Some(invoice_id) && order.paykit_request_state.is_some()
+}
+
 /// USDT money on a released attempt, held for an operator with the attempt
 /// and order untouched. Nothing is held once the order poller tracks the
 /// invoice again, as in [`route_released_settlement`]: the transfer is the
@@ -429,7 +435,7 @@ async fn hold_released_usdt_for_review(
     let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
         anyhow::bail!("released paykit attempt names a missing order");
     };
-    if order.paykit_invoice_id == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
+    if is_on_request(&order, attempt.invoice_id) {
         tx.rollback().await?;
         return Ok(Some(false));
     }
@@ -550,6 +556,9 @@ impl ReleasedPins {
     }
 }
 
+/// A status of a released attempt that says nothing about its money, held for an
+/// operator with the attempt and order untouched. Nothing is held once the order
+/// poller tracks the invoice again, as in [`route_released_settlement`].
 async fn route_released_lifecycle_review(
     state: &AppState,
     attempt: &WatchedAttempt,
@@ -571,6 +580,15 @@ async fn route_released_lifecycle_review(
     if let Some(observation) = observation {
         details["observation"] = serde_json::to_value(observation)?;
     }
+    let mut tx = state.pool.begin().await?;
+    crate::workers::lock_order_payment(&mut tx, attempt.order_id).await?;
+    let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
+        anyhow::bail!("released paykit attempt names a missing order");
+    };
+    if is_on_request(&order, attempt.invoice_id) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'upstream_inconsistent', observation = $3, closed_at = $4 \
@@ -580,8 +598,9 @@ async fn route_released_lifecycle_review(
     .bind(attempt.invoice_id)
     .bind(&details)
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if updated.rows_affected() == 1 {
         tracing::error!(
             order_id = %attempt.order_id,
@@ -642,8 +661,7 @@ async fn route_released_settlement(
     let now = state.clock.now().max(now);
     let identity = pins.identity()?;
     let current_invoice = order.paykit_invoice_id;
-    if current_invoice == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
-        // The order poller tracks this invoice again.
+    if is_on_request(&order, attempt.invoice_id) {
         tx.rollback().await?;
         return Ok(false);
     }
