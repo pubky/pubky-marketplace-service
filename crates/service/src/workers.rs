@@ -1508,7 +1508,7 @@ async fn deliver_paykit_activation(
 /// the Paykit activation and void arms — so two of them racing on one order
 /// wait on each other instead of deadlocking. Re-locking inside the same
 /// transaction is a no-op.
-async fn lock_order_payment(
+pub(crate) async fn lock_order_payment(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
@@ -1557,7 +1557,9 @@ async fn lock_polled_request(
 /// payment on it expires, so the status poll's observation tail keeps
 /// watching and any settlement is late money. `payment_deadline` is the
 /// activation's, when its answer arrived; otherwise the first poll reads it.
-/// Returns whether the order was re-tracked.
+/// An order whose request has money that an operator gives back, or gave back
+/// for whatever reason, stays voided, or the poll could settle it with that
+/// money. Returns whether the order was re-tracked.
 async fn track_invoice_live_after_void(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
@@ -1571,7 +1573,12 @@ async fn track_invoice_live_after_void(
          paykit_request_state = 'pending', \
          paykit_expires_at = COALESCE(paykit_expires_at, $4), updated_at = $3 \
          WHERE id = $1 AND paykit_invoice_id = $2 \
-         AND paykit_activation_state = 'voided' AND state <> 'pending_payment'",
+         AND paykit_activation_state = 'voided' AND state <> 'pending_payment' \
+         AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+             WHERE h.order_id = $1 AND h.invoice_id = $2 \
+             AND h.state IN ('needs_review', 'resolved') \
+             AND (h.review_reason IN ('payment_settled', 'other_rail') \
+                  OR h.resolution_outcome = 'refunded'))",
     )
     .bind(order_id)
     .bind(invoice_id)
@@ -4835,6 +4842,11 @@ fn dual_rail_observation(
         _ => other.observed_sats,
     });
     document["other_rail_reference"] = serde_json::json!(other.txid);
+    // Only for a USDT transfer. The seller isn't shown it: it tells the transfer
+    // apart from an equal one in the same transaction.
+    if let Some(credited) = other.credited {
+        document["other_rail_credited"] = serde_json::json!(credited);
+    }
     document
 }
 

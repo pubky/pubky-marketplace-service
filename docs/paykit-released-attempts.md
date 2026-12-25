@@ -33,6 +33,10 @@ A released invoice can still receive money, for example when an activation commi
 
 A request has one row. A payment that comes after another one was held there, resolved or not, takes its place and moves the row to `needs_review` again. `observation.held_before` then has the earlier payment, with its `review_reason` and its resolution, if any.
 
+A USDT transfer held as `payment_settled` or `other_rail` counts for that request, also under `held_before` and after its refund. It pays no other order and no other request of the same order, it isn't held for a second one, and a review of it on another order ends. A transfer of the same transaction with another amount is another one. With the same amount it is another one if Paykit has credited both, or if it has credited neither and names an address (`payment_address`) for both.
+
+A cancelled order can come back to a request that was live after all. It doesn't if a payment on that request is held as `payment_settled` or `other_rail`, or if an entry of any reason is resolved as `refunded`: the payment goes back to the buyer, and the order stays unpaid. If the order came back first, the payment is the order's and isn't held. An open `upstream_inconsistent` entry doesn't keep the order off its request.
+
 ## Polling cadence
 
 A released attempt is first checked on the next Paykit poll pass. After each check, the interval to the next one doubles, starting from `PAYKIT_POLL_SECONDS` and capped at one hour. An attempt with no detection closes on the first check at least 24 h after its expiry. A detection keeps the attempt watched for up to 7 days. After that the attempt moves to `needs_review` with an `ALERT`, by elapsed time alone: every poll pass sweeps detections older than 7 days, whether or not Paykit answered.
@@ -54,8 +58,9 @@ A released attempt is first checked on the next Paykit poll pass. After each che
 
 ```bash
 # Everything waiting for review, one JSON object per line: order, invoice,
-# seller, buyer, reason, invoice total (`null` when the attempt offered no Bitcoin), frozen observation (txid, observed
-# sats, confirmations), and when it was held.
+# seller, buyer, reason, invoice total (`null` when the attempt offered no Bitcoin), frozen observation (txid,
+# confirmations, and observed sats, or for USDT observed units and the payment address if
+# Paykit named one), and when it was held.
 cargo run -p marketplace-service --bin paykit-attempts-admin -- list
 
 # The buyer's extra payment was returned: record the external refund reference.
@@ -74,6 +79,6 @@ For each entry:
 1. Read the persisted evidence. Money reasons carry a frozen observation (`txid`, `observed_sats`) to confirm on-chain against the invoice total; `upstream_inconsistent` carries the exact lifecycle reason instead.
 2. `payment_settled` and `other_rail`: the seller holds funds the order cannot take. Ask the seller to return them to the buyer, then record the refund reference.
 3. `detected_unconfirmed`: if the transaction was dropped or replaced, dismiss with the reason. If it has since confirmed, the buyer's money is real: have the seller refund it and resolve as `refunded` with the reference.
-4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, dismiss with the operator finding; if money exists, refund it before resolving as `refunded`.
+4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`.
 
 A resolution is recorded once for what the entry holds; return a payment under `held_before` too, unless it has a resolution there. Resolving an entry that is not waiting for review fails, and the row is left unchanged. `dismissed` is refused for `payment_settled` and `other_rail`, which close only as `refunded`; the database enforces the same rule.
