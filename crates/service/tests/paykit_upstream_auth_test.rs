@@ -404,6 +404,12 @@ async fn marketplace_status_fails_closed_on_schema_identity_deadline_and_service
             value["proposal_delivery_state"] = json!("retrying");
             value
         },
+        {
+            let mut value = producer_status_fixture();
+            value["payment_state"] = Value::Null;
+            value["bitcoin"]["confirmations"] = json!(0);
+            value
+        },
     ] {
         let paykit = upstream_paykit().await;
         paykit.set_marketplace_status(STATUS_INVOICE, malformed);
@@ -2316,8 +2322,8 @@ async fn a_late_replacement_ends_the_longer_hold_and_pays_only_with_its_block(po
 }
 
 /// A payment in no block yet that is late, or on time for a request the buyer
-/// declined, keeps the item for no longer than the order had it anyway. Its
-/// block still pays the order while the item is unsold.
+/// declined, keeps the item no longer than without it. Its block still pays the
+/// order while the item is unsold.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_late_or_declined_payment_in_no_block_reserves_nothing(pool: PgPool) {
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
@@ -2336,9 +2342,13 @@ async fn a_late_or_declined_payment_in_no_block_reserves_nothing(pool: PgPool) {
         let seen = order.deadline + chrono::Duration::seconds(1);
         assert_eq!(poll_now(&app, seen).await, 0, "declined: {declined}");
         assert_eq!(order.facts(&pool).await, unpaid_and_held());
-        assert_eq!(order.hold(&pool).await, Some(order.bind_hold));
         assert_eq!(
-            expire_due_payment_windows(&app.state, order.bind_hold)
+            order.request_state_and_hold(&pool).await,
+            ("detected".into(), Some(order.unpaid_hold)),
+            "declined: {declined}"
+        );
+        assert_eq!(
+            expire_due_payment_windows(&app.state, order.unpaid_hold)
                 .await
                 .unwrap(),
             1,

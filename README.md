@@ -1341,7 +1341,8 @@ working unchanged (Bitcoin only, its projection unchanged).
   `fulfillment.mark_ready` and `fulfillment.confirm_pickup` are refused with
   `INVALID_STATE` and `error.reason: "payment_not_final"`. The poller keeps
   polling a paid `paykit` order for finality, and for money on the rail that
-  did not pay it until the request's observation tail ends.
+  did not pay it until the request's observation tail ends: 24 hours after the
+  deadline, or 14 days if Paykit saw a Bitcoin payment that waits for a block.
 - **Unknown requests.** Paykit-server may lose a request, for example when its
   database comes back from a backup, and then answers `404 not_found`. The
   poller keeps asking until the payment deadline. After it the buyer may have

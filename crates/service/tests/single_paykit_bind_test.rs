@@ -3836,6 +3836,53 @@ async fn bitcoin_in_no_block_is_no_second_rail_of_a_usdt_payment(pool: PgPool) {
     }
 }
 
+/// The block of a second payment can come days after the order was paid in USDT.
+/// An operator still gets the Bitcoin, whether the seller or the service confirms.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_beside_a_usdt_payment_reaches_an_operator_whenever_its_block_comes(pool: PgPool) {
+    for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
+        let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
+        for (request_state, on_time) in
+            [("accepted", true), ("accepted", false), ("rejected", true)]
+        {
+            let case = format!("{confirmation:?}, {request_state}, on time {on_time}");
+            let active = active_order(&f).await;
+            let order_id = &active.order.order_id;
+            let report = |bitcoin_confirmations| {
+                let mut report = status_body(
+                    active.invoice,
+                    active.deadline,
+                    StatusSpec {
+                        payment_state: "confirmed",
+                        bitcoin: Some(bitcoin_leg(bitcoin_confirmations, true)),
+                        usdt: Some(usdt_leg(1, true, true, true)),
+                        paid_asset: Some("USDT"),
+                    },
+                );
+                report["request_state"] = json!(request_state);
+                report["bitcoin"]["paid_on_time"] = json!(on_time);
+                report
+            };
+            f.paykit.set_marketplace_status(active.invoice, report(0));
+            poll_now(&f.app, at(1)).await;
+            if confirmation == PaymentConfirmation::Seller {
+                let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            }
+            let paid = facts(&pool, order_id).await;
+            assert_eq!(paid.state, "paid", "{case}");
+            assert_eq!(paid.payment_asset.as_deref(), Some("USDT"), "{case}");
+            assert_eq!(paid.payment_finality.as_deref(), Some("final"), "{case}");
+            assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
+
+            f.paykit.set_marketplace_status(active.invoice, report(1));
+            poll_now(&f.app, active.deadline + Duration::days(3)).await;
+            assert_eq!(with_operator(&pool, order_id).await, [BTC_TXID], "{case}");
+            assert_eq!(facts(&pool, order_id).await.state, "paid", "{case}");
+        }
+    }
+}
+
 /// The order a Bitcoin payment is reported for.
 #[derive(Clone, Copy, Debug)]
 enum ReportedFor {

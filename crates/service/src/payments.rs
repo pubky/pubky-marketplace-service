@@ -2268,6 +2268,10 @@ impl PaykitClient {
                     _ => (PaykitStatusOutcome::Unavailable, delivery),
                 };
             }
+            // An active request has a payment state, so this says nothing.
+            Some(_) if body.payment_state.is_none() => {
+                return (PaykitStatusOutcome::Unavailable, delivery);
+            }
             Some(bitcoin) => {
                 // The buyer hasn't answered the request, or no longer can.
                 // That doesn't make a payment on time late.
