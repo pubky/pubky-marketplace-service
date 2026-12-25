@@ -25,6 +25,7 @@ use marketplace_service::clock::Clock;
 use marketplace_service::config::{Config, PaymentConfirmation};
 use marketplace_service::expiry::expire_due_reservations;
 use marketplace_service::locks::LocksRuntime;
+use marketplace_service::paykit_attempts::{resolve_needs_review, ReviewOutcome};
 use marketplace_service::payment_attempt::{MarketplaceAssets, MarketplaceContract};
 use marketplace_service::payments::{
     attempt_reference, PaykitApi, PaykitClient, PaykitDeliveryState, PaykitStatusOutcome,
@@ -2117,12 +2118,17 @@ fn report_late_transfer(f: &Fixture, active: &Active, address: Option<&str>) {
 
 /// Reports the transfer sent for `first` as the payment of `second`, on time.
 fn report_paid_by_the_transfer_for(f: &Fixture, first: &Active, second: &Active) {
+    report_paid_by(f, transfer_for(first), second);
+}
+
+/// Reports a transfer as the payment of `order`, on time.
+fn report_paid_by(f: &Fixture, transfer: String, order: &Active) {
     let mut leg = usdt_leg(1, true, true, false);
-    leg["tx_hash"] = json!(transfer_for(first));
+    leg["tx_hash"] = json!(transfer);
     leg["payment_address"] = json!(PAYMENT_ADDRESS);
     f.paykit.set_marketplace_status(
-        second.invoice,
-        usdt_status(second.invoice, second.deadline, leg),
+        order.invoice,
+        usdt_status(order.invoice, order.deadline, leg),
     );
 }
 
@@ -4569,6 +4575,230 @@ async fn a_transfer_the_seller_decided_on_is_not_held_again_on_the_request_befor
         poll_now(&f.app, at(20)).await;
         let held = held_attempts(&pool, order_id).await;
         assert_eq!(held, [("watching".into(), None)], "{outcome}");
+    }
+}
+
+/// Reports a transfer on `released`, a request that the order of `active` has
+/// left.
+fn report_on_released(
+    f: &Fixture,
+    released: Uuid,
+    active: &Active,
+    transfer: String,
+    mut leg: Value,
+) {
+    leg["tx_hash"] = json!(transfer);
+    let status = if leg["amount_matched"] == json!(true) {
+        usdt_status(released, active.deadline, leg)
+    } else {
+        let mut status = mismatched_usdt_status(active, leg);
+        status["invoice_id"] = json!(released);
+        status
+    };
+    f.paykit.set_marketplace_status(released, status);
+}
+
+/// An order that left its first request before the transfer came to it, so an
+/// operator has the transfer. The order waits for a payment of its next request.
+async fn transfer_with_an_operator(f: &Fixture, leg: Value, poll: i64) -> Active {
+    let (released, active) = active_order_after_a_released_request(f).await;
+    let nothing = nothing_observed(active.invoice, active.deadline);
+    f.paykit.set_marketplace_status(active.invoice, nothing);
+    report_on_released(f, released, &active, transfer_for(&active), leg);
+    poll_now(&f.app, at(poll)).await;
+    assert_eq!(
+        held_attempts(&f.app.pool, &active.order.order_id).await,
+        [("needs_review".into(), Some("other_rail".into()))]
+    );
+    active
+}
+
+/// All that is kept of the order's released requests.
+async fn released_requests(pool: &PgPool, order_id: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(h) FROM paykit_superseded_attempts h \
+         WHERE order_id = $1 ORDER BY invoice_id",
+    )
+    .bind(uuid(order_id))
+    .fetch_all(pool)
+    .await
+    .expect("released requests")
+}
+
+/// The operator records that what they have of the order was given back.
+async fn operator_refunds(pool: &PgPool, order_id: &str) {
+    let invoice: Uuid = sqlx::query_scalar(
+        "SELECT invoice_id FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND state = 'needs_review'",
+    )
+    .bind(uuid(order_id))
+    .fetch_one(pool)
+    .await
+    .expect("operator's entry");
+    let resolved = resolve_needs_review(
+        pool,
+        uuid(order_id),
+        invoice,
+        ReviewOutcome::Refunded,
+        &new_refund_hash(),
+        "operator",
+        at(0),
+    )
+    .await
+    .expect("resolution");
+    assert!(resolved);
+}
+
+/// An operator has a transfer, or has given it back. Paykit knows of neither,
+/// so it can still credit the transfer to the order's next request or to
+/// another order. It pays none of them, and no other seller is asked about it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_an_operator_has_pays_no_other_request(pool: PgPool) {
+    for refunded in [false, true] {
+        let case = format!("refunded {refunded}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let leg = not_credited_leg("request_ended", true);
+        let first = transfer_with_an_operator(&f, leg, 1).await;
+        let order_id = &first.order.order_id;
+        if refunded {
+            operator_refunds(&pool, order_id).await;
+        }
+        let kept = released_requests(&pool, order_id).await;
+
+        report_paid_by_the_transfer_for(&f, &first, &first);
+        poll_now(&f.app, at(2)).await;
+        assert_unpaid(&f, &first, "awaiting_entitlement", &case).await;
+        assert_pays_no_second_order(&f, &first, 3, &case).await;
+
+        let other = active_order(&f).await;
+        report_transfer(&f, &first, &other, not_credited_leg("late", false));
+        poll_now(&f.app, at(4)).await;
+        assert_unpaid(&f, &other, "awaiting_entitlement", &case).await;
+        assert_eq!(review_notices(&f).await, 0, "{case}");
+        assert_eq!(released_requests(&pool, order_id).await, kept, "{case}");
+    }
+}
+
+/// The same for a transfer that an operator got before another one of the
+/// request, whether or not it was given back in between.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_an_operator_had_before_another_one_pays_no_other_order(pool: PgPool) {
+    for refunded in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = late_transfer_in_review(&f).await;
+        let order_id = &first.order.order_id;
+        let transfers = [second_transfer_for(&first), new_refund_hash()];
+        for (transfer, poll) in transfers.iter().zip([2, 3]) {
+            let mut leg = not_credited_leg("late", false);
+            leg["tx_hash"] = json!(transfer);
+            f.paykit
+                .set_marketplace_status(first.invoice, mismatched_usdt_status(&first, leg));
+            poll_now(&f.app, at(poll)).await;
+            if refunded {
+                operator_refunds(&pool, order_id).await;
+            }
+        }
+        let kept = released_requests(&pool, order_id).await;
+        let newest = &kept[0]["observation"];
+        assert_eq!(newest["observation"]["txid"], json!(transfers[1]));
+        let before = &newest["held_before"]["observation"]["observation"];
+        assert_eq!(before["txid"], json!(transfers[0]));
+
+        for (transfer, poll) in transfers.iter().zip([4, 5]) {
+            let case = format!("refunded {refunded}, poll {poll}");
+            let second = active_order(&f).await;
+            report_paid_by(&f, transfer.clone(), &second);
+            poll_now(&f.app, at(poll)).await;
+            assert_unpaid(&f, &second, "awaiting_entitlement", &case).await;
+        }
+        assert_eq!(released_requests(&pool, order_id).await, kept);
+    }
+}
+
+/// An operator gets a transfer that waits for the seller of another order. It is
+/// given back once: the review on that order ends without a decision.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_an_operator_gets_ends_the_review_of_another_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let reviewed = late_transfer_in_review(&f).await;
+    let (released, active) = active_order_after_a_released_request(&f).await;
+    let leg = not_credited_leg("request_ended", true);
+    report_on_released(&f, released, &active, transfer_for(&reviewed), leg);
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        held_attempts(&pool, &active.order.order_id).await,
+        [("needs_review".into(), Some("other_rail".into()))]
+    );
+    let order_id = &reviewed.order.order_id;
+    for outcome in ["refunded", "paid"] {
+        assert_refused(try_resolve_review(&f, order_id, outcome).await, outcome);
+    }
+    poll_now(&f.app, at(3)).await;
+    assert_unpaid(&f, &reviewed, "awaiting_entitlement", "reviewed").await;
+}
+
+/// One transaction can carry a transfer that an operator has and one for another
+/// order. They are told apart like the transfers of two orders.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_beside_one_an_operator_has_counts_for_its_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    // Paykit credits a transfer once, so these are two.
+    let first = transfer_with_an_operator(&f, usdt_leg(1, true, true, false), 1).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+
+    // It names the address of one that it didn't credit on one order only.
+    let mut leg = not_credited_leg("late", false);
+    leg["payment_address"] = json!(PAYMENT_ADDRESS);
+    let first = transfer_with_an_operator(&f, leg.clone(), 3).await;
+    let second = reviewed_order(&f, Some(&first), leg, 4).await;
+    let (status, body) = try_refund(&f, &second).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Another amount is another transfer.
+    let first = transfer_with_an_operator(&f, usdt_leg(1, false, true, false), 5).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    poll_now(&f.app, at(6)).await;
+    assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+}
+
+/// An order has left two requests, and a transfer shows up on each. Two are both
+/// held for an operator. The same one is held once.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_on_two_released_requests_of_an_order_is_held_once(pool: PgPool) {
+    for same in [false, true] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let (released, active) = active_order_after_a_released_request(&f).await;
+        let order_id = &active.order.order_id;
+        refuse(&f, &active, at(1)).await;
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("watching".into(), None), ("watching".into(), None)]
+        );
+        let other = if same {
+            transfer_for(&active)
+        } else {
+            second_transfer_for(&active)
+        };
+        for (request, transfer) in [(released, transfer_for(&active)), (active.invoice, other)] {
+            let leg = not_credited_leg("request_ended", true);
+            report_on_released(&f, request, &active, transfer, leg);
+        }
+        for poll in [20, 40] {
+            poll_now(&f.app, at(poll)).await;
+            let mut held = held_attempts(&pool, order_id).await;
+            held.sort();
+            let with_operator = ("needs_review".to_string(), Some("other_rail".to_string()));
+            let second = if same {
+                ("watching".into(), None)
+            } else {
+                with_operator.clone()
+            };
+            assert_eq!(held, [with_operator, second], "same {same}, poll {poll}");
+        }
     }
 }
 

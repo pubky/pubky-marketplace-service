@@ -34,7 +34,8 @@ settles such an order or puts it in review, and every one that accepts or
 refunds it, locks the payment and order rows (`refund.record_external` only the
 order row), then takes `pg_advisory_xact_lock(hashtextextended('usdt-transfer|'
 || hash, 0))` with the hash in lower case, and only then checks whether the
-transfer counts for another order (`refund_destination::counts_elsewhere`). A
+transfer counts for another order or an operator has it for another request
+(`refund_destination::counts_elsewhere`). A
 poll asks the same once before, in a transaction of its own that locks nothing
 else. The lock comes before the refund hash, the seller lock and every
 reservation, drop, listing and variant row. Two orders with one transfer hold

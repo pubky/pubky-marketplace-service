@@ -1308,13 +1308,17 @@ working unchanged (Bitcoin only, its projection unchanged).
   more than one order, and Paykit can credit one that was too late for an
   earlier order to a later one. It counts once here: as soon as it is credited
   to an order, or a seller has accepted or refunded it on one, it is no payment
-  of any other. That order goes on waiting and expires as usual, Bitcoin beside
-  the transfer counts as if it had come alone, and nobody is asked. An order
-  closed as `abandoned` without a refund doesn't count. The order keeps what
-  Paykit said of the transfer (`paykit_observation`: its hash, its amount and
-  `credited`), and the check runs in the transaction that settles, resolves or
-  refunds an order, one at a time for each transfer. If the transfer comes to
-  count for another order while one waits for its seller's decision, or after
+  of any other. The same goes for a transfer that an operator has because its
+  order couldn't take it, also after the refund
+  ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)): it
+  pays no other request of that order either. The other order goes on waiting
+  and expires as usual, Bitcoin beside the transfer counts as if it had come
+  alone, and nobody is asked. An order closed as `abandoned` without a refund
+  doesn't count. The order keeps what Paykit said of the transfer
+  (`paykit_observation`: its hash, its amount and `credited`), and the check
+  runs in the transaction that settles, resolves or refunds an order, one at a
+  time for each transfer. If the transfer comes to count for another order
+  while one waits for its seller's decision, or after
   its review was closed as `abandoned` without a refund, the next poll ends
   that review (`payment.review_ended`): the payment is `awaiting_entitlement`
   again, or `expired` if the order has ended, and the order shows no transfer.

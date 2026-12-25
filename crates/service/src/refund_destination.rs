@@ -194,7 +194,9 @@ pub async fn stored_transfer_counts_elsewhere(
 
 /// Whether the transfer counts for another order: it was refunded there, its
 /// seller accepted it, or Paykit credited it and that order wasn't given up. An
-/// order that has another request now is another one here too.
+/// order that has another request now is another one here too. The transfer
+/// also counts for a request it is held on for an operator, who gives it back
+/// or has done so.
 ///
 /// One transaction can carry several transfers, and a status names only the
 /// hash and the amount. Paykit credits a transfer once, and names the address
@@ -228,7 +230,19 @@ async fn counts_elsewhere(
                           THEN COALESCE(o.paykit_observation->'credited' = 'true', \
                                p.state = 'confirmed' AND p.resolution_outcome IS NULL) \
                           ELSE $5 AND o.payment_address IS NOT NULL \
-                               AND o.paykit_observation->'credited' = 'false' END, FALSE))",
+                               AND o.paykit_observation->'credited' = 'false' END, FALSE)) \
+         OR EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+         CROSS JOIN LATERAL jsonb_path_query(\
+             jsonb_build_object('review_reason', h.review_reason, 'observation', h.observation), \
+             '$.** ? (@.review_reason == \"payment_settled\" \
+                      || @.review_reason == \"other_rail\").observation.observation') held \
+         WHERE (h.order_id <> $1 OR h.invoice_id IS DISTINCT FROM $6) \
+         AND h.state IN ('needs_review', 'resolved') \
+         AND lower(held->>'txid') = $2 \
+         AND COALESCE((held->>'observed_units')::bigint = $3, TRUE) \
+         AND NOT COALESCE(CASE WHEN $4 THEN held->'credited' = 'true' \
+                          ELSE $5 AND held->>'payment_address' IS NOT NULL \
+                               AND held->'credited' = 'false' END, FALSE))",
     )
     .bind(order_id)
     .bind(&transfer.tx_hash)

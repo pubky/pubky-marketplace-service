@@ -415,7 +415,7 @@ async fn apply_attempt_status(
 
 /// USDT money on a released attempt, held for an operator with the attempt
 /// and order untouched. `None` if the transfer counts for another order or for
-/// the request this one has now: then there is nothing to hold.
+/// another request of this one: then there is nothing to hold.
 async fn hold_released_usdt_for_review(
     state: &AppState,
     attempt: &WatchedAttempt,
