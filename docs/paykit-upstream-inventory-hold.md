@@ -47,7 +47,7 @@ Bitcoin is on time by its first sighting, so a payment seen before the deadline 
 - **No such payment** (it is gone, late, or of another amount): the original hold, `prepare_expires_at + payment_window_seconds + 60 seconds`, recomputed from the persisted columns. If that has passed, the next sweep releases the item. A payment that is seen again extends the hold again. An order whose first seen payment is late keeps the hold it has: such a payment never gives the item more time.
 - **No report** (Paykit is unreachable): the hold stays as it is, so the item is neither released early nor held past the 24 hours.
 
-A payment on a declined or canceled request counts as on an accepted one, and only its time makes it late. That is so while the order is on the request: a refusal that is reported before any payment takes the order off it ([below](#choosing-again-after-a-refusal)).
+A payment on a declined or canceled request counts as on an accepted one, and only its time makes it late. A refusal that is reported before any payment takes the order off the request, and a payment that still arrives there has its own rule ([below](#choosing-again-after-a-refusal)).
 
 A payment in no block yet is only seen, whatever the state of its request and however late it is. It never pays or closes an order, never sends one to review, and never counts as money on a second rail. If a USDT transfer pays the order meanwhile, the order is polled for the block until 14 days after the deadline, and the Bitcoin then goes to an operator. The same goes for Bitcoin whose block comes while the order waits for its seller: an operator gets it once the seller has confirmed. A payment that the buyer's wallet replaced after the deadline is late: the order goes back to the original hold, and once a block has it, it is late money.
 
@@ -65,7 +65,14 @@ A sent request that is rejected or canceled can no longer be paid in the buyer's
 
 With less than `MIN_PAYMENT_WINDOW_SECONDS` (300) left the bind is refused (`hold_unavailable`), and the order ends with its hold. A refusal that is read after the hold ended gives no choice back.
 
-A payment that still arrives on the refused request is one on a [released attempt](paykit-released-attempts.md), also when it is on time: it goes to the seller's review while the order holds its item.
+A payment that still arrives on the refused request is one on a [released attempt](paykit-released-attempts.md). With its first block it pays the order without the seller if all of this holds:
+
+- it is on time and has the right amount;
+- the order is open and still holds its item. The payment itself doesn't extend that hold;
+- the buyer has chosen no other payment since, on any rail, not even one that was only begun or that was refused again;
+- the seller doesn't confirm payments themselves (`payment_confirmation = 'seller'` or `seller_confirms_bitcoin`).
+
+Otherwise it takes the late-money path: while the order holds its item, it goes to the seller's review.
 
 ## Auction orders
 

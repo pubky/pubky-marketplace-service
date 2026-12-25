@@ -330,7 +330,10 @@ async fn apply_attempt_status(
             amount_matched,
             facts,
         } => {
-            route_released_settlement(state, attempt, amount_matched, &facts.observation, now).await
+            let on_time = !facts.late_settlement;
+            let observation = &facts.observation;
+            route_released_settlement(state, attempt, amount_matched, on_time, observation, now)
+                .await
         }
         PaykitStatusOutcome::AcceptancePending { facts } => {
             if attempt
@@ -338,7 +341,8 @@ async fn apply_attempt_status(
                 .or(facts.payment_deadline)
                 .is_some_and(|deadline| now >= deadline)
             {
-                route_released_settlement(state, attempt, true, &facts.observation, now).await
+                route_released_settlement(state, attempt, true, false, &facts.observation, now)
+                    .await
             } else {
                 Ok(false)
             }
@@ -598,11 +602,13 @@ async fn route_released_lifecycle_review(
 /// payment-then-order lock order. The paid attempt becomes the order's
 /// attempt of record again and the settlement takes the late-money path:
 /// never an ordinary confirmation, so the order's other attempt cannot
-/// complete it on its own.
+/// complete it on its own. There, money `on_time` pays an order that still
+/// holds its item if [`nothing_chosen_since`]; otherwise its seller decides.
 async fn route_released_settlement(
     state: &AppState,
     attempt: &WatchedAttempt,
     amount_matched: bool,
+    on_time: bool,
     observation: &PaykitObservation,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
@@ -706,6 +712,12 @@ async fn route_released_settlement(
         return Ok(true);
     }
 
+    let pays_by_itself =
+        on_time && amount_matched && nothing_chosen_since(&mut tx, attempt).await?;
+    // Only a request bound through `paykit` is in US dollars. It can also be
+    // paid in USDT, so the order is polled for a second payment.
+    let bound_through_paykit = pays_by_itself && identity.asset.as_deref() == Some("USD");
+
     // The order's other attempt, if it has one, is released in the paid
     // attempt's place and stays watched. A still-preparing one is never
     // activated: its outbox row is stamped and paykit's prepare reaper
@@ -718,7 +730,8 @@ async fn route_released_settlement(
     }
     sqlx::query(
         "UPDATE orders SET \
-         payment_method = CASE WHEN payment_method = 'paykit' THEN 'paykit' ELSE 'bitcoin' END, \
+         payment_method = CASE WHEN payment_method = 'paykit' OR $27 THEN 'paykit' \
+             ELSE 'bitcoin' END, \
          paykit_invoice_id = $2, paykit_api = $22, \
          paykit_request_reference = $3, paykit_stack_id = $4, paykit_stack_endpoint = $5, \
          paykit_total_sats = $6, paykit_expires_at = $7, paykit_prepare_expires_at = $8, \
@@ -765,6 +778,7 @@ async fn route_released_settlement(
     .bind(&identity.operation_id)
     .bind(identity.payment_window_seconds)
     .bind(&identity.asset)
+    .bind(bound_through_paykit)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -776,6 +790,9 @@ async fn route_released_settlement(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    if pays_by_itself {
+        crate::workers::record_settlement_rail(&mut tx, order.id, observation, None, now).await?;
+    }
     crate::workers::record_confirmations(&mut tx, payment.id, observation, now).await?;
     let payment: PaymentRow = sqlx::query_as(&format!(
         "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1"
@@ -862,6 +879,7 @@ async fn route_released_settlement(
         &order,
         None,
         order.seller_confirms_paykit_payment(),
+        pays_by_itself,
         attempt.order_id,
         &order.buyer_pubky,
         now,
@@ -903,6 +921,23 @@ async fn route_released_settlement(
         }
         Err(failure) => {
             tx.rollback().await?;
+            if pays_by_itself {
+                tracing::error!(
+                    order_id = %attempt.order_id,
+                    invoice_id = %attempt.invoice_id,
+                    "ALERT a payment on time on a released paykit attempt could not complete its \
+                     order; its seller decides"
+                );
+                return Box::pin(route_released_settlement(
+                    state,
+                    attempt,
+                    amount_matched,
+                    false,
+                    observation,
+                    now,
+                ))
+                .await;
+            }
             anyhow::bail!(
                 "released paykit attempt settlement for {} failed: {:?}",
                 attempt.order_id,
@@ -910,6 +945,32 @@ async fn route_released_settlement(
             );
         }
     }
+}
+
+/// Whether the order of this released request still waits for a payment on it:
+/// the buyer has chosen no other payment since, not even one that was only
+/// begun or that came to nothing, and the seller doesn't confirm payments
+/// themselves. The caller holds the order, before the request is back on it.
+async fn nothing_chosen_since(
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: &WatchedAttempt,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT h.paykit_api = 'upstream' \
+         AND o.state = 'pending_payment' \
+         AND o.payment_method IS NULL AND o.paykit_invoice_id IS NULL \
+         AND o.payment_confirmation IS DISTINCT FROM 'seller' \
+         AND o.seller_confirms_bitcoin IS NOT TRUE \
+         AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts later \
+             WHERE later.order_id = h.order_id AND later.invoice_id <> h.invoice_id \
+             AND later.released_at >= h.released_at) \
+         FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
+         WHERE h.order_id = $1 AND h.invoice_id = $2",
+    )
+    .bind(attempt.order_id)
+    .bind(attempt.invoice_id)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 async fn close_attempt(

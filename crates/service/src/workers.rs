@@ -2210,6 +2210,7 @@ async fn apply_late_locks_lifecycle(
         order,
         None,
         false,
+        false,
         row.id,
         &payment.buyer_pubky,
         now,
@@ -2802,7 +2803,7 @@ pub(crate) async fn record_confirmations(
 /// settlement or review entry that sees money, so a later poll never moves
 /// it. An order bound through the legacy `bitcoin` bind keeps its legacy
 /// shape and records nothing.
-async fn record_settlement_rail(
+pub(crate) async fn record_settlement_rail(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
     observation: &crate::payments::PaykitObservation,
@@ -3098,6 +3099,7 @@ async fn apply_confirmed_paykit_payment(
             &order,
             facts.not_credited(&order),
             order.seller_confirms_paykit_payment(),
+            false,
             row.id,
             &row.buyer_pubky,
             now,
@@ -3413,6 +3415,7 @@ async fn apply_confirmed_paykit_payment(
                 &order_for_refund,
                 None,
                 order_for_refund.seller_confirms_paykit_payment(),
+                false,
                 row.id,
                 &row.buyer_pubky,
                 now,
@@ -3540,6 +3543,7 @@ async fn apply_confirmed_paykit_payment(
                     &order,
                     facts.not_credited(&order),
                     order.seller_confirms_paykit_payment(),
+                    false,
                     row.id,
                     &row.buyer_pubky,
                     fallback_now,
