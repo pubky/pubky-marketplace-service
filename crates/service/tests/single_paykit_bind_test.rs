@@ -5180,6 +5180,40 @@ async fn an_operator_records_no_refund_where_the_order_takes_the_money(pool: PgP
     operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
 }
 
+/// Paykit saw a payment in no block on a request that its order had left, and
+/// then the order came back to it. The order follows that payment itself, so no
+/// operator is asked about it, before its block and after it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn no_operator_is_asked_about_a_payment_the_order_follows(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    let report = |confirmations: u32| {
+        let spec = StatusSpec {
+            payment_state: ["detected", "confirmed"][usize::from(confirmations > 0)],
+            bitcoin: Some(bitcoin_leg(confirmations, true)),
+            usdt: None,
+            paid_asset: Some("BTC"),
+        };
+        status_body(active.invoice, active.deadline, spec)
+    };
+    f.paykit.set_marketplace_status(active.invoice, report(0));
+    poll_now(&f.app, at(1)).await;
+    paykit_answers_the_void(&f).await;
+    poll_now(&f.app, at(2)).await;
+    for (days, confirmations, state) in [(8, 0, "cancelled"), (9, 1, "paid"), (10, 2, "paid")] {
+        f.paykit
+            .set_marketplace_status(active.invoice, report(confirmations));
+        poll_now(&f.app, at(2) + Duration::days(days)).await;
+        assert_eq!(facts(&pool, order_id).await.state, state, "day {days}");
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("watching".into(), None)],
+            "day {days}"
+        );
+    }
+}
+
 /// An order can be paid and still have money that goes back: a second payment, or
 /// one on a request it has left. Both refunds are recorded. If nothing says that
 /// the order was paid with other money, the operator is warned.

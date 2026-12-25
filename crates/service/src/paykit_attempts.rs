@@ -237,12 +237,16 @@ pub async fn verify_due_released_attempts(
 /// [`DETECTION_WINDOW_DAYS`] to `needs_review`, by elapsed time alone: it
 /// neither polls paykit nor waits for a due check, so an unavailable status
 /// endpoint cannot hold an unconfirmed detection open. The frozen
-/// observation stays for the operator.
+/// observation stays for the operator. A detection that the order itself follows
+/// after it came back to the request, or that has paid it, is not theirs.
 async fn escalate_stale_detections(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<u64> {
     let escalated: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+        "UPDATE paykit_superseded_attempts h SET state = 'needs_review', \
          review_reason = 'detected_unconfirmed', closed_at = $1 \
          WHERE state = 'watching' AND detected_at <= $2 \
+         AND NOT (h.paykit_api = 'upstream' AND EXISTS (\
+             SELECT 1 FROM orders o WHERE o.id = h.order_id \
+             AND o.paykit_invoice_id = h.invoice_id AND o.paykit_request_state <> 'pending')) \
          RETURNING order_id, invoice_id",
     )
     .bind(now)
