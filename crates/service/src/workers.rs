@@ -2651,7 +2651,9 @@ async fn claim_due_paykit_orders(
                   OR (p.state = 'expired' AND o.paykit_request_state = 'pending' \
                       AND (o.paykit_expires_at IS NOT NULL OR o.paykit_api = 'upstream') \
                       AND {LATEST_PAYKIT_DEADLINE} + INTERVAL '24 hours' > $1) \
-                  OR (p.state = 'confirmed' AND o.paykit_request_state = 'confirmed' \
+                  OR ((p.state = 'confirmed' \
+                       OR (p.resolution_outcome = 'abandoned' AND o.payment_asset = 'BTC')) \
+                      AND o.paykit_request_state = 'confirmed' \
                       AND o.payment_method = 'paykit' AND o.paykit_api = 'upstream' \
                       AND ((o.payment_finality IN ('pending', 'reverted') \
                             AND o.payment_finality_at + INTERVAL '7 days' > $1) \
@@ -4233,9 +4235,10 @@ async fn refresh_inside_seller_window(
 /// transfer the report no longer shows in a block is marked `disappeared` and
 /// its finality `reverted`. Nothing advances the order. An order that entered
 /// on Bitcoin gets `None`: its caller applies the report's Bitcoin leg instead.
-/// The order only notes that Paykit saw USDT beside it. That survives every
-/// later report, and once paid the order is polled for 14 days after the deadline
-/// instead of a day, so the settled poll holds the transfer for review.
+/// The order only notes that Paykit saw USDT beside it, also if its seller has
+/// decided meanwhile. That survives every later report, and once paid or
+/// abandoned the order is polled for 14 days after the deadline instead of a day,
+/// so the settled poll holds the transfer for review.
 async fn refresh_usdt_inside_seller_window(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -4252,23 +4255,24 @@ async fn refresh_usdt_inside_seller_window(
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
-        tx.rollback().await?;
-        return Ok(Some(false));
-    }
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
     if order.payment_asset.as_deref() != Some("USDT") {
         sqlx::query(
             "UPDATE orders SET paykit_observation = \
-                 jsonb_set(paykit_observation, '{other_rail_detected}', 'true') WHERE id = $1",
+                 COALESCE(paykit_observation, '{}') || '{\"other_rail_detected\": true}' \
+             WHERE id = $1",
         )
         .bind(row.id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         return Ok(None);
+    }
+    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
+        tx.rollback().await?;
+        return Ok(Some(false));
     }
     let observation = usdt.as_observation();
     let observation_doc = crate::bitcoin_review::observation_json(
@@ -5324,7 +5328,7 @@ async fn end_review_without_payment(
 }
 
 /// Applies one status to an order bound through `paykit` whose payment is
-/// already settled, or is in review or closed without a refund on the USDT
+/// already settled or closed without a refund, or is in review on the USDT
 /// rail. It keeps these facts current and never un-pays the order:
 ///
 /// - the finality of a USDT payment: `pending` until paykit-server reports
@@ -5375,11 +5379,12 @@ async fn apply_settled_status(
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
-    let settled = payment.state == "confirmed";
+    let abandoned = payment.resolution_outcome.as_deref() == Some("abandoned");
+    let settled = payment.state == "confirmed"
+        || (abandoned && order.payment_asset.as_deref() == Some("BTC"));
     let unrefunded = order.payment_asset.as_deref() == Some("USDT")
         && order.external_refund.is_none()
-        && (payment.state == "manual_review"
-            || payment.resolution_outcome.as_deref() == Some("abandoned"));
+        && (payment.state == "manual_review" || abandoned);
     if order.payment_method.as_deref() != Some("paykit") || !(settled || unrefunded) {
         tx.rollback().await?;
         return Ok(false);

@@ -1979,6 +1979,71 @@ async fn usdt_seen_while_the_seller_decides_about_bitcoin_reaches_an_operator(po
     assert_eq!(missed, [[None; 2]; 0], "USDT that no operator gets");
 }
 
+/// An order that has waited for its seller on Bitcoin since just after its
+/// deadline. Paykit now sees USDT beside it. Returns when it began to wait.
+async fn usdt_beside_bitcoin_that_waits(f: &Fixture) -> (Active, DateTime<Utc>) {
+    let active = active_order(f).await;
+    let since = active.deadline + Duration::minutes(1);
+    let alone = bitcoin_beside(&active, None, "BTC");
+    f.paykit.set_marketplace_status(active.invoice, alone);
+    poll_now(&f.app, since).await;
+    let mut transfer = usdt_leg(1, true, true, false);
+    transfer["tx_hash"] = json!(transfer_for(&active));
+    let both = bitcoin_beside(&active, Some(transfer), "BTC");
+    f.paykit.set_marketplace_status(active.invoice, both);
+    (active, since)
+}
+
+/// The report that shows the USDT is still on its way when the seller confirms
+/// the Bitcoin, and polls for a second payment end soon after. An operator gets
+/// the USDT all the same.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_seen_just_as_the_seller_confirms_bitcoin_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    poll_slowly(&f, active.invoice, since + Duration::hours(16), async {
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    })
+    .await;
+    assert_paid_with_bitcoin(&f, &active, "confirmed").await;
+
+    poll_now(&f.app, since + Duration::hours(24)).await;
+    assert_eq!(
+        with_operator(&pool, order_id).await,
+        [transfer_for(&active)]
+    );
+}
+
+/// The seller doesn't answer for the Bitcoin and then closes its review without
+/// a refund. An operator gets the USDT that came beside it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_beside_bitcoin_that_the_seller_gave_up_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    poll_now(&f.app, since + Duration::hours(16)).await;
+    let over = since + Duration::hours(25);
+    let routed = marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+        &f.app.state,
+        over,
+    )
+    .await
+    .expect("window reaper runs");
+    assert_eq!(routed, 1);
+    resolve_review(&f, order_id, "abandoned").await;
+
+    for hours in [1, 2] {
+        poll_now(&f.app, over + Duration::hours(hours)).await;
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [transfer_for(&active)]
+        );
+        assert_eq!(facts(&pool, order_id).await.state, "cancelled");
+    }
+}
+
 /// A transfer that Paykit says has paid for something else.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_used_elsewhere_pays_nothing(pool: PgPool) {
@@ -4998,39 +5063,54 @@ async fn an_unclear_answer_about_an_order_paid_meanwhile_is_not_held(pool: PgPoo
     a_late_report_holds_nothing(pool, true).await;
 }
 
-async fn a_late_report_holds_nothing(pool: PgPool, unclear: bool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let active = cancelled_with_a_live_request(&f).await;
-    let order_id = &active.order.order_id;
+/// Polls at `now`. What Paykit reports on `invoice` by then is applied only
+/// after `meanwhile`.
+async fn poll_slowly(
+    f: &Fixture,
+    invoice: Uuid,
+    now: DateTime<Utc>,
+    meanwhile: impl Future<Output = ()>,
+) -> u64 {
     let payments = f.app.state.payments.clone().expect("payments runtime");
-    if unclear {
-        f.paykit
-            .fail_marketplace_status_with(503, "recovery_required");
-    }
     let report = payments
         .paykit
         .as_ref()
         .expect("client")
-        .marketplace_payment_status(&f.seller.pubky, active.invoice, None, true)
+        .marketplace_payment_status(&f.seller.pubky, invoice, None, true)
         .await;
-    f.paykit.clear_marketplace_status_failure();
     let source = SlowStatus {
         payments,
-        slow: active.invoice,
+        slow: invoice,
         report: Mutex::new(Some(report)),
         asked: Arc::new(Notify::new()),
         answer: Arc::new(Notify::new()),
     };
-    let slow_poll = verify_due_paykit_payments(&f.app.state, &source, at(1));
     let meanwhile = async {
         source.asked.notified().await;
+        meanwhile.await;
+        source.answer.notify_one();
+    };
+    let poll = verify_due_paykit_payments(&f.app.state, &source, now);
+    let (applied, ()) = tokio::join!(poll, meanwhile);
+    applied.expect("the slow poll runs")
+}
+
+async fn a_late_report_holds_nothing(pool: PgPool, unclear: bool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    if unclear {
+        f.paykit
+            .fail_marketplace_status_with(503, "recovery_required");
+    }
+    let applied = poll_slowly(&f, active.invoice, at(1), async {
+        f.paykit.clear_marketplace_status_failure();
         paykit_answers_the_void(&f).await;
         poll_now(&f.app, at(2)).await;
         assert_eq!(facts(&pool, order_id).await.state, "paid");
-        source.answer.notify_one();
-    };
-    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
-    assert_eq!(applied.expect("the slow poll runs"), 0);
+    })
+    .await;
+    assert_eq!(applied, 0);
     assert_eq!(
         held_attempts(&pool, order_id).await,
         [("watching".into(), None)]
