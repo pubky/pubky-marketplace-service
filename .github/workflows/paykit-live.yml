@@ -32,8 +32,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # pubky/paykit-server commit carrying marketplace_live_harness.
-  PAYKIT_SERVER_REF: 5a7c195a3999d1bbd0933561c907266ac7be62aa
+  # pubky/paykit-server commit on Paykit v0.2 carrying marketplace_live_harness.
+  PAYKIT_SERVER_REF: e98f44a40ccba01db9f3b9e3f69c59830c483ec1
   # tests/common TEST_PAYKIT_SIGNING_SEED: the key the harness trusts.
   PAYKIT_HARNESS_TRUSTED_SEED: '6666666666666666666666666666666666666666666666666666666666666666'
 
