@@ -44,10 +44,10 @@ A payment has to be seen before the deadline, so Bitkit stops taking the buyer's
 Bitcoin is on time by its first sighting, so a payment seen before the deadline can still confirm and pay after it. Once Paykit has seen one (`paykit_request_state = 'detected'`), its latest report sets the hold:
 
 - **An on-time payment of the right amount, in no block yet:** `payment_deadline + 24 hours`. The buyer has paid and cannot make the block come, so the item is not sold to someone else meanwhile. This includes a payment from another wallet, whose request the buyer never accepted (`proposed` or `proposal_expired`): nothing counts as paid until paykit-server reports the request as `accepted`, which it does once the payment is in a block.
-- **No such payment** (it is gone or of another amount): the original hold, `prepare_expires_at + payment_window_seconds + 60 seconds`, recomputed from the persisted columns. If that has passed, the next sweep releases the item. A payment that is seen again extends the hold again.
+- **No such payment** (it is gone, late, of another amount, or for a request that was declined): the original hold, `prepare_expires_at + payment_window_seconds + 60 seconds`, recomputed from the persisted columns. If that has passed, the next sweep releases the item. A payment that is seen again extends the hold again.
 - **No report** (Paykit is unreachable): the hold stays as it is, so the item is neither released early nor held past the 24 hours.
 
-A payment that the buyer's wallet replaced after the deadline is late money. While the longer hold lasts, it waits for the seller's review (`late_settlement`).
+A payment in no block yet is only seen, whatever the state of its request and however late it is. It never pays or closes an order, never sends one to review, and never counts as money on a second rail. A payment that the buyer's wallet replaced after the deadline is late: it keeps only the original hold, and once a block has it, it is late money.
 
 Both are fixed times stored in `hold_expires_at`, so polls do not move the hold and order reads show the time the sweep uses. An order that waits for its seller's confirmation has the 24-hour seller-confirmation window instead, and a USDT transfer keeps the original hold, since it is in a block within seconds.
 
@@ -75,7 +75,7 @@ It persists that window and caps the shown hold at `reservation expires_at - 60 
 
 Order reads project the activated request's deadline as `paykit_expires_at` (null until activation, and again after a voided activation is re-bound). Marketplace Shop shows it as an auction winner's "Pay by" once present, so the shown deadline equals the wallet's; before activation it shows the reservation-based `hold_expires_at`. `paykit_expires_at` never exceeds `hold_expires_at` for an auction order.
 
-While an on-time payment waits for a block, the reservation and the shown hold both end at `payment_deadline + 24 hours`; when the payment is gone, both get their own end back. A reservation that has already ended is never extended. A late payment that comes while the reservation is still active waits for the seller's review (`late_settlement`), like one for an order that holds stock, so it doesn't cost the winner the item.
+While an on-time payment waits for a block, the reservation and the shown hold both end at `payment_deadline + 24 hours`; when the payment is gone, both get their own end back. A reservation that has already ended is never extended. A late payment whose block comes while the reservation is still active waits for the seller's review (`late_settlement`), like one for an order that holds stock.
 
 ## Activation guard and races
 

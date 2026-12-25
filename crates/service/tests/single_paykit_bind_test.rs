@@ -3801,12 +3801,12 @@ async fn money_on_the_other_rail_is_held_whatever_became_of_the_request_before(p
     }
 }
 
-/// Bitcoin on time that is in no block yet is not money on a second rail, also
-/// when its request was never accepted: the order settles on its USDT transfer.
-/// The Bitcoin is held for an operator once a block has it.
+/// Bitcoin that is in no block yet is not money on a second rail, whatever
+/// became of its request: the order settles on its USDT transfer. The Bitcoin
+/// is held for an operator once a block has it.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn bitcoin_in_no_block_is_no_second_rail_of_a_usdt_payment(pool: PgPool) {
-    for request_state in ["proposed", "proposal_expired"] {
+    for request_state in ["proposed", "proposal_expired", "rejected"] {
         let f = fixture(pool.clone(), Setup::both()).await;
         let active = active_order(&f).await;
         let order_id = active.order.order_id.clone();
@@ -3903,7 +3903,8 @@ async fn report_bitcoin(
     (facts(&f.app.pool, order_id).await.state, payment, reason)
 }
 
-/// What a Bitcoin payment does to its order.
+/// What a Bitcoin payment does to its order: nothing before its first block,
+/// however late it is and whatever became of its request.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
     use ReportedFor::{CancelledByBuyer, Expired, Open};
@@ -3917,20 +3918,32 @@ async fn when_a_bitcoin_payment_counts_for_its_order(pool: PgPool) {
         (Open, "accepted", true, 0, false, waits),
         (Open, "accepted", true, 1, false, paid),
         (Open, "proposal_expired", true, 0, false, waits),
-        (Open, "rejected", true, 0, false, late),
-        (Open, "accepted", false, 0, false, late),
+        (Open, "rejected", true, 0, false, waits),
+        (Open, "rejected", true, 1, false, late),
+        (Open, "accepted", false, 0, false, waits),
+        (Open, "accepted", false, 1, false, late),
+        (Open, "proposal_expired", false, 0, false, waits),
+        (Open, "proposal_expired", false, 1, false, late),
+        (Open, "proposed", false, 0, false, waits),
+        (Open, "proposed", false, 1, false, late),
         (Expired, "accepted", true, 0, false, still_ended),
         (Expired, "accepted", true, 1, false, paid),
-        (Expired, "accepted", false, 0, false, paid),
-        (Expired, "rejected", false, 0, false, paid),
+        (Expired, "accepted", false, 0, false, still_ended),
+        (Expired, "accepted", false, 1, false, paid),
+        (Expired, "rejected", false, 0, false, still_ended),
+        (Expired, "rejected", false, 1, false, paid),
+        (Expired, "proposed", false, 0, false, still_ended),
+        (Expired, "proposed", false, 1, false, paid),
         (CancelledByBuyer, "canceled", true, 0, false, still_ended),
         (CancelledByBuyer, "canceled", true, 1, false, paid),
         // USDT beside it.
         (Open, "accepted", true, 0, true, paid),
         (Open, "accepted", true, 1, true, both_rails),
-        (Open, "rejected", true, 0, true, both_rails),
+        (Open, "rejected", true, 0, true, paid),
+        (Open, "rejected", true, 1, true, both_rails),
         (Expired, "accepted", false, 0, true, paid),
-        (Expired, "rejected", false, 0, true, both_rails_ended),
+        (Expired, "rejected", false, 0, true, paid),
+        (Expired, "rejected", false, 1, true, both_rails_ended),
         (CancelledByBuyer, "canceled", true, 0, true, paid),
     ] {
         let f = fixture(pool.clone(), Setup::both()).await;
@@ -3975,13 +3988,17 @@ async fn a_request_canceled_with_its_order_counts_like_an_accepted_one(pool: PgP
 
 /// An open order's request can be canceled without its buyer, for example when
 /// the seller changes the account payments go to. Money that still arrives on
-/// it waits for the seller.
+/// it waits for the seller, once a block has it.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn bitcoin_on_a_canceled_request_of_an_open_order_waits_for_the_seller(pool: PgPool) {
     for confirmation in [PaymentConfirmation::Automatic, PaymentConfirmation::Seller] {
         for confirmations in [0, 1] {
             let f = fixture_confirmed_by(pool.clone(), Setup::both(), confirmation).await;
-            let review = Some("late_settlement".into());
+            let (payment, review) = if confirmations == 0 {
+                ("awaiting_entitlement", None)
+            } else {
+                ("manual_review", Some("late_settlement".into()))
+            };
             assert_eq!(
                 report_bitcoin(
                     &f,
@@ -3992,7 +4009,7 @@ async fn bitcoin_on_a_canceled_request_of_an_open_order_waits_for_the_seller(poo
                     false
                 )
                 .await,
-                ("pending_payment".into(), "manual_review".into(), review),
+                ("pending_payment".into(), payment.into(), review),
                 "{confirmation:?}, {confirmations} confirmations"
             );
         }
@@ -5257,8 +5274,8 @@ async fn a_slow_report_on_an_order_cancelled_meanwhile_is_read_again(pool: PgPoo
         active.invoice,
         active.deadline,
         StatusSpec {
-            payment_state: "detected",
-            bitcoin: Some(bitcoin_leg(0, true)),
+            payment_state: "confirmed",
+            bitcoin: Some(bitcoin_leg(1, true)),
             usdt: None,
             paid_asset: Some("BTC"),
         },
@@ -5295,11 +5312,10 @@ async fn a_slow_report_on_an_order_cancelled_meanwhile_is_read_again(pool: PgPoo
 
     let order_id = &active.order.order_id;
     assert_eq!(payment_row(&pool, order_id).await.0, "expired");
+    assert_eq!(facts(&pool, order_id).await.state, "cancelled");
     poll_now(&f.app, at(2)).await;
-    assert_eq!(payment_row(&pool, order_id).await.0, "expired");
-    let stored = facts(&pool, order_id).await;
-    assert_eq!(stored.state, "cancelled");
-    assert_eq!(stored.paykit_request_state.as_deref(), Some("detected"));
+    assert_eq!(payment_row(&pool, order_id).await.0, "confirmed");
+    assert_eq!(facts(&pool, order_id).await.state, "paid");
 }
 
 /// The same late report after a refusal without a new choice.
@@ -6941,7 +6957,8 @@ async fn seller_confirmed_bitcoin_through_the_paykit_method_waits_and_records_it
 }
 
 /// While the seller decides, the order stays with them, also when the buyer's
-/// wallet replaces the payment after the deadline.
+/// wallet replaces the payment after the deadline. They read a payment that no
+/// block has as seen.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_late_replacement_leaves_the_order_with_its_seller(pool: PgPool) {
     let f = seller_fixture(pool.clone()).await;
@@ -6949,9 +6966,9 @@ async fn a_late_replacement_leaves_the_order_with_its_seller(pool: PgPool) {
     let order_id = active.order.order_id.clone();
     let mut replaced = bitcoin_leg(0, true);
     replaced["paid_on_time"] = json!(false);
-    for (poll, payment_state, bitcoin, shown) in [
-        (1, "detected", bitcoin_leg(0, true), "detected"),
-        (2, "expired", replaced, "confirmed"),
+    for (poll, payment_state, bitcoin) in [
+        (1, "detected", bitcoin_leg(0, true)),
+        (2, "expired", replaced),
     ] {
         f.paykit.set_marketplace_status(
             active.invoice,
@@ -6976,7 +6993,7 @@ async fn a_late_replacement_leaves_the_order_with_its_seller(pool: PgPool) {
         .unwrap();
         assert_eq!(
             (request_state.as_str(), observed.as_str()),
-            ("awaiting_seller_confirmation", shown),
+            ("awaiting_seller_confirmation", "detected"),
             "poll {poll}"
         );
     }

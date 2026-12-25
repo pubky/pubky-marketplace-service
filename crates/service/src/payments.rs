@@ -414,7 +414,9 @@ pub enum PaykitStatusOutcome {
     Refused {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
-    /// Seen, but not money to settle, close or review the order on yet.
+    /// Seen, but not money to settle, close or review the order on yet. A
+    /// Bitcoin payment of the right amount that is in no block yet never reads
+    /// as more than this.
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -424,7 +426,7 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money observed before request acceptance reaches status.
+    /// Matching money in a block before request acceptance reaches status.
     /// This is not payment authority; worker polls until existing deadline.
     AcceptancePending {
         facts: PaykitStatusFacts,
@@ -2283,10 +2285,6 @@ impl PaykitClient {
                     }
                     other => other,
                 };
-                // paykit-server accepts an unanswered request itself, but only
-                // once its payment on time is in a block.
-                let waits_for_block =
-                    unanswered && bitcoin.paid_on_time && bitcoin.confirmations == 0;
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
                     late_settlement: !bitcoin.paid_on_time
@@ -2302,7 +2300,9 @@ impl PaykitClient {
                     amount_matched: Some(bitcoin.amount_matched),
                     unanswered,
                 };
-                if bitcoin.amount_matched && waits_for_block {
+                if bitcoin.amount_matched && bitcoin.confirmations == 0 {
+                    // It counts from its first block, however late it is and
+                    // whatever became of its request.
                     PaykitStatusOutcome::Detected { facts }
                 } else if bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }

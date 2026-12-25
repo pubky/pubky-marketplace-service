@@ -468,23 +468,26 @@ async fn marketplace_status_routes_late_or_terminal_matching_money_as_late_evide
     }
 }
 
-/// What a payment without a confirmation reads as. A request that was canceled
-/// with its order reads as an accepted one.
+/// A payment of the right amount in no block yet is only seen, however late it
+/// is and whatever became of its request. A request that was canceled with its
+/// order reads as an accepted one.
 #[tokio::test]
-async fn marketplace_status_reads_an_unconfirmed_payment_by_its_request_and_its_time() {
+async fn marketplace_status_never_takes_a_payment_in_no_block_for_money() {
     let deadline = Some("1970-01-02T00:00:00Z".parse().unwrap());
-    for (request_state, order_cancelled, paid_on_time, only_seen) in [
-        (Some("accepted"), false, true, true),
-        (Some("proposed"), false, true, true),
-        (Some("proposal_expired"), false, true, true),
-        (None, false, true, true),
-        (Some("rejected"), false, true, false),
-        (Some("canceled"), false, true, false),
-        (Some("canceled"), true, true, true),
-        (Some("accepted"), false, false, false),
-        (Some("proof_submitted"), false, false, false),
-        (Some("proposal_expired"), false, false, false),
-        (Some("canceled"), true, false, false),
+    for (request_state, order_cancelled, paid_on_time, late_settlement) in [
+        (Some("accepted"), false, true, false),
+        (Some("proposed"), false, true, false),
+        (Some("proposal_expired"), false, true, false),
+        (None, false, true, false),
+        (Some("rejected"), false, true, true),
+        (Some("canceled"), false, true, true),
+        (Some("canceled"), true, true, false),
+        (Some("accepted"), false, false, true),
+        (Some("proof_submitted"), false, false, true),
+        (Some("proposed"), false, false, true),
+        (Some("proposal_expired"), false, false, true),
+        (Some("rejected"), false, false, true),
+        (Some("canceled"), true, false, true),
     ] {
         let mut report = producer_status_fixture();
         report["request_state"] = json!(request_state);
@@ -497,16 +500,11 @@ async fn marketplace_status_reads_an_unconfirmed_payment_by_its_request_and_its_
             .marketplace_payment_status(SELLER, STATUS_INVOICE, deadline, order_cancelled)
             .await
             .0;
-        let as_expected = match &outcome {
-            PaykitStatusOutcome::Detected { facts } => only_seen && !facts.late_settlement,
-            PaykitStatusOutcome::Confirmed {
-                amount_matched: true,
-                facts,
-            } => !only_seen && facts.late_settlement,
-            _ => false,
-        };
         assert!(
-            as_expected,
+            matches!(
+                &outcome,
+                PaykitStatusOutcome::Detected { facts } if facts.late_settlement == late_settlement
+            ),
             "{request_state:?}, order cancelled {order_cancelled}, on time {paid_on_time}: \
              {outcome:?}"
         );
@@ -2278,41 +2276,103 @@ async fn a_payment_from_another_wallet_reaches_the_seller_with_its_late_block(po
     assert_eq!(order.facts(&pool).await, unpaid_and_held());
 }
 
-/// A payment that the buyer's wallet replaced after the deadline is late. While
-/// the first one's longer hold lasts it waits for the seller.
+/// A payment replaced after the deadline is late, but in no block yet it is
+/// only seen: the item is held no longer than before, nothing is paid and
+/// nothing goes to review. Its block pays the order while the item is unsold.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_late_replacement_during_the_longer_hold_waits_for_the_seller(pool: PgPool) {
+async fn a_late_replacement_ends_the_longer_hold_and_pays_only_with_its_block(pool: PgPool) {
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
     let order = ActiveUpstreamOrder::new(&app, &paykit).await;
     paykit.set_marketplace_status(order.invoice_id, order.seen());
     poll_now(&app, order.deadline - chrono::Duration::seconds(1)).await;
     assert_eq!(order.hold(&pool).await, Some(order.seen_hold()));
 
-    for confirmations in [0, 1] {
-        paykit.set_marketplace_status(order.invoice_id, order.late(confirmations));
-        let later = order.bind_hold + chrono::Duration::hours(2 + i64::from(confirmations));
-        poll_now(&app, later).await;
+    paykit.set_marketplace_status(order.invoice_id, order.late(0));
+    let later = order.bind_hold + chrono::Duration::hours(2);
+    assert_eq!(poll_now(&app, later).await, 0);
+    assert_eq!(order.facts(&pool).await, unpaid_and_held());
+    assert_eq!(order.hold(&pool).await, Some(order.bind_hold));
+    assert_eq!(
+        expire_due_payment_windows(&app.state, later).await.unwrap(),
+        1
+    );
+    let released = ("cancelled".into(), "expired".into(), (16, 0, 0));
+    assert_eq!(order.facts(&pool).await, released);
+
+    let later = later + chrono::Duration::hours(1);
+    assert_eq!(poll_now(&app, later).await, 0);
+    assert_eq!(order.facts(&pool).await, released);
+
+    paykit.set_marketplace_status(order.invoice_id, order.late(1));
+    assert_eq!(
+        poll_now(&app, later + chrono::Duration::hours(1)).await,
+        1,
+        "the payment is still followed"
+    );
+    assert_eq!(
+        order.facts(&pool).await,
+        ("paid".into(), "confirmed".into(), (15, 0, 1))
+    );
+}
+
+/// A payment in no block yet that is late, or on time for a request the buyer
+/// declined, keeps the item for no longer than the order had it anyway. Its
+/// block still pays the order while the item is unsold.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_late_or_declined_payment_in_no_block_reserves_nothing(pool: PgPool) {
+    let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
+    for declined in [false, true] {
+        let order = ActiveUpstreamOrder::new(&app, &paykit).await;
+        let report = |confirmations| {
+            if !declined {
+                return order.late(confirmations);
+            }
+            let state = ["detected", "confirmed"][usize::from(confirmations > 0)];
+            let mut report = order.report(state, confirmations, true);
+            report["request_state"] = json!("rejected");
+            report
+        };
+        paykit.set_marketplace_status(order.invoice_id, report(0));
+        let seen = order.deadline + chrono::Duration::seconds(1);
+        assert_eq!(poll_now(&app, seen).await, 0, "declined: {declined}");
+        assert_eq!(order.facts(&pool).await, unpaid_and_held());
+        assert_eq!(order.hold(&pool).await, Some(order.bind_hold));
         assert_eq!(
-            expire_due_payment_windows(&app.state, later).await.unwrap(),
-            0
+            expire_due_payment_windows(&app.state, order.bind_hold)
+                .await
+                .unwrap(),
+            1,
+            "declined: {declined}"
         );
+
+        paykit.set_marketplace_status(order.invoice_id, report(1));
+        let block = order.bind_hold + chrono::Duration::hours(1);
+        assert_eq!(poll_now(&app, block).await, 1, "declined: {declined}");
         assert_eq!(
             order.facts(&pool).await,
-            ("pending_payment".into(), "manual_review".into(), (15, 1, 0)),
-            "{confirmations} confirmations"
+            ("paid".into(), "confirmed".into(), (15, 0, 1)),
+            "declined: {declined}"
         );
     }
 }
 
-/// Late money pays an expired order while its item is unsold, and is the
-/// seller's to refund once it is sold.
+/// An order that expired unpaid is not paid by a payment that no block has
+/// included. It is followed past the 24 hours an unpaid order is polled for.
+/// Its block pays the order while the item is unsold, and otherwise the money
+/// is the seller's to refund.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_late_payment_for_an_expired_order_pays_it_only_while_the_item_is_unsold(pool: PgPool) {
+async fn a_late_payment_for_an_expired_order_counts_only_with_its_block(pool: PgPool) {
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
-    for (sold_out, expected, review_reason) in [
-        (false, ("paid".into(), "confirmed".into(), (15, 0, 1)), None),
+    for (sold_out, units, expected, review_reason) in [
+        (
+            false,
+            (16, 0, 0),
+            ("paid".into(), "confirmed".into(), (15, 0, 1)),
+            None,
+        ),
         (
             true,
+            (0, 0, 16),
             ("cancelled".into(), "manual_review".into(), (0, 0, 16)),
             Some("refund_required"),
         ),
@@ -2324,10 +2384,6 @@ async fn a_late_payment_for_an_expired_order_pays_it_only_while_the_item_is_unso
                 .unwrap(),
             1
         );
-        assert_eq!(
-            order.facts(&pool).await,
-            ("cancelled".into(), "expired".into(), (16, 0, 0))
-        );
         if sold_out {
             sqlx::query(
                 "UPDATE listings SET state = 'sold', available_quantity = 0, sold_quantity = 16 \
@@ -2338,10 +2394,19 @@ async fn a_late_payment_for_an_expired_order_pays_it_only_while_the_item_is_unso
             .await
             .unwrap();
         }
+        let ended = ("cancelled".into(), "expired".into(), units);
+        assert_eq!(order.facts(&pool).await, ended);
 
         paykit.set_marketplace_status(order.invoice_id, order.late(0));
-        let later = order.deadline + chrono::Duration::hours(1);
-        assert_eq!(poll_now(&app, later).await, 1, "sold out: {sold_out}");
+        let first_seen = order.deadline + chrono::Duration::hours(1);
+        for at in [first_seen, first_seen + chrono::Duration::hours(36)] {
+            assert_eq!(poll_now(&app, at).await, 0, "sold out: {sold_out}");
+            assert_eq!(order.facts(&pool).await, ended, "sold out: {sold_out}");
+        }
+
+        paykit.set_marketplace_status(order.invoice_id, order.late(1));
+        let block = first_seen + chrono::Duration::hours(37);
+        assert_eq!(poll_now(&app, block).await, 1, "sold out: {sold_out}");
         assert_eq!(order.facts(&pool).await, expected, "sold out: {sold_out}");
         let reason: Option<String> =
             sqlx::query_scalar("SELECT review_reason FROM payments WHERE order_id = $1")
@@ -2415,21 +2480,27 @@ async fn released_request_states(
     .unwrap()
 }
 
-/// A payment on time on a released request waits for its block as well: the
-/// attempt stays watched. A late one is late money.
+/// A payment on a released request waits for its block as well, whatever its
+/// request's state and however late it is: the attempt stays watched, and only
+/// the block pays the order.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: PgPool) {
+async fn a_payment_on_a_released_request_waits_for_its_block(pool: PgPool) {
     let (app, paykit) = test_app_with_upstream_paykit(pool.clone()).await;
     let (order_id, invoice_id, deadline) = released_request(&app, &paykit).await;
     let states = || released_request_states(&pool, order_id, invoice_id);
 
-    let open_request = |request_state| {
+    let on_time = |request_state| {
         let mut report = bitcoin_payment_report(invoice_id, deadline, "detected", 0, true);
         report["request_state"] = json!(request_state);
         report
     };
     let mut at = deadline;
-    for report in [open_request("proposed"), open_request("proposal_expired")] {
+    for report in [
+        on_time("proposed"),
+        on_time("proposal_expired"),
+        on_time("rejected"),
+        late_payment_report(invoice_id, deadline, 0),
+    ] {
         at += chrono::Duration::hours(2);
         paykit.set_marketplace_status(invoice_id, report.clone());
         poll_now(&app, at).await;
@@ -2442,7 +2513,7 @@ async fn only_a_payment_on_time_on_a_released_request_waits_for_its_block(pool: 
         );
     }
 
-    paykit.set_marketplace_status(invoice_id, late_payment_report(invoice_id, deadline, 0));
+    paykit.set_marketplace_status(invoice_id, late_payment_report(invoice_id, deadline, 1));
     poll_now(&app, at + chrono::Duration::hours(2)).await;
     let (attempt, _, order, payment) = states().await;
     assert_eq!(attempt, "late_money");
@@ -2492,18 +2563,15 @@ async fn an_auction_winners_reservation_ends_once_its_seen_payment_is_gone(pool:
     auction_payment_seen_in_time(pool, gone, ("cancelled", "expired", "expired")).await;
 }
 
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_auction_winners_reservation_ends_with_a_late_replacement_in_no_block(pool: PgPool) {
+    let replaced = |invoice, deadline| late_payment_report(invoice, deadline, 0);
+    auction_payment_seen_in_time(pool, replaced, ("cancelled", "expired", "expired")).await;
+}
+
 /// Late money that finds the winner's reservation still active waits for the
 /// seller, as it does for an order that holds stock. It doesn't cost the
 /// winner the item.
-#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_late_replacement_during_an_auction_winners_longer_hold_waits_for_the_seller(
-    pool: PgPool,
-) {
-    let replaced = |invoice, deadline| late_payment_report(invoice, deadline, 0);
-    let held = ("pending_payment", "manual_review", "active");
-    auction_payment_seen_in_time(pool, replaced, held).await;
-}
-
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_late_block_during_an_auction_winners_longer_hold_waits_for_the_seller(pool: PgPool) {
     let late_block = |invoice, deadline| late_payment_report(invoice, deadline, 1);

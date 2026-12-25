@@ -3673,13 +3673,14 @@ const SEEN_PAYMENT_HOLD_SECONDS: i64 = 24 * 3600;
 /// ([`lock_polled_request`]). `seen` is an on-time payment of the right amount
 /// that Paykit still sees: the buyer has done their part and only a block is
 /// missing, so the hold lasts until [`SEEN_PAYMENT_HOLD_SECONDS`] after the
-/// request's deadline. Without one (the payment is gone or of another
-/// amount) the hold is the bind hold again, and the next sweep ends one that
-/// has already passed. Both are fixed times, so a repeated report moves
-/// nothing, and an unreachable Paykit changes nothing. An auction winner's
-/// reservation follows the order's hold. An order that waits for its seller's
-/// confirmation is no longer `detected` and has its own window. A payment that
-/// is no longer open, or an order that doesn't hold its item, moves nothing.
+/// request's deadline. Without one (the payment is gone, late, for a request
+/// that was declined, or of another amount) the hold is the bind hold again,
+/// and the next sweep ends one that has already passed. Both are fixed times,
+/// so a repeated report moves nothing, and an unreachable Paykit changes
+/// nothing. An auction winner's reservation follows the order's hold. An order
+/// that waits for its seller's confirmation is no longer `detected` and has its
+/// own window. A payment that is no longer open, or an order that doesn't hold
+/// its item, moves nothing.
 async fn hold_detected_item(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
