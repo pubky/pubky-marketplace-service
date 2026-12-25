@@ -237,12 +237,17 @@ pub async fn verify_due_released_attempts(
 /// [`DETECTION_WINDOW_DAYS`] to `needs_review`, by elapsed time alone: it
 /// neither polls paykit nor waits for a due check, so an unavailable status
 /// endpoint cannot hold an unconfirmed detection open. The frozen
-/// observation stays for the operator.
+/// observation stays for the operator. A detection that the order itself follows
+/// after it came back to the request, or that has paid it, is not theirs. On the
+/// fork API it still is: the cutover waits until no attempt is `watching`.
 async fn escalate_stale_detections(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<u64> {
     let escalated: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+        "UPDATE paykit_superseded_attempts h SET state = 'needs_review', \
          review_reason = 'detected_unconfirmed', closed_at = $1 \
          WHERE state = 'watching' AND detected_at <= $2 \
+         AND NOT (h.paykit_api = 'upstream' AND EXISTS (\
+             SELECT 1 FROM orders o WHERE o.id = h.order_id \
+             AND o.paykit_invoice_id = h.invoice_id AND o.paykit_request_state <> 'pending')) \
          RETURNING order_id, invoice_id",
     )
     .bind(now)
@@ -313,7 +318,12 @@ async fn apply_attempt_status(
     let outcome = match outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
             if usdt.included() {
-                let held = hold_released_usdt_for_review(state, attempt, &usdt, now).await?;
+                let bitcoin = match bitcoin.as_ref() {
+                    PaykitStatusOutcome::Detected { facts } => Some(&facts.observation),
+                    bitcoin => crate::workers::bitcoin_money(bitcoin),
+                };
+                let held =
+                    hold_released_usdt_for_review(state, attempt, &usdt, bitcoin, now).await?;
                 if let Some(held) = held {
                     return Ok(held);
                 }
@@ -417,6 +427,12 @@ async fn apply_attempt_status(
     }
 }
 
+/// Whether the order poller tracks this request, for a released one again: then
+/// a payment on it is the order's.
+fn is_on_request(order: &OrderRow, invoice_id: Uuid) -> bool {
+    order.paykit_invoice_id == Some(invoice_id) && order.paykit_request_state.is_some()
+}
+
 /// USDT money on a released attempt, held for an operator with the attempt
 /// and order untouched. Nothing is held once the order poller tracks the
 /// invoice again, as in [`route_released_settlement`]: the transfer is the
@@ -426,6 +442,7 @@ async fn hold_released_usdt_for_review(
     state: &AppState,
     attempt: &WatchedAttempt,
     usdt: &crate::payments::PaykitUsdtObservation,
+    bitcoin: Option<&PaykitObservation>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<bool>> {
     let mut tx = state.pool.begin().await?;
@@ -433,7 +450,7 @@ async fn hold_released_usdt_for_review(
     let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
         anyhow::bail!("released paykit attempt names a missing order");
     };
-    if order.paykit_invoice_id == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
+    if is_on_request(&order, attempt.invoice_id) {
         tx.rollback().await?;
         return Ok(Some(false));
     }
@@ -448,12 +465,15 @@ async fn hold_released_usdt_for_review(
         tx.rollback().await?;
         return Ok(None);
     }
-    let details = serde_json::json!({
+    let mut details = serde_json::json!({
         "status": "usdt_on_released_attempt",
         "observed_at": now,
         "observation": usdt.as_observation(),
         "finalized": usdt.finalized,
     });
+    if let Some(bitcoin) = bitcoin {
+        details["bitcoin"] = serde_json::to_value(bitcoin)?;
+    }
     let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'other_rail', observation = $3, closed_at = $4 \
@@ -554,6 +574,9 @@ impl ReleasedPins {
     }
 }
 
+/// A status of a released attempt that says nothing about its money, held for an
+/// operator with the attempt and order untouched. Nothing is held once the order
+/// poller tracks the invoice again, as in [`route_released_settlement`].
 async fn route_released_lifecycle_review(
     state: &AppState,
     attempt: &WatchedAttempt,
@@ -575,6 +598,15 @@ async fn route_released_lifecycle_review(
     if let Some(observation) = observation {
         details["observation"] = serde_json::to_value(observation)?;
     }
+    let mut tx = state.pool.begin().await?;
+    crate::workers::lock_order_payment(&mut tx, attempt.order_id).await?;
+    let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
+        anyhow::bail!("released paykit attempt names a missing order");
+    };
+    if is_on_request(&order, attempt.invoice_id) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'upstream_inconsistent', observation = $3, closed_at = $4 \
@@ -584,8 +616,9 @@ async fn route_released_lifecycle_review(
     .bind(attempt.invoice_id)
     .bind(&details)
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if updated.rows_affected() == 1 {
         tracing::error!(
             order_id = %attempt.order_id,
@@ -648,8 +681,7 @@ async fn route_released_settlement(
     let now = state.clock.now().max(now);
     let identity = pins.identity()?;
     let current_invoice = order.paykit_invoice_id;
-    if current_invoice == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
-        // The order poller tracks this invoice again.
+    if is_on_request(&order, attempt.invoice_id) {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -1003,6 +1035,10 @@ pub struct NeedsReview {
     pub invoice_id: Uuid,
     pub seller_pubky: String,
     pub buyer_pubky: String,
+    pub order_state: String,
+    /// Whether the order is on this request, so that a payment on it is the
+    /// order's unless it was held as another one.
+    pub order_on_request: bool,
     pub review_reason: String,
     /// The satoshi total the attempt asked for; NULL when it offered no
     /// Bitcoin (a USDT-only request).
@@ -1011,11 +1047,25 @@ pub struct NeedsReview {
     pub closed_at: DateTime<Utc>,
 }
 
+impl NeedsReview {
+    /// Whether the order is paid and nothing says that this entry is about
+    /// another payment than the one that paid it.
+    pub fn may_have_paid_the_order(&self) -> bool {
+        matches!(
+            self.review_reason.as_str(),
+            "detected_unconfirmed" | "upstream_inconsistent"
+        ) && !matches!(self.order_state.as_str(), "pending_payment" | "cancelled")
+    }
+}
+
 /// Every released attempt waiting for an operator, oldest first.
 pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, h.review_reason, \
-         h.total_sats, h.observation, h.closed_at \
+        "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, \
+         o.state AS order_state, \
+         (o.paykit_invoice_id IS NOT DISTINCT FROM h.invoice_id \
+             AND o.paykit_request_state IS NOT NULL) AS order_on_request, \
+         h.review_reason, h.total_sats, h.observation, h.closed_at \
          FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
          WHERE h.state = 'needs_review' ORDER BY h.closed_at, h.order_id, h.invoice_id",
     )
@@ -1027,7 +1077,9 @@ pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewOutcome {
     /// The buyer's money was returned; the note is the external refund
-    /// reference. Allowed for every review reason.
+    /// reference. Allowed for every review reason, but not for an
+    /// `upstream_inconsistent` entry whose order has come back to the request:
+    /// the money is the order's then, and so is its refund.
     Refunded,
     /// No refund is due; the note is the reason. Allowed for
     /// `detected_unconfirmed` and `upstream_inconsistent` only: a detection
@@ -1078,6 +1130,10 @@ pub async fn resolve_needs_review(
         anyhow::bail!("the operator must be 1 to 128 characters");
     }
     let mut tx = pool.begin().await?;
+    // An order that comes back to the request holds the same locks, so it either
+    // sees this refund or is seen here.
+    crate::workers::lock_order_payment(&mut tx, order_id).await?;
+    let order = fetch_order_for_update(&mut tx, order_id).await?;
     let reason: Option<String> = sqlx::query_scalar(
         "SELECT review_reason FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
@@ -1100,6 +1156,17 @@ pub async fn resolve_needs_review(
         anyhow::bail!(
             "{reason} is confirmed money the order did not take: it closes only as refunded \
              with the refund reference"
+        );
+    }
+    if outcome == ReviewOutcome::Refunded
+        && reason == "upstream_inconsistent"
+        && order.is_some_and(|order| is_on_request(&order, invoice_id))
+    {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "the order has come back to this request, so a payment on it is the order's: \
+             dismiss the entry. If money was returned already, tell the seller before they \
+             ship: they can record the refund once the order is cancelled"
         );
     }
     let resolved = sqlx::query(

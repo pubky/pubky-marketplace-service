@@ -1370,7 +1370,10 @@ working unchanged (Bitcoin only, its projection unchanged).
   waits for its seller or its refund, is held for an operator as
   `needs_review` (`payment_settled`) like money on a released attempt, once
   per order. USDT on a released attempt is held for an operator
-  (`other_rail`) and never restored automatically.
+  (`other_rail`) and never restored automatically. If Paykit saw USDT while the
+  order waited for its seller on Bitcoin, the poller looks for it until 14 days
+  after the deadline, so an operator gets it also when the seller confirms late,
+  or never and the review is closed as `abandoned`.
 - **Refund refusals** (`bitcoin/resolve` with `refunded`, 409, closed
   `error.reason`): `refund_rail_unknown` (both rails were paid and
   paykit-server named no first one, so no rail was recorded and a refund has

@@ -27,9 +27,9 @@ A released invoice can still receive money, for example when an activation commi
   - on the rail that did not pay it;
   - another USDT transfer than the one its seller still decides about or has closed as `abandoned`;
   - once the USDT transfer in review counts for another order, every payment that comes after the seller has closed that review as `abandoned`, or after an operator got another payment of the request.
-- `other_rail`: money confirmed on a released Bitcoin attempt while another rail owns the payment: the order is bound to PayPal (or, for an order that predates the Stripe removal, Stripe), or the payment is managed by Locks (or any adapter other than `paykit` or `sandbox`). The order and payment are left untouched.
-- `detected_unconfirmed`: money was detected on the released attempt but did not confirm within 7 days. A row can also be written for a live USDT order, at the 7-day finality bound: `observation.status` is `usdt_finality_pending` (the transfer was included but never finalized) or `usdt_finality_reverted` (it was reorganised away and never came back). The order is paid, polling of it has stopped and fulfilment stays blocked (`payment_not_final`). Expected close: check the transfer on Arbitrum. If it is final on chain, the money is real: dismiss the row with that finding (`resolve ... dismissed '<finding>'`; `dismissed` is allowed for this reason, no refund is due) and the order ships under the seller's own process. If it is gone, the buyer was not paid: refund nothing, and handle the paid order as the seller sees fit. If money must be returned, resolve as `refunded` with the Arbitrum transaction hash.
-- `upstream_inconsistent`: upstream reported a recovery-required or invalid lifecycle instead of a Bitcoin observation. No settlement is inferred; the order and payment are left untouched.
+- `other_rail`: money confirmed on a released Bitcoin attempt while another rail owns the payment: the order is bound to PayPal (or, for an order that predates the Stripe removal, Stripe), or the payment is managed by Locks (or any adapter other than `paykit` or `sandbox`). The order and payment are left untouched. USDT on a released attempt is held under this reason whatever the order's rail; if the same report shows Bitcoin on the request, `observation.bitcoin` names it, and both go back. With 0 `confirmations`, check first that a block has taken it.
+- `detected_unconfirmed`: money was detected on the released attempt but did not confirm within 7 days. Nothing is held if the order has come back to the request and follows the payment itself. A row can also be written for a live USDT order, at the 7-day finality bound: `observation.status` is `usdt_finality_pending` (the transfer was included but never finalized) or `usdt_finality_reverted` (it was reorganised away and never came back). The order is paid, polling of it has stopped and fulfilment stays blocked (`payment_not_final`). Expected close: check the transfer on Arbitrum. If it is final on chain, the money is real: dismiss the row with that finding (`resolve ... dismissed '<finding>'`; `dismissed` is allowed for this reason, no refund is due) and the order ships under the seller's own process. If it is gone, the buyer was not paid: refund nothing, and handle the paid order as the seller sees fit. If money must be returned, resolve as `refunded` with the Arbitrum transaction hash.
+- `upstream_inconsistent`: upstream reported a recovery-required or invalid lifecycle instead of a Bitcoin observation. No settlement is inferred; the order and payment are left untouched. Nothing is held if the order has come back to the request by then. Bitcoin confirmed on an attempt that offered only USDT is held here too, with the payment in `observation`: the order can't take it, doesn't come back to that request, and the payment goes back.
 
 A request has one row. A payment that comes after another one was held there, resolved or not, takes its place and moves the row to `needs_review` again. `observation.held_before` then has the earlier payment, with its `review_reason` and its resolution, if any.
 
@@ -58,12 +58,15 @@ A released attempt is first checked on the next Paykit poll pass. After each che
 
 ```bash
 # Everything waiting for review, one JSON object per line: order, invoice,
-# seller, buyer, reason, invoice total (`null` when the attempt offered no Bitcoin), frozen observation (txid,
-# confirmations, and observed sats, or for USDT observed units and the payment address if
-# Paykit named one), and when it was held.
+# seller, buyer, the order's state, whether the order is on this request
+# (`order_on_request`), reason, invoice total (`null` when the attempt offered no
+# Bitcoin), frozen observation (txid, confirmations, and observed sats, or for USDT
+# observed units and the payment address if Paykit named one), and when it was held.
 cargo run -p marketplace-service --bin paykit-attempts-admin -- list
 
 # The buyer's extra payment was returned: record the external refund reference.
+# Refused for upstream_inconsistent if the order is on this request again. Warns
+# if the order is paid and the entry may be about the payment that paid it.
 PAYKIT_ADMIN_OPERATOR=<operator> cargo run -p marketplace-service --bin paykit-attempts-admin -- \
   resolve <order_id> <invoice_id> refunded '<refund reference>'
 
@@ -79,6 +82,6 @@ For each entry:
 1. Read the persisted evidence. Money reasons carry a frozen observation (`txid`, `observed_sats`) to confirm on-chain against the invoice total; `upstream_inconsistent` carries the exact lifecycle reason instead.
 2. `payment_settled` and `other_rail`: the seller holds funds the order cannot take. Ask the seller to return them to the buyer, then record the refund reference.
 3. `detected_unconfirmed`: if the transaction was dropped or replaced, dismiss with the reason. If it has since confirmed, the buyer's money is real: have the seller refund it and resolve as `refunded` with the reference.
-4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`.
+4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request (`order_on_request`) and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`. If you returned money before the order came back, tell the seller before they ship, and dismiss the entry: the seller can record that refund once the order is cancelled.
 
 A resolution is recorded once for what the entry holds; return a payment under `held_before` too, unless it has a resolution there. Resolving an entry that is not waiting for review fails, and the row is left unchanged. `dismissed` is refused for `payment_settled` and `other_rail`, which close only as `refunded`; the database enforces the same rule.

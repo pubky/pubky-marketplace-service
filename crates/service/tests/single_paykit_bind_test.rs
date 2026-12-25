@@ -1939,6 +1939,139 @@ async fn with_operator(pool: &PgPool, order_id: &str) -> Vec<String> {
     payments
 }
 
+/// A seller can confirm Bitcoin more than a day after the deadline. An operator
+/// still gets the USDT that Paykit saw beside it while the seller decided: seen
+/// before its block, first seen in a block, or missing from a later report.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_seen_while_the_seller_decides_about_bitcoin_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let mut missed = vec![];
+    for case in [[Some(0), Some(1)], [None, Some(1)], [Some(1), None]] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let report = |usdt_confirmations: Option<u32>| {
+            let usdt = usdt_confirmations.map(|count| {
+                let mut transfer = usdt_leg(count, true, true, false);
+                transfer["tx_hash"] = json!(transfer_for(&active));
+                transfer
+            });
+            bitcoin_beside(&active, usdt, "BTC")
+        };
+        let entered = active.deadline + Duration::minutes(1);
+        let polls = [None, case[0], case[1]].into_iter().zip([0, 8, 16]);
+        for (usdt, hours) in polls {
+            f.paykit
+                .set_marketplace_status(active.invoice, report(usdt));
+            poll_now(&f.app, entered + Duration::hours(hours)).await;
+        }
+        assert_eq!(held_attempts(&pool, order_id).await, [], "{case:?}");
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{case:?}: {body}");
+        assert_paid_with_bitcoin(&f, &active, &format!("{case:?}")).await;
+
+        f.paykit
+            .set_marketplace_status(active.invoice, report(Some(2)));
+        poll_now(&f.app, entered + Duration::hours(24)).await;
+        if with_operator(&pool, order_id).await != [transfer_for(&active)] {
+            missed.push(case);
+        }
+    }
+    assert_eq!(missed, [[None; 2]; 0], "USDT that no operator gets");
+}
+
+/// An order that has waited for its seller on Bitcoin since just after its
+/// deadline. Paykit now sees USDT beside it. Returns when it began to wait.
+async fn usdt_beside_bitcoin_that_waits(f: &Fixture) -> (Active, DateTime<Utc>) {
+    let active = active_order(f).await;
+    let since = active.deadline + Duration::minutes(1);
+    let alone = bitcoin_beside(&active, None, "BTC");
+    f.paykit.set_marketplace_status(active.invoice, alone);
+    poll_now(&f.app, since).await;
+    let mut transfer = usdt_leg(1, true, true, false);
+    transfer["tx_hash"] = json!(transfer_for(&active));
+    let both = bitcoin_beside(&active, Some(transfer), "BTC");
+    f.paykit.set_marketplace_status(active.invoice, both);
+    (active, since)
+}
+
+/// The report that shows the USDT is still on its way when the seller confirms
+/// the Bitcoin, and polls for a second payment end soon after. An operator gets
+/// the USDT all the same.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_seen_just_as_the_seller_confirms_bitcoin_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    poll_slowly(&f, active.invoice, since + Duration::hours(16), async {
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    })
+    .await;
+    assert_paid_with_bitcoin(&f, &active, "confirmed").await;
+
+    poll_now(&f.app, since + Duration::hours(24)).await;
+    assert_eq!(
+        with_operator(&pool, order_id).await,
+        [transfer_for(&active)]
+    );
+}
+
+/// The seller doesn't answer for the Bitcoin until `over`, and then closes its
+/// review without a refund.
+async fn give_bitcoin_up(f: &Fixture, order_id: &str, over: DateTime<Utc>) {
+    let routed = marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+        &f.app.state,
+        over,
+    )
+    .await
+    .expect("window reaper runs");
+    assert_eq!(routed, 1);
+    resolve_review(f, order_id, "abandoned").await;
+    assert_eq!(facts(&f.app.pool, order_id).await.state, "cancelled");
+}
+
+/// The report that shows the USDT is still on its way when the seller gives the
+/// Bitcoin up, which cancels the order. An operator gets the USDT all the same.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_seen_just_as_the_seller_gives_bitcoin_up_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    let over = since + Duration::hours(25);
+    poll_slowly(&f, active.invoice, since + Duration::hours(16), async {
+        give_bitcoin_up(&f, order_id, over).await;
+    })
+    .await;
+
+    poll_now(&f.app, over + Duration::hours(1)).await;
+    assert_eq!(
+        with_operator(&pool, order_id).await,
+        [transfer_for(&active)]
+    );
+    assert_eq!(facts(&pool, order_id).await.state, "cancelled");
+}
+
+/// The seller has given the Bitcoin up after its USDT was reported. An operator
+/// gets that USDT.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_beside_bitcoin_that_the_seller_gave_up_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let (active, since) = usdt_beside_bitcoin_that_waits(&f).await;
+    let order_id = &active.order.order_id;
+    poll_now(&f.app, since + Duration::hours(16)).await;
+    let over = since + Duration::hours(25);
+    give_bitcoin_up(&f, order_id, over).await;
+
+    for hours in [1, 2] {
+        poll_now(&f.app, over + Duration::hours(hours)).await;
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [transfer_for(&active)]
+        );
+        assert_eq!(facts(&pool, order_id).await.state, "cancelled");
+    }
+}
+
 /// A transfer that Paykit says has paid for something else.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_used_elsewhere_pays_nothing(pool: PgPool) {
@@ -4744,6 +4877,34 @@ async fn transfer_with_an_operator(f: &Fixture, leg: Value, poll: i64) -> Active
     active
 }
 
+/// Bitcoin and USDT both come on a request that its order has left. The
+/// operator's entry names both, also if the Bitcoin has no block yet.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_sees_both_payments_on_a_request_its_order_has_left(pool: PgPool) {
+    for confirmations in [3, 0] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let (released, active) = active_order_after_a_released_request(&f).await;
+        let order_id = &active.order.order_id;
+        let spec = StatusSpec {
+            payment_state: "confirmed",
+            bitcoin: Some(bitcoin_leg(confirmations, true)),
+            usdt: Some(usdt_leg(1, true, true, false)),
+            paid_asset: Some(["USDT", "BTC"][usize::from(confirmations > 0)]),
+        };
+        let both = status_body(released, active.deadline, spec);
+        f.paykit.set_marketplace_status(released, both);
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("needs_review".into(), Some("other_rail".into()))]
+        );
+        let entry = &released_requests(&pool, order_id).await[0]["observation"];
+        assert_eq!(entry["observation"]["txid"], json!(TX_HASH));
+        assert_eq!(entry["bitcoin"]["txid"], json!(BTC_TXID));
+        assert_eq!(entry["bitcoin"]["confirmations"], json!(confirmations));
+    }
+}
+
 /// All that is kept of the order's released requests.
 async fn released_requests(pool: &PgPool, order_id: &str) -> Vec<Value> {
     sqlx::query_scalar(
@@ -5079,38 +5240,251 @@ async fn money_given_back_after_an_unclear_answer_pays_no_order_that_was_cancell
 /// operator, and the transfer pays the order first. Nobody gives it back.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_transfer_that_paid_its_order_meanwhile_is_not_held(pool: PgPool) {
-    let f = fixture(pool.clone(), Setup::both()).await;
-    let active = cancelled_with_a_live_request(&f).await;
-    let order_id = &active.order.order_id;
+    a_late_report_holds_nothing(pool, false).await;
+}
+
+/// The same with a report that doesn't say what the request received: no operator
+/// looks for money that has paid the order.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_unclear_answer_about_an_order_paid_meanwhile_is_not_held(pool: PgPool) {
+    a_late_report_holds_nothing(pool, true).await;
+}
+
+/// Polls at `now`. What Paykit reports on `invoice` by then is applied only
+/// after `meanwhile`.
+async fn poll_slowly(
+    f: &Fixture,
+    invoice: Uuid,
+    now: DateTime<Utc>,
+    meanwhile: impl Future<Output = ()>,
+) -> u64 {
     let payments = f.app.state.payments.clone().expect("payments runtime");
     let report = payments
         .paykit
         .as_ref()
         .expect("client")
-        .marketplace_payment_status(&f.seller.pubky, active.invoice, None, true)
+        .marketplace_payment_status(&f.seller.pubky, invoice, None, true)
         .await;
     let source = SlowStatus {
         payments,
-        slow: active.invoice,
+        slow: invoice,
         report: Mutex::new(Some(report)),
         asked: Arc::new(Notify::new()),
         answer: Arc::new(Notify::new()),
     };
-    let slow_poll = verify_due_paykit_payments(&f.app.state, &source, at(1));
     let meanwhile = async {
         source.asked.notified().await;
+        meanwhile.await;
+        source.answer.notify_one();
+    };
+    let poll = verify_due_paykit_payments(&f.app.state, &source, now);
+    let (applied, ()) = tokio::join!(poll, meanwhile);
+    applied.expect("the slow poll runs")
+}
+
+async fn a_late_report_holds_nothing(pool: PgPool, unclear: bool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    if unclear {
+        f.paykit
+            .fail_marketplace_status_with(503, "recovery_required");
+    }
+    let applied = poll_slowly(&f, active.invoice, at(1), async {
+        f.paykit.clear_marketplace_status_failure();
         paykit_answers_the_void(&f).await;
         poll_now(&f.app, at(2)).await;
         assert_eq!(facts(&pool, order_id).await.state, "paid");
-        source.answer.notify_one();
-    };
-    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
-    assert_eq!(applied.expect("the slow poll runs"), 0);
+    })
+    .await;
+    assert_eq!(applied, 0);
     assert_eq!(
         held_attempts(&pool, order_id).await,
         [("watching".into(), None)]
     );
     assert_eq!(facts(&pool, order_id).await.state, "paid");
+}
+
+fn attempts_admin(pool: &PgPool, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_paykit-attempts-admin"))
+        .args(args)
+        .env("DATABASE_URL", test_database_url(pool))
+        .env("PAYKIT_ADMIN_OPERATOR", "operator")
+        .output()
+        .expect("admin binary runs")
+}
+
+/// What the operator is shown of the entry on this request, and what recording a
+/// refund there answers.
+fn listed_then_refunded(pool: &PgPool, order_id: &str, invoice: Uuid) -> (Value, Value, String) {
+    let list = attempts_admin(pool, &["list"]);
+    assert!(list.status.success());
+    let entry = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|entry| entry["invoice_id"] == json!(invoice))
+        .expect("the entry");
+    let invoice = invoice.to_string();
+    let refund = new_refund_hash();
+    let answer = attempts_admin(pool, &["resolve", order_id, &invoice, "refunded", &refund]);
+    let said = String::from_utf8_lossy(&answer.stderr);
+    let answer = match (answer.status.success(), said.contains("warning: ")) {
+        (true, true) => "warned",
+        (true, false) => "recorded",
+        (false, _) => "refused",
+    };
+    (
+        entry["order_state"].clone(),
+        entry["order_on_request"].clone(),
+        answer.into(),
+    )
+}
+
+/// Paykit couldn't say what a request had received, and then its order came back
+/// to it. The operator sees that. Money on the request is the order's, so no
+/// refund is recorded there, before the order is paid and after it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_records_no_refund_where_the_order_takes_the_money(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(1)).await;
+    f.paykit.clear_marketplace_status_failure();
+    paykit_answers_the_void(&f).await;
+    for state in ["cancelled", "paid"] {
+        assert_eq!(
+            listed_then_refunded(&pool, order_id, active.invoice),
+            (json!(state), json!(true), "refused".into())
+        );
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("needs_review".into(), Some("upstream_inconsistent".into()))]
+        );
+        poll_now(&f.app, at(2)).await;
+    }
+    operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
+}
+
+/// The same if the seller closes the review of that money without a refund: it is
+/// still the order's, so its refund is recorded there, where it counts.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_the_seller_gave_up_is_refunded_on_its_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(1)).await;
+    f.paykit.clear_marketplace_status_failure();
+    paykit_answers_the_void(&f).await;
+    report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS));
+    poll_now(&f.app, at(2)).await;
+    resolve_review(&f, order_id, "abandoned").await;
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, active.invoice),
+        (json!("cancelled"), json!(true), "refused".into())
+    );
+    let (status, body) = confirm_refund_address(&f, order_id, 41).await;
+    assert_eq!(status, StatusCode::OK, "address: {body}");
+    let (status, body) = try_refund(&f, &active).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_pays_no_second_order(&f, &active, 3, "refunded").await;
+    operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
+}
+
+/// Bitcoin comes on the request of a cancelled order that offered only USDT, and
+/// an operator gives it back. The order stays off the request, so that money
+/// never pays it, and the refund is recorded.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_that_an_order_never_offered_goes_back(pool: PgPool) {
+    let usdt_only = Setup {
+        receivable: &["USDT"],
+        ..Setup::both()
+    };
+    let f = fixture(pool.clone(), usdt_only).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    let bitcoin = bitcoin_beside(&active, None, "BTC");
+    f.paykit.set_marketplace_status(active.invoice, bitcoin);
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(
+        held_attempts(&pool, order_id).await,
+        [("needs_review".into(), Some("upstream_inconsistent".into()))]
+    );
+
+    paykit_answers_the_void(&f).await;
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(request_state(&f, &active).await, None);
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, active.invoice),
+        (json!("cancelled"), json!(false), "recorded".into())
+    );
+}
+
+/// Paykit saw a payment in no block on a request that its order had left, and
+/// then the order came back to it. The order follows that payment itself, so no
+/// operator is asked about it, before its block and after it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn no_operator_is_asked_about_a_payment_the_order_follows(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    let report = |confirmations: u32| {
+        let spec = StatusSpec {
+            payment_state: ["detected", "confirmed"][usize::from(confirmations > 0)],
+            bitcoin: Some(bitcoin_leg(confirmations, true)),
+            usdt: None,
+            paid_asset: Some("BTC"),
+        };
+        status_body(active.invoice, active.deadline, spec)
+    };
+    f.paykit.set_marketplace_status(active.invoice, report(0));
+    poll_now(&f.app, at(1)).await;
+    paykit_answers_the_void(&f).await;
+    poll_now(&f.app, at(2)).await;
+    for (days, confirmations, state) in [(8, 0, "cancelled"), (9, 1, "paid"), (10, 2, "paid")] {
+        f.paykit
+            .set_marketplace_status(active.invoice, report(confirmations));
+        poll_now(&f.app, at(2) + Duration::days(days)).await;
+        assert_eq!(facts(&pool, order_id).await.state, state, "day {days}");
+        assert_eq!(
+            held_attempts(&pool, order_id).await,
+            [("watching".into(), None)],
+            "day {days}"
+        );
+    }
+}
+
+/// An order can be paid and still have money that goes back: a second payment, or
+/// one on a request it has left. Both refunds are recorded. If nothing says that
+/// the order was paid with other money, the operator is warned.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_records_a_refund_beside_the_payment_of_an_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let (released, active) = active_order_after_a_released_request(&f).await;
+    let order_id = &active.order.order_id;
+    let leg = usdt_leg(1, true, true, true);
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, leg.clone()),
+    );
+    poll_now(&f.app, at(1)).await;
+    f.paykit
+        .set_marketplace_status(active.invoice, bitcoin_beside(&active, Some(leg), "USDT"));
+    poll_now(&f.app, at(2)).await;
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(20)).await;
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, active.invoice),
+        (json!("paid"), json!(true), "recorded".into())
+    );
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, released),
+        (json!("paid"), json!(false), "warned".into())
+    );
 }
 
 /// An order has left two requests, and a transfer shows up on each. Two are both
