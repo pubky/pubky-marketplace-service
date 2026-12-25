@@ -2657,7 +2657,10 @@ async fn claim_due_paykit_orders(
                             AND o.payment_finality_at + INTERVAL '7 days' > $1) \
                            OR (o.paykit_second_rail_at IS NULL \
                                AND o.paykit_expires_at IS NOT NULL \
-                               AND o.paykit_expires_at + INTERVAL '24 hours' > $1))) \
+                               AND o.paykit_expires_at \
+                                   + CASE WHEN o.paykit_observation ? 'other_rail_detected' \
+                                         THEN INTERVAL '14 days' ELSE INTERVAL '24 hours' END \
+                                   > $1))) \
                   OR ((p.state = 'manual_review' OR p.resolution_outcome = 'abandoned') \
                       AND o.payment_asset = 'USDT' AND o.paykit_request_state = 'confirmed' \
                       AND o.paykit_api = 'upstream' AND o.external_refund IS NULL \
@@ -4091,7 +4094,9 @@ async fn refresh_seller_confirmation_facts(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let refreshed = sqlx::query(
-        "UPDATE orders SET paykit_observation = $2, updated_at = $3 \
+        "UPDATE orders SET updated_at = $3, \
+         paykit_observation = $2 || jsonb_strip_nulls(jsonb_build_object(\
+             'other_rail_detected', paykit_observation->'other_rail_detected')) \
          WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation'",
     )
     .bind(row.id)
@@ -4227,8 +4232,10 @@ async fn refresh_inside_seller_window(
 /// from and its finality, under the canonical payment-then-order lock; a
 /// transfer the report no longer shows in a block is marked `disappeared` and
 /// its finality `reverted`. Nothing advances the order. An order that entered
-/// on Bitcoin gets `None`: its caller applies the report's Bitcoin leg instead,
-/// and once paid the settled poll holds second-rail money for review.
+/// on Bitcoin gets `None`: its caller applies the report's Bitcoin leg instead.
+/// The order only notes that Paykit saw USDT beside it. That survives every
+/// later report, and once paid the order is polled for 14 days after the deadline
+/// instead of a day, so the settled poll holds the transfer for review.
 async fn refresh_usdt_inside_seller_window(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -4253,7 +4260,14 @@ async fn refresh_usdt_inside_seller_window(
         anyhow::bail!("paykit order {} is missing", row.id);
     };
     if order.payment_asset.as_deref() != Some("USDT") {
-        tx.rollback().await?;
+        sqlx::query(
+            "UPDATE orders SET paykit_observation = \
+                 jsonb_set(paykit_observation, '{other_rail_detected}', 'true') WHERE id = $1",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Ok(None);
     }
     let observation = usdt.as_observation();

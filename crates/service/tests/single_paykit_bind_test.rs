@@ -1939,6 +1939,46 @@ async fn with_operator(pool: &PgPool, order_id: &str) -> Vec<String> {
     payments
 }
 
+/// A seller can confirm Bitcoin more than a day after the deadline. An operator
+/// still gets the USDT that Paykit saw beside it while the seller decided: seen
+/// before its block, first seen in a block, or missing from a later report.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_seen_while_the_seller_decides_about_bitcoin_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let mut missed = vec![];
+    for case in [[Some(0), Some(1)], [None, Some(1)], [Some(1), None]] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let report = |usdt_confirmations: Option<u32>| {
+            let usdt = usdt_confirmations.map(|count| {
+                let mut transfer = usdt_leg(count, true, true, false);
+                transfer["tx_hash"] = json!(transfer_for(&active));
+                transfer
+            });
+            bitcoin_beside(&active, usdt, "BTC")
+        };
+        let entered = active.deadline + Duration::minutes(1);
+        let polls = [None, case[0], case[1]].into_iter().zip([0, 8, 16]);
+        for (usdt, hours) in polls {
+            f.paykit
+                .set_marketplace_status(active.invoice, report(usdt));
+            poll_now(&f.app, entered + Duration::hours(hours)).await;
+        }
+        assert_eq!(held_attempts(&pool, order_id).await, [], "{case:?}");
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{case:?}: {body}");
+        assert_paid_with_bitcoin(&f, &active, &format!("{case:?}")).await;
+
+        f.paykit
+            .set_marketplace_status(active.invoice, report(Some(2)));
+        poll_now(&f.app, entered + Duration::hours(24)).await;
+        if with_operator(&pool, order_id).await != [transfer_for(&active)] {
+            missed.push(case);
+        }
+    }
+    assert_eq!(missed, [[None; 2]; 0], "USDT that no operator gets");
+}
+
 /// A transfer that Paykit says has paid for something else.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_usdt_transfer_used_elsewhere_pays_nothing(pool: PgPool) {
