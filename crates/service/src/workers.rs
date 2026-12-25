@@ -3788,8 +3788,8 @@ async fn hold_detected_item(
 /// Applies a report on the Bitcoin payment of an order that is `detected`, or
 /// becomes it with this report: the mark and the hold change together, so a
 /// sweep never sees one without the other. `seen` as in [`hold_detected_item`].
-/// A payment that is `late`, or for a request that was declined, leaves the
-/// hold of an order that wasn't `detected` as it is.
+/// A payment of the right amount that is `late`, or for a request that was
+/// declined, leaves the hold of an order that wasn't `detected` as it is.
 async fn apply_detected_payment(
     state: &AppState,
     db: &mut PgConnection,
@@ -4684,7 +4684,9 @@ async fn apply_status_outcome(
             // the seller-confirmation entry and never a payment authority
             // transition.
             if facts.late_settlement {
-                apply_detected_payment(state, db, row, None, true, now).await?;
+                // Paykit calls no payment of another amount on time.
+                let late = facts.amount_matched != Some(false);
+                apply_detected_payment(state, db, row, None, late, now).await?;
                 return Ok(false);
             }
             match facts.allocation_mode.as_str() {
@@ -6014,10 +6016,11 @@ const UPSTREAM_ACTIVATED_HOLD: &str = "CASE WHEN auction_aggregate_id IS NULL \
      THEN LEAST(hold_expires_at, $3 + INTERVAL '60 seconds') ELSE hold_expires_at END";
 
 /// Marks a pending Paykit order `detected`; `$1` is the order, `$2` now, `$3`
-/// whether the payment is late or for a declined request. Unless it is, a
-/// held upstream order gets its bind hold back (latest prepare expiry +
-/// payment window + skew margin): Bitcoin is on time by first sighting, so a
-/// payment seen before the request's deadline may still confirm after it.
+/// whether the payment has the right amount but is late or for a declined
+/// request. Unless it is, a held upstream order gets its bind hold back (latest
+/// prepare expiry + payment window + skew margin): Bitcoin is on time by first
+/// sighting, so a payment seen before the request's deadline may still confirm
+/// after it.
 /// [`hold_detected_item`] keeps the item longer while such a payment is seen.
 const MARK_PAYKIT_DETECTED: &str = "UPDATE orders SET paykit_request_state = 'detected', \
      hold_expires_at = CASE WHEN paykit_api = 'upstream' AND auction_aggregate_id IS NULL \
