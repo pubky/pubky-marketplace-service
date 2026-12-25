@@ -4787,7 +4787,9 @@ async fn apply_usdt_observation(
 }
 
 /// The money the Bitcoin leg of a status holds on chain.
-fn bitcoin_money(bitcoin: &PaykitStatusOutcome) -> Option<&crate::payments::PaykitObservation> {
+pub(crate) fn bitcoin_money(
+    bitcoin: &PaykitStatusOutcome,
+) -> Option<&crate::payments::PaykitObservation> {
     match bitcoin {
         PaykitStatusOutcome::Confirmed { facts, .. }
         | PaykitStatusOutcome::AcceptancePending { facts } => Some(&facts.observation),

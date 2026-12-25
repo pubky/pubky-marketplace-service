@@ -317,7 +317,9 @@ async fn apply_attempt_status(
     let outcome = match outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
             if usdt.included() {
-                let held = hold_released_usdt_for_review(state, attempt, &usdt, now).await?;
+                let bitcoin = crate::workers::bitcoin_money(&bitcoin);
+                let held =
+                    hold_released_usdt_for_review(state, attempt, &usdt, bitcoin, now).await?;
                 if let Some(held) = held {
                     return Ok(held);
                 }
@@ -432,6 +434,7 @@ async fn hold_released_usdt_for_review(
     state: &AppState,
     attempt: &WatchedAttempt,
     usdt: &crate::payments::PaykitUsdtObservation,
+    bitcoin: Option<&PaykitObservation>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<bool>> {
     let mut tx = state.pool.begin().await?;
@@ -454,12 +457,15 @@ async fn hold_released_usdt_for_review(
         tx.rollback().await?;
         return Ok(None);
     }
-    let details = serde_json::json!({
+    let mut details = serde_json::json!({
         "status": "usdt_on_released_attempt",
         "observed_at": now,
         "observation": usdt.as_observation(),
         "finalized": usdt.finalized,
     });
+    if let Some(bitcoin) = bitcoin {
+        details["bitcoin"] = serde_json::to_value(bitcoin)?;
+    }
     let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'other_rail', observation = $3, closed_at = $4 \

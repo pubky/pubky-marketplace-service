@@ -4718,6 +4718,27 @@ async fn transfer_with_an_operator(f: &Fixture, leg: Value, poll: i64) -> Active
     active
 }
 
+/// Bitcoin and USDT both come on a request that its order has left. The
+/// operator's entry names both.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_sees_both_payments_on_a_request_its_order_has_left(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let (released, active) = active_order_after_a_released_request(&f).await;
+    let order_id = &active.order.order_id;
+    let leg = usdt_leg(1, true, true, false);
+    let mut both = bitcoin_beside(&active, Some(leg), "BTC");
+    both["invoice_id"] = json!(released);
+    f.paykit.set_marketplace_status(released, both);
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(
+        held_attempts(&pool, order_id).await,
+        [("needs_review".into(), Some("other_rail".into()))]
+    );
+    let entry = &released_requests(&pool, order_id).await[0]["observation"];
+    assert_eq!(entry["observation"]["txid"], json!(TX_HASH));
+    assert_eq!(entry["bitcoin"]["txid"], json!(BTC_TXID));
+}
+
 /// All that is kept of the order's released requests.
 async fn released_requests(pool: &PgPool, order_id: &str) -> Vec<Value> {
     sqlx::query_scalar(
