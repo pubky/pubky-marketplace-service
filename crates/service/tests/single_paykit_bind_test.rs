@@ -4765,6 +4765,80 @@ async fn a_transfer_beside_one_an_operator_has_counts_for_its_order(pool: PgPool
     assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
 }
 
+/// An order in review because Bitcoin and this transfer are both there.
+async fn both_rails_in_review(f: &Fixture, mut leg: Value, paid_first: Option<&str>) -> Active {
+    let active = active_order(f).await;
+    leg["tx_hash"] = json!(transfer_for(&active));
+    let mut status = bitcoin_beside(&active, Some(leg), "BTC");
+    status["paid_asset"] = json!(paid_first);
+    f.paykit.set_marketplace_status(active.invoice, status);
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(
+        payment_and_reason(&f.app.pool, &active.order.order_id).await,
+        ("manual_review".into(), Some("amount_mismatch".into()))
+    );
+    active
+}
+
+/// Of a payment on each rail the seller gives one back, or both, and how they
+/// close the review doesn't say which. So the transfer pays no other order,
+/// before that and after it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_reviewed_beside_bitcoin_pays_no_other_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for (paid_first, outcome) in [(Some("BTC"), "paid"), (None, "abandoned")] {
+        let leg = not_credited_leg("request_ended", true);
+        let first = both_rails_in_review(&f, leg, paid_first).await;
+        assert_pays_no_second_order(&f, &first, 2, "in review").await;
+        resolve_review(&f, &first.order.order_id, outcome).await;
+        assert_pays_no_second_order(&f, &first, 3, outcome).await;
+    }
+
+    // Another amount is another transfer.
+    let leg = usdt_leg(1, false, true, false);
+    let first = both_rails_in_review(&f, leg, Some("BTC")).await;
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &first, &second);
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+}
+
+/// Paykit credits a transfer once, so an equal one that it credited to another
+/// order is not the one beside Bitcoin. A review that doesn't say whether that
+/// one was credited takes both for one, so that none is paid out twice.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn two_credited_transfers_are_two_only_if_the_review_kept_the_credit(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for kept in [true, false] {
+        let leg = usdt_leg(1, true, true, false);
+        let first = both_rails_in_review(&f, leg, Some("BTC")).await;
+        let order_id = &first.order.order_id;
+        let view = read_order(&f, &f.seller.token, order_id).await;
+        let shown = &view["paykit_observation"];
+        assert_eq!(shown["other_rail_reference"], json!(transfer_for(&first)));
+        assert!(shown.get("other_rail_credited").is_none(), "{shown}");
+        if !kept {
+            sqlx::query(
+                "UPDATE orders SET paykit_observation = \
+                 paykit_observation - 'other_rail_credited' WHERE id = $1",
+            )
+            .bind(uuid(order_id))
+            .execute(&pool)
+            .await
+            .expect("an earlier review");
+        }
+
+        let second = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &first, &second);
+        poll_now(&f.app, at(2)).await;
+        if kept {
+            assert_eq!(facts(&pool, &second.order.order_id).await.state, "paid");
+        } else {
+            assert_unpaid(&f, &second, "awaiting_entitlement", "no credit kept").await;
+        }
+    }
+}
+
 /// The buyer cancels an order whose activation had gone through, though its
 /// answer was lost. Paykit doesn't take the request back yet, so for now the
 /// order has left it.

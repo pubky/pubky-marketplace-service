@@ -1311,10 +1311,12 @@ working unchanged (Bitcoin only, its projection unchanged).
   of any other. The same goes for a transfer that an operator has because its
   order couldn't take it, also after the refund
   ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)): it
-  pays no other request of that order either. The other order goes on waiting
+  pays no other request of that order either. It also goes for USDT that a
+  review names beside Bitcoin (`other_rail_reference`), because the seller gives
+  it back however they close the review. The other order goes on waiting
   and expires as usual, Bitcoin beside the transfer counts as if it had come
-  alone, and nobody is asked. An order closed as `abandoned` without a refund
-  doesn't count. The order keeps what Paykit said of the transfer
+  alone, and nobody is asked. Any other order closed as `abandoned` without a
+  refund doesn't count. The order keeps what Paykit said of the transfer
   (`paykit_observation`: its hash, its amount and `credited`), and the check
   runs in the transaction that settles, resolves or refunds an order, one at a
   time for each transfer. If the transfer comes to count for another order
@@ -1336,7 +1338,8 @@ working unchanged (Bitcoin only, its projection unchanged).
   seller decides. One transaction can carry several transfers: orders that show
   the same hash count as having one each if the amounts differ, if Paykit has
   credited both, or if neither is credited and Paykit names an address on both.
-  In any other case only one of them counts.
+  In any other case only one of them counts. Beside Bitcoin a review keeps no
+  address, so there equal ones that Paykit hasn't both credited count as one.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`

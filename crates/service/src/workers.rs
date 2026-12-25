@@ -4792,6 +4792,11 @@ fn dual_rail_observation(
         _ => other.observed_sats,
     });
     document["other_rail_reference"] = serde_json::json!(other.txid);
+    // Only for a USDT transfer. The seller isn't shown it: it tells the transfer
+    // apart from an equal one in the same transaction.
+    if let Some(credited) = other.credited {
+        document["other_rail_credited"] = serde_json::json!(credited);
+    }
     document
 }
 
