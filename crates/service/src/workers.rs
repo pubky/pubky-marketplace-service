@@ -1578,6 +1578,7 @@ async fn track_invoice_live_after_void(
              WHERE h.order_id = $1 AND h.invoice_id = $2 \
              AND h.state IN ('needs_review', 'resolved') \
              AND (h.review_reason IN ('payment_settled', 'other_rail') \
+                  OR h.observation->>'state' = 'confirmed' \
                   OR h.resolution_outcome = 'refunded'))",
     )
     .bind(order_id)

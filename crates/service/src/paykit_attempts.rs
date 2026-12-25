@@ -1008,7 +1008,8 @@ pub enum ReviewOutcome {
     /// The buyer's money was returned; the note is the external refund
     /// reference. Allowed for every review reason, but not for an
     /// `upstream_inconsistent` entry whose order has come back to the request:
-    /// the money is the order's then.
+    /// the money is the order's then, unless its seller has abandoned the
+    /// payment.
     Refunded,
     /// No refund is due; the note is the reason. Allowed for
     /// `detected_unconfirmed` and `upstream_inconsistent` only: a detection
@@ -1063,15 +1064,17 @@ pub async fn resolve_needs_review(
     // sees this refund or is seen here.
     crate::workers::lock_order_payment(&mut tx, order_id).await?;
     let order = fetch_order_for_update(&mut tx, order_id).await?;
-    let reason: Option<String> = sqlx::query_scalar(
-        "SELECT review_reason FROM paykit_superseded_attempts \
-         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
+    let entry: Option<(String, bool)> = sqlx::query_as(
+        "SELECT h.review_reason, p.resolution_outcome IS NOT DISTINCT FROM 'abandoned' \
+         FROM paykit_superseded_attempts h JOIN payments p ON p.order_id = h.order_id \
+         WHERE h.order_id = $1 AND h.invoice_id = $2 AND h.state = 'needs_review' \
+         FOR UPDATE OF h",
     )
     .bind(order_id)
     .bind(invoice_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(reason) = reason else {
+    let Some((reason, abandoned)) = entry else {
         tx.rollback().await?;
         return Ok(false);
     };
@@ -1089,13 +1092,14 @@ pub async fn resolve_needs_review(
     }
     if outcome == ReviewOutcome::Refunded
         && reason == "upstream_inconsistent"
+        && !abandoned
         && order.is_some_and(|order| is_on_request(&order, invoice_id))
     {
         tx.rollback().await?;
         anyhow::bail!(
             "the order has come back to this request, so a payment on it is the order's: \
-             dismiss the entry. If money was returned already, tell the seller, who records \
-             that refund on the order"
+             dismiss the entry. If money was returned already, tell the seller before they \
+             ship: they can record the refund once the order is cancelled"
         );
     }
     let resolved = sqlx::query(

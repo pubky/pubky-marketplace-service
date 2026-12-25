@@ -5180,6 +5180,60 @@ async fn an_operator_records_no_refund_where_the_order_takes_the_money(pool: PgP
     operator_decides(&pool, order_id, ReviewOutcome::Dismissed).await;
 }
 
+/// The same, but the seller closes the review of that money without a refund. The
+/// order takes it no more, so the operator can record that it was returned.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_operator_records_a_refund_of_a_payment_the_seller_gave_up(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    f.paykit
+        .fail_marketplace_status_with(503, "recovery_required");
+    poll_now(&f.app, at(1)).await;
+    f.paykit.clear_marketplace_status_failure();
+    paykit_answers_the_void(&f).await;
+    report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS));
+    poll_now(&f.app, at(2)).await;
+    for answer in ["refused", "recorded"] {
+        assert_eq!(
+            listed_then_refunded(&pool, order_id, active.invoice),
+            (json!("cancelled"), json!(true), answer.into())
+        );
+        if answer == "refused" {
+            resolve_review(&f, order_id, "abandoned").await;
+        }
+    }
+}
+
+/// Bitcoin comes on the request of a cancelled order that offered only USDT, and
+/// an operator gives it back. The order stays off the request, so that money
+/// never pays it, and the refund is recorded.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_that_an_order_never_offered_goes_back(pool: PgPool) {
+    let usdt_only = Setup {
+        receivable: &["USDT"],
+        ..Setup::both()
+    };
+    let f = fixture(pool.clone(), usdt_only).await;
+    let active = cancelled_with_a_live_request(&f).await;
+    let order_id = &active.order.order_id;
+    let bitcoin = bitcoin_beside(&active, None, "BTC");
+    f.paykit.set_marketplace_status(active.invoice, bitcoin);
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(
+        held_attempts(&pool, order_id).await,
+        [("needs_review".into(), Some("upstream_inconsistent".into()))]
+    );
+
+    paykit_answers_the_void(&f).await;
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(request_state(&f, &active).await, None);
+    assert_eq!(
+        listed_then_refunded(&pool, order_id, active.invoice),
+        (json!("cancelled"), json!(false), "recorded".into())
+    );
+}
+
 /// Paykit saw a payment in no block on a request that its order had left, and
 /// then the order came back to it. The order follows that payment itself, so no
 /// operator is asked about it, before its block and after it.
