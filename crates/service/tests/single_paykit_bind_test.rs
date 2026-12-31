@@ -8992,3 +8992,42 @@ async fn short_bitcoin_beside_unfinal_usdt_does_not_let_the_order_ship(pool: PgP
         assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID], "{case}");
     }
 }
+
+/// A closed review isn't opened again: short Bitcoin on an earlier released
+/// request then goes to an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn short_bitcoin_on_a_released_request_after_an_abandoned_review_goes_to_an_operator(
+    pool: PgPool,
+) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = active_order(&f).await;
+    let order_id = first.order.order_id.clone();
+    let released = first.invoice;
+    let mut report = short_bitcoin_mined_late(&first);
+    assert_eq!(refuse(&f, &first, at(1)).await, 1);
+    let second = bind_again(&f, first.order).await;
+    f.paykit
+        .set_marketplace_status(second.invoice, short_bitcoin_mined_late(&second));
+    poll_now(&f.app, at(20)).await;
+    let abandoned = json!({ "outcome": "abandoned", "reason": "returned it" });
+    let key = Some(Uuid::new_v4());
+    let (status, body) = resolve_call(&f.app, &f.seller.token, &order_id, key, &abandoned).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let closed = payment_and_reason(&pool, &order_id).await;
+    let notices = review_notices(&f).await;
+
+    report["request_state"] = json!("rejected");
+    report["bitcoin"]["txid"] = json!("9".repeat(64));
+    f.paykit.set_marketplace_status(released, report);
+    // Due again: a released request is looked at less and less often.
+    sqlx::query("UPDATE paykit_superseded_attempts SET next_check_at = NULL")
+        .execute(&pool)
+        .await
+        .expect("due again");
+    poll_now(&f.app, at(40)).await;
+    poll_now(&f.app, at(60)).await;
+
+    assert_eq!(with_operator(&pool, &order_id).await, ["9".repeat(64)]);
+    assert_eq!(payment_and_reason(&pool, &order_id).await, closed);
+    assert_eq!(review_notices(&f).await, notices);
+}
