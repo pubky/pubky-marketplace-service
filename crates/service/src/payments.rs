@@ -2383,10 +2383,10 @@ impl PaykitClient {
                 if usdt.tx_hash.is_empty() {
                     return Err(());
                 }
-                let observed_units = match &usdt.observed_units {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(value) => Some(wire_units(value).ok_or(())?),
-                };
+                // paykit-server always names the amount, and one transaction
+                // can carry two transfers that only it tells apart.
+                let observed_units = usdt.observed_units.as_ref().and_then(wire_units);
+                let observed_units = Some(observed_units.ok_or(())?);
                 Ok(PaykitUsdtObservation {
                     tx_hash: usdt.tx_hash.to_ascii_lowercase(),
                     // The address only helps a refund, so one that can't be

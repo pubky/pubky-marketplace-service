@@ -9204,39 +9204,127 @@ async fn seller_confirmed_usdt_beside_short_bitcoin_still_waits_for_the_seller(p
     assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
 }
 
-/// The same transaction is the transfer that paid, also when the first report
-/// named no amount.
+/// A report without the amount of its USDT transfer is not read: nothing is
+/// written, and a stored amount stays.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn a_transfer_first_reported_without_an_amount_still_becomes_final(pool: PgPool) {
+async fn a_usdt_report_without_an_amount_writes_nothing(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;
     let active = active_order(&f).await;
     let order_id = active.order.order_id.clone();
-    let mut unnamed = usdt_leg(1, true, true, false);
+    for (n, amount) in [(1, None), (2, Some(Value::Null))] {
+        let mut leg = usdt_leg(9, true, true, true);
+        let fields = leg.as_object_mut().expect("leg");
+        match amount {
+            Some(null) => fields.insert("observed_amount".into(), null),
+            None => fields.remove("observed_amount"),
+        };
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg),
+        );
+        poll_now(&f.app, at(n)).await;
+        let stored = facts(&pool, &order_id).await;
+        assert_eq!(stored.state, "pending_payment");
+        assert_eq!(stored.payment_asset, None);
+        assert_eq!(stored.payment_finality, None);
+        assert_eq!(
+            payment_row(&pool, &order_id).await.0,
+            "awaiting_entitlement"
+        );
+    }
+
+    let paid = paid_with_unfinal_usdt(&f).await;
+    let mut unnamed = usdt_leg(9, true, true, true);
     unnamed
         .as_object_mut()
         .expect("leg")
         .remove("observed_amount");
     f.paykit.set_marketplace_status(
-        active.invoice,
-        usdt_status(active.invoice, active.deadline, unnamed),
+        paid.invoice,
+        usdt_status(paid.invoice, paid.deadline, unnamed),
     );
-    poll_now(&f.app, at(1)).await;
+    poll_now(&f.app, at(3)).await;
     assert_eq!(
-        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        observed_units(&pool, &paid.order.order_id).await,
+        Some(TOTAL_USDT_UNITS as i64)
+    );
+    assert_eq!(
+        facts(&pool, &paid.order.order_id)
+            .await
+            .payment_finality
+            .as_deref(),
         Some("pending")
     );
-    f.paykit.set_marketplace_status(
-        active.invoice,
-        usdt_status(
-            active.invoice,
-            active.deadline,
-            usdt_leg(9, true, true, true),
-        ),
-    );
-    poll_now(&f.app, at(2)).await;
-    assert_eq!(
-        facts(&pool, &order_id).await.payment_finality.as_deref(),
-        Some("final")
-    );
-    assert!(review_queue(&f).await.is_empty());
+}
+
+async fn observed_units(pool: &PgPool, order_id: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT (paykit_observation->>'observed_units')::bigint FROM orders WHERE id = $1",
+    )
+    .bind(uuid(order_id))
+    .fetch_one(pool)
+    .await
+    .expect("order row")
+}
+
+/// An order stored without the amount takes it from the first report that
+/// names one. Another amount in the same transaction is then another transfer.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_stored_transfer_without_an_amount_takes_the_first_one_reported(pool: PgPool) {
+    for (in_review, case_number) in [(false, "4"), (true, "5")] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = active.order.order_id.clone();
+        let tx_hash = format!("0x{}", case_number.repeat(64));
+        let report = |confirmations: u32, units: u64, finalized: bool| {
+            let mut leg = usdt_leg(confirmations, true, !in_review, finalized);
+            leg["tx_hash"] = json!(tx_hash);
+            leg["observed_amount"] = json!(units.to_string());
+            leg["payment_address"] = json!(PAYMENT_ADDRESS);
+            let mut status = usdt_status(active.invoice, active.deadline, leg);
+            if in_review {
+                status["paid_asset"] = Value::Null;
+            }
+            status
+        };
+        f.paykit
+            .set_marketplace_status(active.invoice, report(1, TOTAL_USDT_UNITS, false));
+        poll_now(&f.app, at(1)).await;
+        sqlx::query(
+            "UPDATE orders SET paykit_observation = paykit_observation - 'observed_units' \
+             WHERE id = $1",
+        )
+        .bind(uuid(&order_id))
+        .execute(&pool)
+        .await
+        .expect("stored without the amount");
+
+        f.paykit
+            .set_marketplace_status(active.invoice, report(2, TOTAL_USDT_UNITS, false));
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(
+            observed_units(&pool, &order_id).await,
+            Some(TOTAL_USDT_UNITS as i64),
+            "in review: {in_review}"
+        );
+        assert!(
+            with_operator(&pool, &order_id).await.is_empty(),
+            "in review: {in_review}"
+        );
+
+        let mut other = report(9, TOTAL_USDT_UNITS + 10_000, true);
+        other["usdt_arbitrum"]["payment_address"] = Value::Null;
+        f.paykit.set_marketplace_status(active.invoice, other);
+        poll_now(&f.app, at(3)).await;
+        assert_eq!(
+            observed_units(&pool, &order_id).await,
+            Some(TOTAL_USDT_UNITS as i64),
+            "in review: {in_review}"
+        );
+        let stored = facts(&pool, &order_id).await;
+        assert_eq!(stored.payment_finality.as_deref(), Some("pending"));
+        let view = read_order(&f, &f.buyer.token, &order_id).await;
+        assert_eq!(view["payment_address"], json!(PAYMENT_ADDRESS));
+        assert_eq!(with_operator(&pool, &order_id).await, [tx_hash.clone()]);
+    }
 }

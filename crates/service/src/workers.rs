@@ -5255,10 +5255,13 @@ async fn refresh_unrefunded_transfer(
         (None, Some(_)) => serde_json::json!({}),
     };
     let stored = order.paykit_observation.as_ref();
-    let mut refreshed = ["txid", "credited", "disappeared"].iter().any(|key| {
-        said.get(key)
-            .is_some_and(|value| stored.and_then(|stored| stored.get(key)) != Some(value))
-    });
+    // An order from before amounts were kept takes it here.
+    let mut refreshed = ["txid", "observed_units", "credited", "disappeared"]
+        .iter()
+        .any(|key| {
+            said.get(key)
+                .is_some_and(|value| stored.and_then(|stored| stored.get(key)) != Some(value))
+        });
     if refreshed {
         sqlx::query(
             "UPDATE orders SET updated_at = $3, \
@@ -5275,6 +5278,29 @@ async fn refresh_unrefunded_transfer(
         refreshed |= follow_payment_address(tx, row.id, address, now).await?;
     }
     Ok(refreshed)
+}
+
+/// Writes the amount of the paying transfer onto an order that names the
+/// transaction without it, so that another amount in the same transaction is
+/// another transfer from then on. A stored amount is never changed.
+async fn keep_transfer_amount(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    usdt: Option<&PaykitUsdtObservation>,
+) -> anyhow::Result<bool> {
+    let Some(units) = usdt.and_then(|usdt| usdt.observed_units) else {
+        return Ok(false);
+    };
+    let written = sqlx::query(
+        "UPDATE orders SET paykit_observation = \
+             jsonb_set(paykit_observation, '{observed_units}', to_jsonb($2::bigint)) \
+         WHERE id = $1 AND paykit_observation->>'observed_units' IS NULL",
+    )
+    .bind(order_id)
+    .bind(i64::try_from(units)?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(written.rows_affected() == 1)
 }
 
 /// Keeps an order's item for a payment that is there when a review ends. The
@@ -5596,6 +5622,8 @@ async fn apply_settled_status(
     };
     if unrefunded {
         changed |= refresh_unrefunded_transfer(&mut tx, row, &order, usdt, now).await?;
+    } else if paid_on == Some("USDT") && names_transfer && another.is_none() {
+        changed |= keep_transfer_amount(&mut tx, row.id, usdt).await?;
     }
     if let Some(observation) = other_rail {
         changed |= flag_second_rail(&mut tx, &order, &observation, now).await?;
