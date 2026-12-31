@@ -361,6 +361,7 @@ async fn confirm_bitcoin_payment_inner(
         txid: confirmed_txid,
         amount_sats: confirmed_amount_sats,
         confirmed_at,
+        observation: confirmed_observation,
     } = match Box::pin(confirm_awaiting_payment(
         &mut tx,
         &actor.0,
@@ -420,7 +421,7 @@ async fn confirm_bitcoin_payment_inner(
                     "confirmed_reason": body.reason,
                     "confirmation_source": "seller",
                     "confirmation_basis": "seller_attestation",
-                    "paykit_observation": seller_observation(Some(&observation)),
+                    "paykit_observation": seller_observation(Some(&confirmed_observation)),
                 },
             })),
         )
@@ -509,6 +510,7 @@ struct ConfirmedPayment {
     txid: Option<String>,
     amount_sats: Option<i64>,
     confirmed_at: DateTime<Utc>,
+    observation: Value,
 }
 
 /// Why the seller cannot confirm the observed payment with this request.
@@ -821,6 +823,7 @@ async fn confirm_awaiting_payment(
         txid,
         amount_sats,
         confirmed_at: confirm_now,
+        observation: observation.clone(),
     })
 }
 

@@ -867,3 +867,51 @@ async fn a_confirmation_is_judged_on_the_payment_reported_while_it_waited(pool: 
     assert_eq!(states(&fx.app.pool, &order_id).await.0, "pending_payment");
     assert_eq!(confirmed_events(&fx.app.pool, &payment_id).await, 0);
 }
+
+/// The first answer says what the record says, as a repeated one does.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_confirmation_answers_with_the_payment_it_recorded(pool: PgPool) {
+    let fx = fixture(pool).await;
+    fx.homeserver.put_shop_record(
+        &fx.seller.pubky,
+        shop_record(&fx.seller, json!({ "bitcoinConfirmation": "seller" })),
+    );
+    let (order_id, payment_id, reference) = upstream_bound(&fx).await;
+    fx.status.set_outcome(&reference, detected());
+    poll_now(&fx.app, &fx.status, fx.app.clock.now()).await;
+
+    let mut report = fx.app.pool.begin().await.expect("report transaction");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *report)
+        .await
+        .expect("report backend");
+    sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
+        .bind(Uuid::parse_str(&payment_id).expect("payment uuid"))
+        .execute(&mut *report)
+        .await
+        .expect("hold the payment");
+    let none = json!({});
+    let ((code, body), ()) = tokio::join!(
+        confirm_call(&fx.app, &fx.seller.token, &order_id, &none),
+        async {
+            wait_until_blocked_by(&fx.app.pool, &[pid], &[]).await;
+            sqlx::query(
+                "UPDATE orders SET paykit_observation = paykit_observation \
+                 || '{\"txid\": \"replaced\"}' WHERE id = $1",
+            )
+            .bind(Uuid::parse_str(&order_id).expect("order uuid"))
+            .execute(&mut *report)
+            .await
+            .expect("the report");
+            report.commit().await.expect("the report commits");
+        }
+    );
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (_, again) = confirm_call(&fx.app, &fx.seller.token, &order_id, &none).await;
+    assert_eq!(
+        body["confirmation"]["confirmed_txid"],
+        json!("replaced"),
+        "{body}"
+    );
+    assert_eq!(body["confirmation"], again["confirmation"]);
+}
