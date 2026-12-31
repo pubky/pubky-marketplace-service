@@ -5090,7 +5090,7 @@ pub async fn escalate_stale_usdt_finality(
                  WHEN h.state = 'needs_review' \
                      THEN COALESCE(h.observation, '{{}}') \
                          || jsonb_build_object('finality_overdue', $3::jsonb) \
-                 WHEN h.observation IS NULL THEN $3::jsonb \
+                 WHEN h.observation IS NULL AND h.resolved_at IS NULL THEN $3::jsonb \
                  ELSE $3::jsonb || jsonb_build_object('held_before', jsonb_strip_nulls(\
                      jsonb_build_object('review_reason', h.review_reason, \
                          'observation', h.observation, \
@@ -5115,6 +5115,16 @@ pub async fn escalate_stale_usdt_finality(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        // Nothing updated in a row that exists: another pass reported it.
+        let reported = held.rows_affected() == 0
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM paykit_superseded_attempts \
+                 WHERE order_id = $1 AND invoice_id = $2)",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
         if held.rows_affected() == 1 {
             escalated += 1;
@@ -5127,7 +5137,7 @@ pub async fn escalate_stale_usdt_finality(
                  and never returned) within the polling bound; held for review, fulfilment \
                  stays blocked"
             );
-        } else {
+        } else if !reported {
             // `record_released_attempt` writes no row for an order without
             // complete pins, so nothing was held. The order is no longer
             // polled and would otherwise be silent; say so on every pass.

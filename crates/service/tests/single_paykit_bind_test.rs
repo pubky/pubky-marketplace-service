@@ -7682,6 +7682,16 @@ async fn a_short_bitcoin_payment_mined_after_the_deadline_waits_for_the_seller(p
         assert_eq!(review_notices(&f).await, notices + 1, "{case}");
         assert_eq!(receipts(&pool, &order_id).await, 0, "{case}");
 
+        if !case.starts_with("beside") {
+            let observed: Option<i64> =
+                sqlx::query_scalar("SELECT paykit_observed_sats FROM orders WHERE id = $1")
+                    .bind(uuid(&order_id))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("order row");
+            assert_eq!(observed, Some(quoted_sats() as i64 - 1_000), "{case}");
+        }
+
         // What the seller decided stands.
         if case == "first seen in a block" {
             let refund = json!({
@@ -9030,4 +9040,66 @@ async fn short_bitcoin_on_a_released_request_after_an_abandoned_review_goes_to_a
     assert_eq!(with_operator(&pool, &order_id).await, ["9".repeat(64)]);
     assert_eq!(payment_and_reason(&pool, &order_id).await, closed);
     assert_eq!(review_notices(&f).await, notices);
+}
+
+/// A closed entry with no observation keeps who closed it and how.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_finality_keeps_the_resolution_of_an_entry_without_observation(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = paid_with_unfinal_usdt(&f).await;
+    record_released_request(&pool, &active.order.order_id, "resolved").await;
+    sqlx::query("UPDATE paykit_superseded_attempts SET observation = NULL")
+        .execute(&pool)
+        .await
+        .expect("no observation");
+    assert_eq!(escalate_after(&f, 8).await, 1);
+    let held = review_queue(&f).await[0]
+        .observation
+        .clone()
+        .expect("observation")["held_before"]
+        .clone();
+    assert_eq!(held["resolution_outcome"], json!("dismissed"));
+    assert_eq!(held["resolution_note"], json!("dropped"));
+    assert_eq!(held["resolved_by"], json!("operator"));
+    assert_eq!(held["review_reason"], json!("detected_unconfirmed"));
+}
+
+/// The refund recorded for a second payment doesn't also close the finality
+/// entry that took its place, however often it is sent.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_refund_sent_again_does_not_close_the_finality_entry(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = paid_with_unfinal_usdt(&f).await;
+    report_second_payment(&f, &active).await;
+    assert!(close_review(&f, &active, ReviewOutcome::Refunded)
+        .await
+        .expect("resolves"));
+    assert_eq!(escalate_after(&f, 8).await, 1);
+
+    close_review(&f, &active, ReviewOutcome::Refunded)
+        .await
+        .expect_err("the same refund again");
+    assert_finality_entry_over_refund(&review_queue(&f).await);
+    assert!(close_review(&f, &active, ReviewOutcome::Dismissed)
+        .await
+        .expect("finality alone can be dismissed"));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn two_finality_passes_at_once_report_once_and_raise_no_false_alert(pool: PgPool) {
+    let (logs, _guard) = LogBuffer::capture();
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = paid_with_unfinal_usdt(&f).await;
+    let (holder, pid) = hold_order_row(&pool, uuid(&active.order.order_id)).await;
+    let (first, second, ()) = tokio::join!(escalate_after(&f, 8), escalate_after(&f, 8), async {
+        let waiter = wait_until_blocked_by(&pool, &[pid], &[]).await;
+        wait_until_blocked_by(&pool, &[pid, waiter], &[waiter]).await;
+        holder.commit().await.expect("release");
+    });
+    assert_eq!(first + second, 1);
+    let text = logs.text();
+    assert!(
+        !text.contains("usdt_finality_escalation_not_recorded"),
+        "{text}"
+    );
 }
