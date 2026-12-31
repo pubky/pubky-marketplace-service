@@ -5002,6 +5002,16 @@ async fn apply_dual_rail_review(
 /// longer polled.
 const USDT_FINALITY_POLL_DAYS: i64 = 7;
 
+/// Whether an entry `h` of the request has this order's missing finality: an
+/// open entry that names it, or one about nothing else that was resolved. An
+/// entry about another payment that was resolved leaves it to be reported.
+const USDT_FINALITY_REPORTED: &str = "((h.state = 'needs_review' AND jsonb_path_exists(\
+         h.observation, '$.** ? (@.status starts with \"usdt_finality_\")')) \
+     OR jsonb_path_exists(jsonb_build_object('review_reason', h.review_reason, \
+             'resolved_at', h.resolved_at, 'observation', h.observation), \
+         '$.** ? (@.review_reason == \"detected_unconfirmed\" && @.resolved_at != null \
+                  && @.observation.status starts with \"usdt_finality_\")'))";
+
 /// Escalates USDT payments whose finality stayed `pending` (included, never
 /// finalized) or `reverted` (reorganised away, never returned) for
 /// [`USDT_FINALITY_POLL_DAYS`]: polling stops (the claim bounds it), and one
@@ -5011,22 +5021,26 @@ const USDT_FINALITY_POLL_DAYS: i64 = 7;
 /// finality stays as it was, so physical fulfilment stays blocked until an
 /// operator has checked the transfer. A reappearing transfer takes a new
 /// finality value, which restarts the clock.
-/// Idempotent: an order that already has a held row for its invoice is left
-/// alone. Returns how many orders were escalated.
+/// A request has one row. An open entry about another payment keeps what it
+/// holds and takes the finality beside it (`observation.finality_overdue`); a
+/// closed one moves under `observation.held_before`.
+/// Idempotent ([`USDT_FINALITY_REPORTED`]). Returns how many orders were
+/// escalated.
 pub async fn escalate_stale_usdt_finality(
     pool: &PgPool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
-    let stale: Vec<(Uuid,)> = sqlx::query_as(
+    let stale: Vec<(Uuid,)> = sqlx::query_as(&format!(
         "SELECT o.id FROM orders o JOIN payments p ON p.order_id = o.id \
          WHERE o.payment_method = 'paykit' \
          AND o.payment_finality IN ('pending', 'reverted') \
          AND o.payment_finality_at + make_interval(days => $2) <= $1 \
          AND p.state = 'confirmed' AND o.paykit_invoice_id IS NOT NULL \
          AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
-                         WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id) \
+                         WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id \
+                         AND {USDT_FINALITY_REPORTED}) \
          ORDER BY o.payment_finality_at LIMIT 50",
-    )
+    ))
     .bind(now)
     .bind(i32::try_from(USDT_FINALITY_POLL_DAYS)?)
     .fetch_all(pool)
@@ -5057,11 +5071,27 @@ pub async fn escalate_stale_usdt_finality(
             continue;
         }
         crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
-        let held = sqlx::query(
-            "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
-             review_reason = 'detected_unconfirmed', observation = $3, closed_at = $4 \
-             WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
-        )
+        let held = sqlx::query(&format!(
+            "UPDATE paykit_superseded_attempts h SET state = 'needs_review', \
+             review_reason = CASE WHEN h.state = 'needs_review' THEN h.review_reason \
+                 ELSE 'detected_unconfirmed' END, \
+             observation = CASE \
+                 WHEN h.state = 'needs_review' \
+                     THEN COALESCE(h.observation, '{{}}') \
+                         || jsonb_build_object('finality_overdue', $3::jsonb) \
+                 WHEN h.observation IS NULL THEN $3::jsonb \
+                 ELSE $3::jsonb || jsonb_build_object('held_before', jsonb_strip_nulls(\
+                     jsonb_build_object('review_reason', h.review_reason, \
+                         'observation', h.observation, \
+                         'resolution_outcome', h.resolution_outcome, \
+                         'resolution_note', h.resolution_note, 'resolved_by', h.resolved_by, \
+                         'resolved_at', h.resolved_at))) END, \
+             closed_at = CASE WHEN h.state = 'needs_review' THEN h.closed_at ELSE $4 END, \
+             resolution_outcome = NULL, resolution_note = NULL, resolved_by = NULL, \
+             resolved_at = NULL \
+             WHERE h.order_id = $1 AND h.invoice_id = $2 \
+             AND NOT COALESCE({USDT_FINALITY_REPORTED}, FALSE)",
+        ))
         .bind(order_id)
         .bind(invoice_id)
         .bind(serde_json::json!({
