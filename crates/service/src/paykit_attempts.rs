@@ -720,7 +720,10 @@ async fn route_released_settlement(
     // An order waiting for its seller is settling on its current attempt:
     // only the seller or the seller-window reaper may move it, so money on
     // a released attempt waits for an operator like money on a settled one.
+    // A closed review is never opened again: it left the payment `expired`
+    // if it was given up.
     let settled = !matches!(payment.state.as_str(), "awaiting_entitlement" | "expired")
+        || payment.resolution_outcome.is_some()
         || order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation");
     if other_rail || settled {
         let reason = if settled {
@@ -1134,15 +1137,21 @@ pub async fn resolve_needs_review(
     // sees this refund or is seen here.
     crate::workers::lock_order_payment(&mut tx, order_id).await?;
     let order = fetch_order_for_update(&mut tx, order_id).await?;
-    let reason: Option<String> = sqlx::query_scalar(
-        "SELECT review_reason FROM paykit_superseded_attempts \
+    // The second column: a finality entry that took the place of an entry
+    // closed with this very note.
+    let entry: Option<(String, bool)> = sqlx::query_as(
+        "SELECT review_reason, COALESCE(\
+             starts_with(observation->>'status', 'usdt_finality_') \
+             AND observation#>>'{held_before,resolution_note}' = $3, FALSE) \
+         FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
     )
     .bind(order_id)
     .bind(invoice_id)
+    .bind(note)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(reason) = reason else {
+    let Some((reason, sent_before)) = entry else {
         tx.rollback().await?;
         return Ok(false);
     };
@@ -1156,6 +1165,13 @@ pub async fn resolve_needs_review(
         anyhow::bail!(
             "{reason} is confirmed money the order did not take: it closes only as refunded \
              with the refund reference"
+        );
+    }
+    if outcome == ReviewOutcome::Refunded && sent_before {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "this refund is already recorded for an earlier payment of the request. The entry \
+             waiting now is about USDT that was never finalized: check that transfer"
         );
     }
     if outcome == ReviewOutcome::Refunded

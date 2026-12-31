@@ -275,8 +275,13 @@ pub fn is_transfer_of(order: &OrderRow, usdt: &PaykitUsdtObservation) -> bool {
     let observation = order.paykit_observation.as_ref();
     match observation.and_then(|observation| Some((observation, observation["txid"].as_str()?))) {
         Some((observation, txid)) => {
+            // A report may name no amount: only two that differ tell two
+            // transfers of one transaction apart.
             txid.eq_ignore_ascii_case(&usdt.tx_hash)
-                && observation["observed_units"].as_u64() == usdt.observed_units
+                && observation["observed_units"]
+                    .as_u64()
+                    .zip(usdt.observed_units)
+                    .is_none_or(|(known, reported)| known == reported)
         }
         None => {
             usdt.observed_units
