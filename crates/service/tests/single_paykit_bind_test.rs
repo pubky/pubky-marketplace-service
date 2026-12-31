@@ -9105,3 +9105,60 @@ async fn two_finality_passes_at_once_report_once_and_raise_no_false_alert(pool: 
         "{text}"
     );
 }
+
+/// Another transfer of a request says nothing about the finality of the one
+/// that paid the order. It goes to an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn another_usdt_transfer_does_not_finalize_a_paid_order(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let mut short = nothing_observed(active.invoice, active.deadline);
+    short["usdt_arbitrum"] = usdt_leg(1, false, true, false);
+    f.paykit.set_marketplace_status(active.invoice, short);
+    poll_now(&f.app, at(1)).await;
+    let paid = json!({ "outcome": "paid" });
+    let key = Some(Uuid::new_v4());
+    let (status, body) = resolve_call(&f.app, &f.seller.token, &order_id, key, &paid).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let other = format!("0x{}", "8".repeat(64));
+    let mut leg = usdt_leg(9, true, true, true);
+    leg["tx_hash"] = json!(other);
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, leg),
+    );
+    poll_now(&f.app, at(2)).await;
+
+    let stored = facts(&pool, &order_id).await;
+    assert_eq!(stored.payment_finality.as_deref(), Some("pending"));
+    assert_eq!(with_operator(&pool, &order_id).await, [other]);
+}
+
+/// An order from before it named its transfer still becomes final.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_paid_order_that_names_no_transfer_still_becomes_final(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = paid_with_unfinal_usdt(&f).await;
+    sqlx::query("UPDATE orders SET paykit_observation = paykit_observation - 'txid'")
+        .execute(&pool)
+        .await
+        .expect("no transaction named");
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(9, true, true, true),
+        ),
+    );
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        facts(&pool, &active.order.order_id)
+            .await
+            .payment_finality
+            .as_deref(),
+        Some("final")
+    );
+}

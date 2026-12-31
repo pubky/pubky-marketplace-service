@@ -5547,9 +5547,17 @@ async fn apply_settled_status(
         return Ok(changed);
     }
     let paid_on = order.payment_asset.as_deref();
-    // Another transfer of the request than the one the review is about.
-    let another =
-        usdt.filter(|usdt| unrefunded && !refund_destination::is_transfer_of(&order, usdt));
+    // Another transfer of the request than the one the review is about, or
+    // than the one that paid. An order that doesn't name its transfer takes
+    // any.
+    let names_transfer = order
+        .paykit_observation
+        .as_ref()
+        .is_some_and(|observation| observation["txid"].is_string());
+    let another = usdt.filter(|usdt| {
+        (unrefunded || paid_on == Some("USDT") && names_transfer)
+            && !refund_destination::is_transfer_of(&order, usdt)
+    });
     let mut changed = false;
     if paid_on == Some("USDT") && another.is_none() {
         match usdt {
