@@ -9203,3 +9203,40 @@ async fn seller_confirmed_usdt_beside_short_bitcoin_still_waits_for_the_seller(p
     poll_now(&f.app, at(3)).await;
     assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
 }
+
+/// The same transaction is the transfer that paid, also when the first report
+/// named no amount.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_first_reported_without_an_amount_still_becomes_final(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let mut unnamed = usdt_leg(1, true, true, false);
+    unnamed
+        .as_object_mut()
+        .expect("leg")
+        .remove("observed_amount");
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, unnamed),
+    );
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("pending")
+    );
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(9, true, true, true),
+        ),
+    );
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("final")
+    );
+    assert!(review_queue(&f).await.is_empty());
+}
