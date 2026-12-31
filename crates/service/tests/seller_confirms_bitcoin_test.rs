@@ -9,6 +9,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use common::lock_order::wait_until_blocked_by;
 use common::paykit_review::{bound_order, confirm_call, resolve_call};
 use common::{
     exclusive_facts, new_actor, send, spawn_fake_homeserver, test_app_with_payments,
@@ -815,4 +816,54 @@ async fn an_order_frozen_before_the_switch_existed_reads_as_automatic(pool: PgPo
     assert!(poll_now(&fx.app, &fx.status, fx.app.clock.now()).await >= 1);
     assert_eq!(states(&fx.app.pool, &order_id).await.0, "paid");
     assert_eq!(confirmed_events(&fx.app.pool, &payment_id).await, 1);
+}
+
+/// A report that changes the payment while the confirmation waits for the
+/// order's locks is the one the confirmation is judged on.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_confirmation_is_judged_on_the_payment_reported_while_it_waited(pool: PgPool) {
+    let fx = fixture(pool).await;
+    fx.homeserver.put_shop_record(
+        &fx.seller.pubky,
+        shop_record(&fx.seller, json!({ "bitcoinConfirmation": "seller" })),
+    );
+    let (order_id, payment_id, reference) = upstream_bound(&fx).await;
+    fx.status.set_outcome(&reference, detected());
+    poll_now(&fx.app, &fx.status, fx.app.clock.now()).await;
+
+    // As a report does: under the payment's lock, then the order.
+    let mut report = fx.app.pool.begin().await.expect("report transaction");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *report)
+        .await
+        .expect("report backend");
+    sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
+        .bind(Uuid::parse_str(&payment_id).expect("payment uuid"))
+        .execute(&mut *report)
+        .await
+        .expect("hold the payment");
+    let none = json!({});
+    let ((code, body), ()) = tokio::join!(
+        confirm_call(&fx.app, &fx.seller.token, &order_id, &none),
+        async {
+            wait_until_blocked_by(&fx.app.pool, &[pid], &[]).await;
+            sqlx::query(
+                "UPDATE orders SET paykit_observation = paykit_observation \
+                 || '{\"amount_matched\": false, \"observed_sats\": 1}' WHERE id = $1",
+            )
+            .bind(Uuid::parse_str(&order_id).expect("order uuid"))
+            .execute(&mut *report)
+            .await
+            .expect("the report");
+            report.commit().await.expect("the report commits");
+        }
+    );
+
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["reason"],
+        json!("confirmation_observation_mismatch")
+    );
+    assert_eq!(states(&fx.app.pool, &order_id).await.0, "pending_payment");
+    assert_eq!(confirmed_events(&fx.app.pool, &payment_id).await, 0);
 }

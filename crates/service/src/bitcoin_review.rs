@@ -335,54 +335,19 @@ async fn confirm_bitcoin_payment_inner(
         return replay;
     }
 
-    // Legacy-field equality: a supplied txid/amount must equal the stored
-    // observation exactly, otherwise the client believes it recorded
-    // something it did not. No state change, no audit row (F14).
     let observation = order
         .paykit_observation
         .clone()
         .unwrap_or_else(|| json!({}));
-    if let Some(supplied) = &body.txid {
-        let observed = observation["txid"].as_str();
-        if Some(supplied.as_str()) != observed {
-            tracing::info!(
-                order_id = %order_id,
-                "rejected a confirmation whose supplied txid disagrees with the observation"
-            );
-            return review_error(
-                ErrorCode::InvalidCommand,
-                review_reason(ReviewReason::ConfirmationObservationMismatch),
-                "The supplied transaction details do not match the observed payment.",
-            );
-        }
-    }
-    if let Some(supplied) = body.confirmed_amount_sats {
-        let observed = observation["observed_sats"].as_i64();
-        if Some(supplied) != observed {
-            tracing::info!(
-                order_id = %order_id,
-                "rejected a confirmation whose supplied amount disagrees with the observation"
-            );
-            return review_error(
-                ErrorCode::InvalidCommand,
-                review_reason(ReviewReason::ConfirmationObservationMismatch),
-                "The supplied transaction details do not match the observed payment.",
-            );
-        }
-    }
-
-    // An observation that says the amount did not match is not a payment the
-    // seller can attest as received: it stays with review, where the amount
-    // mismatch is resolved.
-    if observation["amount_matched"] == json!(false) {
+    if let Some((code, message)) = refused_observation(&observation, &body) {
         tracing::info!(
             order_id = %order_id,
-            "rejected a confirmation of an observation whose amount did not match the order"
+            "rejected a confirmation that disagrees with the observed payment"
         );
         return review_error(
-            ErrorCode::InvalidState,
+            code,
             review_reason(ReviewReason::ConfirmationObservationMismatch),
-            "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+            message,
         );
     }
 
@@ -400,9 +365,7 @@ async fn confirm_bitcoin_payment_inner(
         &mut tx,
         &actor.0,
         order_id,
-        order.clone(),
-        &observation,
-        body.reason.as_deref(),
+        &body,
         state.confirm_keys(),
         now,
     ))
@@ -548,6 +511,36 @@ struct ConfirmedPayment {
     confirmed_at: DateTime<Utc>,
 }
 
+/// Why the seller cannot confirm the observed payment with this request.
+fn refused_observation(
+    observation: &Value,
+    body: &ConfirmBitcoinPaymentBody,
+) -> Option<(ErrorCode, &'static str)> {
+    // Legacy-field equality: a supplied txid/amount must equal the stored
+    // observation exactly, otherwise the client believes it recorded
+    // something it did not. No state change, no audit row (F14).
+    if body
+        .txid
+        .as_deref()
+        .is_some_and(|supplied| Some(supplied) != observation["txid"].as_str())
+        || body
+            .confirmed_amount_sats
+            .is_some_and(|supplied| Some(supplied) != observation["observed_sats"].as_i64())
+    {
+        return Some((
+            ErrorCode::InvalidCommand,
+            "The supplied transaction details do not match the observed payment.",
+        ));
+    }
+    // An observation that says the amount did not match is not a payment the
+    // seller can attest as received: it stays with review, where the amount
+    // mismatch is resolved.
+    (observation["amount_matched"] == json!(false)).then_some((
+        ErrorCode::InvalidState,
+        "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+    ))
+}
+
 /// Why a seller confirmation changed nothing.
 enum SellerConfirmFailure {
     /// The order is not inside `awaiting_seller_confirmation` (never was, or
@@ -555,6 +548,8 @@ enum SellerConfirmFailure {
     NotAwaiting,
     /// The USDT transfer the order waits with counts for another order.
     UsedElsewhere,
+    /// The observed payment is not one the request can confirm.
+    Observation(ErrorCode, &'static str),
     /// The fulfilment effects refused the payment.
     Effects(crate::result::CommandFailure),
     /// The order has no bind-time pin to resolve against.
@@ -579,6 +574,11 @@ impl SellerConfirmFailure {
                 review_reason(ReviewReason::ConfirmationObservationMismatch),
                 "The buyer's transfer already counts for another order, so it can't be confirmed \
                  as paid.",
+            ),
+            Self::Observation(code, message) => review_error(
+                code,
+                review_reason(ReviewReason::ConfirmationObservationMismatch),
+                message,
             ),
             Self::Effects(failure) => review_error(
                 failure.code(),
@@ -605,9 +605,7 @@ async fn confirm_awaiting_payment(
     tx: &mut Transaction<'_, Postgres>,
     seller_pubky: &str,
     order_id: Uuid,
-    order: OrderRow,
-    observation: &Value,
-    reason: Option<&str>,
+    body: &ConfirmBitcoinPaymentBody,
     keys: crate::ConfirmKeys<'_>,
     now: DateTime<Utc>,
 ) -> Result<ConfirmedPayment, SellerConfirmFailure> {
@@ -654,16 +652,24 @@ async fn confirm_awaiting_payment(
             &"payment left awaiting_entitlement mid-confirm",
         ));
     }
-    // `order` was read before the locks, and a report may have come since.
-    let current = fetch_order_for_update(tx, order_id)
+    // What the caller read came before the locks, and a report may have come
+    // since: everything from here is judged on the order as locked.
+    let order = fetch_order_for_update(tx, order_id)
         .await
         .map_err(|error| Failure::internal("order re-read", &error))?
         .ok_or_else(|| Failure::internal("order re-read", &"order row missing"))?;
-    if refund_destination::stored_transfer_counts_elsewhere(tx, &current)
+    if refund_destination::stored_transfer_counts_elsewhere(tx, &order)
         .await
         .map_err(|error| Failure::internal("transfer check", &error))?
     {
         return Err(Failure::UsedElsewhere);
+    }
+    let observation = &order
+        .paykit_observation
+        .clone()
+        .unwrap_or_else(|| json!({}));
+    if let Some((code, message)) = refused_observation(observation, body) {
+        return Err(Failure::Observation(code, message));
     }
     sqlx::query(
         "UPDATE orders SET paykit_observed_sats = COALESCE(\
@@ -788,7 +794,7 @@ async fn confirm_awaiting_payment(
     .bind(confirm_now)
     .bind(&txid)
     .bind(amount_sats)
-    .bind(reason)
+    .bind(body.reason.as_deref())
     .bind(observation)
     .bind(receipt_event_id)
     .execute(&mut **tx)
