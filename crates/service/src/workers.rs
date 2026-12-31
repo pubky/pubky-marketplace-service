@@ -4823,36 +4823,47 @@ async fn apply_usdt_observation(
         return apply_usdt_beside_short_bitcoin(state, db, row, usdt, &bitcoin, now).await;
     }
     if usdt.included() {
-        let observation = usdt.as_observation();
-        // A seller-confirmed order's on-time matching transfer waits for the
-        // seller like Bitcoin does; late or short money keeps its review route.
-        if row.seller_confirms_payment() && usdt.amount_matched && usdt.paid_on_time {
-            return Box::pin(apply_shared_manual_observation(
-                db,
-                row,
-                "confirmed",
-                true,
-                &observation,
-                Some(usdt),
-                state.confirm_keys(),
-                now,
-            ))
-            .await;
-        }
-        return Box::pin(apply_confirmed_paykit_payment(
-            db,
-            row,
-            Settlement::usdt(usdt, &observation),
-            state.confirm_keys(),
-            now,
-        ))
-        .await;
+        return apply_included_usdt(state, db, row, usdt, now).await;
     }
     // A seen Bitcoin payment marks the order itself, together with its hold.
     if !matches!(bitcoin, PaykitStatusOutcome::Detected { .. }) {
         mark_paykit_detected(db, row, now).await?;
     }
     Box::pin(apply_status_outcome(state, db, row, bitcoin, now)).await
+}
+
+/// A transfer in a block: a seller-confirmed order's on-time matching one
+/// waits for the seller like Bitcoin does, any other takes the settlement
+/// path, where late or short money keeps its review route.
+async fn apply_included_usdt(
+    state: &AppState,
+    db: &mut PgConnection,
+    row: &ClaimedPaykitOrder,
+    usdt: &PaykitUsdtObservation,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let observation = usdt.as_observation();
+    if row.seller_confirms_payment() && usdt.amount_matched && usdt.paid_on_time {
+        return Box::pin(apply_shared_manual_observation(
+            db,
+            row,
+            "confirmed",
+            true,
+            &observation,
+            Some(usdt),
+            state.confirm_keys(),
+            now,
+        ))
+        .await;
+    }
+    Box::pin(apply_confirmed_paykit_payment(
+        db,
+        row,
+        Settlement::usdt(usdt, &observation),
+        state.confirm_keys(),
+        now,
+    ))
+    .await
 }
 
 /// Applies a USDT transfer that isn't final beside short, late Bitcoin, and
@@ -4866,16 +4877,8 @@ async fn apply_usdt_beside_short_bitcoin(
     bitcoin: &PaykitStatusOutcome,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    let observation = usdt.as_observation();
     let mut tx = db.begin().await?;
-    let changed = Box::pin(apply_confirmed_paykit_payment(
-        &mut tx,
-        row,
-        Settlement::usdt(usdt, &observation),
-        state.confirm_keys(),
-        now,
-    ))
-    .await?;
+    let changed = apply_included_usdt(state, &mut tx, row, usdt, now).await?;
     if changed {
         let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
             anyhow::bail!("paykit order {} is missing", row.id);

@@ -9162,3 +9162,44 @@ async fn a_paid_order_that_names_no_transfer_still_becomes_final(pool: PgPool) {
         Some("final")
     );
 }
+
+/// Short, late Bitcoin beside it changes nothing about who confirms a USDT
+/// transfer: the seller still does, and an operator gets the Bitcoin once.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn seller_confirmed_usdt_beside_short_bitcoin_still_waits_for_the_seller(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let mut report = short_bitcoin_mined_late(&active);
+    report["usdt_arbitrum"] = usdt_leg(1, true, true, false);
+    f.paykit.set_marketplace_status(active.invoice, report);
+    poll_now(&f.app, at(1)).await;
+
+    let stored = facts(&pool, &order_id).await;
+    assert_eq!(stored.state, "pending_payment");
+    assert_eq!(
+        stored.paykit_request_state.as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+    assert_eq!(stored.payment_asset.as_deref(), Some("USDT"));
+    assert_eq!(stored.payment_finality.as_deref(), Some("pending"));
+    assert_eq!(payment_confirmed_events(&pool, &order_id).await, 0);
+    assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
+    assert_eq!(payment_confirmed_events(&pool, &order_id).await, 0);
+
+    let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "seller confirms: {body}");
+    let stored = facts(&pool, &order_id).await;
+    let (status, body) = execute(
+        &f.app,
+        &f.seller.token,
+        &ship(&order_id, stored.revision, 31),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["reason"], json!("payment_not_final"));
+    poll_now(&f.app, at(3)).await;
+    assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
+}
