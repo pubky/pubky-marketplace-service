@@ -4805,7 +4805,18 @@ async fn apply_usdt_observation(
     {
         return Box::pin(apply_status_outcome(state, db, row, bitcoin, now)).await;
     }
-    if usdt.included() && bitcoin_money(&bitcoin).is_some() {
+    // A dual-rail review that names no paid rail keeps no USDT finality, so
+    // its seller could ship while the transfer can still disappear. Short, late
+    // Bitcoin therefore leaves a transfer that isn't final in charge of the
+    // order; a later poll gets the Bitcoin to an operator.
+    let usdt_alone_until_final = paid_asset.is_none()
+        && !usdt.finalized
+        && matches!(
+            &bitcoin,
+            PaykitStatusOutcome::Confirmed { amount_matched: false, facts }
+                if facts.late_settlement
+        );
+    if usdt.included() && bitcoin_money(&bitcoin).is_some() && !usdt_alone_until_final {
         return apply_dual_rail_review(db, row, usdt, &bitcoin, paid_asset, now).await;
     }
     if usdt.included() {

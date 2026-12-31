@@ -7667,8 +7667,17 @@ async fn a_short_bitcoin_payment_mined_after_the_deadline_waits_for_the_seller(p
         }
         let (payment, reason) = payment_and_reason(&pool, &order_id).await;
         assert_eq!(payment, "manual_review", "{case}");
-        if !matches!(case, "expired order" | "cancelled order") {
-            assert_eq!(reason.as_deref(), Some("amount_mismatch"), "{case}");
+        // Beside a USDT transfer that isn't final the order is the transfer's,
+        // and the Bitcoin an operator's.
+        if case.starts_with("beside") {
+            assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID], "{case}");
+        }
+        match case {
+            "expired order" | "cancelled order" => {}
+            "beside late USDT" | "beside USDT not credited" => {
+                assert_eq!(reason.as_deref(), Some("late_settlement"), "{case}");
+            }
+            _ => assert_eq!(reason.as_deref(), Some("amount_mismatch"), "{case}"),
         }
         assert_eq!(review_notices(&f).await, notices + 1, "{case}");
         assert_eq!(receipts(&pool, &order_id).await, 0, "{case}");
@@ -7720,6 +7729,7 @@ fn short_bitcoin_mined_late(active: &Active) -> Value {
         },
     );
     report["bitcoin"]["paid_on_time"] = json!(false);
+    report["bitcoin"]["observed_sats"] = json!(quoted_sats() - 1_000);
     report
 }
 
@@ -8931,4 +8941,54 @@ async fn seen_money_keeps_waiting_for_the_seller_when_its_request_is_unknown(poo
     );
     let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Short Bitcoin mined late leaves a USDT transfer that isn't final in charge
+/// of the order: nothing ships until it is, and the Bitcoin reaches an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn short_bitcoin_beside_unfinal_usdt_does_not_let_the_order_ship(pool: PgPool) {
+    for (case, case_number, leg) in [
+        ("late USDT", "1", usdt_leg(1, true, false, false)),
+        ("short USDT", "2", usdt_leg(1, false, false, false)),
+        (
+            "USDT not credited",
+            "3",
+            not_credited_leg("request_ended", false),
+        ),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = active.order.order_id.clone();
+        let mut report = short_bitcoin_mined_late(&active);
+        report["usdt_arbitrum"] = leg;
+        // A transfer of its own: one counts for one order only.
+        report["usdt_arbitrum"]["tx_hash"] = json!(format!("0x{}", case_number.repeat(64)));
+        f.paykit.set_marketplace_status(active.invoice, report);
+        poll_now(&f.app, at(1)).await;
+        let (payment, _) = payment_and_reason(&pool, &order_id).await;
+        assert_eq!(payment, "manual_review", "{case}");
+        let stored = facts(&pool, &order_id).await;
+        assert_eq!(stored.payment_asset.as_deref(), Some("USDT"), "{case}");
+        assert_eq!(
+            stored.payment_finality.as_deref(),
+            Some("pending"),
+            "{case}"
+        );
+
+        let paid = json!({ "outcome": "paid" });
+        let key = Some(Uuid::new_v4());
+        let (status, body) = resolve_call(&f.app, &f.seller.token, &order_id, key, &paid).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let revision = facts(&pool, &order_id).await.revision;
+        let (status, body) = execute(&f.app, &f.seller.token, &ship(&order_id, revision, 1)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(
+            body["error"]["reason"],
+            json!("payment_not_final"),
+            "{case}"
+        );
+
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID], "{case}");
+    }
 }
