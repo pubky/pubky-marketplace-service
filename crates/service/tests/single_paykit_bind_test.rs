@@ -9325,6 +9325,9 @@ async fn a_stored_transfer_without_an_amount_takes_the_first_one_reported(pool: 
         assert_eq!(stored.payment_finality.as_deref(), Some("pending"));
         let view = read_order(&f, &f.buyer.token, &order_id).await;
         assert_eq!(view["payment_address"], json!(PAYMENT_ADDRESS));
-        assert_eq!(with_operator(&pool, &order_id).await, [tx_hash.clone()]);
+        assert_eq!(
+            with_operator(&pool, &order_id).await,
+            std::slice::from_ref(&tx_hash)
+        );
     }
 }
