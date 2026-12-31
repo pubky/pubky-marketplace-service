@@ -4808,7 +4808,7 @@ async fn apply_usdt_observation(
     // A dual-rail review that names no paid rail keeps no USDT finality, so
     // its seller could ship while the transfer can still disappear. Short, late
     // Bitcoin therefore leaves a transfer that isn't final in charge of the
-    // order; a later poll gets the Bitcoin to an operator.
+    // order, and the Bitcoin goes to an operator.
     let usdt_alone_until_final = paid_asset.is_none()
         && !usdt.finalized
         && matches!(
@@ -4818,6 +4818,9 @@ async fn apply_usdt_observation(
         );
     if usdt.included() && bitcoin_money(&bitcoin).is_some() && !usdt_alone_until_final {
         return apply_dual_rail_review(db, row, usdt, &bitcoin, paid_asset, now).await;
+    }
+    if usdt_alone_until_final && usdt.included() {
+        return apply_usdt_beside_short_bitcoin(state, db, row, usdt, &bitcoin, now).await;
     }
     if usdt.included() {
         let observation = usdt.as_observation();
@@ -4850,6 +4853,39 @@ async fn apply_usdt_observation(
         mark_paykit_detected(db, row, now).await?;
     }
     Box::pin(apply_status_outcome(state, db, row, bitcoin, now)).await
+}
+
+/// Applies a USDT transfer that isn't final beside short, late Bitcoin, and
+/// hands the Bitcoin to an operator in the same transaction: the seller can
+/// close the review and end the polling before the next report.
+async fn apply_usdt_beside_short_bitcoin(
+    state: &AppState,
+    db: &mut PgConnection,
+    row: &ClaimedPaykitOrder,
+    usdt: &PaykitUsdtObservation,
+    bitcoin: &PaykitStatusOutcome,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let observation = usdt.as_observation();
+    let mut tx = db.begin().await?;
+    let changed = Box::pin(apply_confirmed_paykit_payment(
+        &mut tx,
+        row,
+        Settlement::usdt(usdt, &observation),
+        state.confirm_keys(),
+        now,
+    ))
+    .await?;
+    if changed {
+        let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+            anyhow::bail!("paykit order {} is missing", row.id);
+        };
+        if let Some(money) = bitcoin_money(bitcoin) {
+            flag_second_rail(&mut tx, &order, money, now).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// The money the Bitcoin leg of a status holds on chain.

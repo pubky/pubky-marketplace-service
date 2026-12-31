@@ -8985,6 +8985,8 @@ async fn short_bitcoin_beside_unfinal_usdt_does_not_let_the_order_ship(pool: PgP
             "{case}"
         );
 
+        assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID], "{case}");
+
         let paid = json!({ "outcome": "paid" });
         let key = Some(Uuid::new_v4());
         let (status, body) = resolve_call(&f.app, &f.seller.token, &order_id, key, &paid).await;
