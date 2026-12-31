@@ -2328,6 +2328,14 @@ impl PaykitClient {
                             facts,
                         },
                         Some("detected") => PaykitStatusOutcome::Detected { facts },
+                        // A short payment in a block is money, however late it
+                        // is. One of the right amount was taken above.
+                        Some("expired") if bitcoin.confirmations > 0 => {
+                            PaykitStatusOutcome::Confirmed {
+                                amount_matched: false,
+                                facts,
+                            }
+                        }
                         Some("undetected" | "expired") => {
                             PaykitStatusOutcome::ActiveUndetected { payment_deadline }
                         }

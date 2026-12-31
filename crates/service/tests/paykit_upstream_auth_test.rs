@@ -496,6 +496,18 @@ async fn marketplace_status_reads_a_payment_on_a_declined_request_like_on_an_acc
                 .0
         };
         let accepted = read("accepted").await;
+        if (payment_state, confirmations, amount_matched) == ("expired", 1, false) {
+            assert!(
+                matches!(
+                    &accepted,
+                    PaykitStatusOutcome::Confirmed {
+                        amount_matched: false,
+                        ..
+                    }
+                ),
+                "a short payment in a block is money: {accepted:?}"
+            );
+        }
         assert_ne!(accepted, PaykitStatusOutcome::Unavailable);
         for request_state in ["rejected", "canceled"] {
             assert_eq!(

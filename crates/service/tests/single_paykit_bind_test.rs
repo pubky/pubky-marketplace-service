@@ -32,7 +32,8 @@ use marketplace_service::payments::{
     PaykitStatusSource, PaymentsRuntime,
 };
 use marketplace_service::workers::{
-    drain_outbox, expire_due_payment_windows, verify_due_paykit_payments,
+    drain_outbox, escalate_stale_usdt_finality, expire_due_payment_windows,
+    verify_due_paykit_payments,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -7592,6 +7593,132 @@ async fn an_escalation_that_cannot_be_recorded_is_alerted_every_pass(pool: PgPoo
             .is_empty()
     );
     assert_eq!(facts(&pool, &order_id).await.state, "paid");
+}
+
+/// A payment of less than the order's Bitcoin is the seller's to decide about
+/// once a block has it, also after the payment window, once.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_short_bitcoin_payment_mined_after_the_deadline_waits_for_the_seller(pool: PgPool) {
+    for case in [
+        "first seen in a block",
+        "seen before the deadline",
+        "beside late USDT",
+        "beside short USDT",
+        "beside USDT not credited",
+        "expired order",
+        "cancelled order",
+        "released request",
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let mut active = active_order(&f).await;
+        let order_id = active.order.order_id.clone();
+        let mut report = short_bitcoin_mined_late(&active);
+        match case {
+            "seen before the deadline" => {
+                let mut seen = report.clone();
+                seen["payment_state"] = json!("detected");
+                seen["bitcoin"]["confirmations"] = json!(0);
+                f.paykit.set_marketplace_status(active.invoice, seen);
+                poll_now(&f.app, at(1)).await;
+                let (payment, _) = payment_and_reason(&pool, &order_id).await;
+                assert_eq!(payment, "awaiting_entitlement", "{case}: in no block");
+            }
+            "beside late USDT" => report["usdt_arbitrum"] = usdt_leg(1, true, false, false),
+            "beside short USDT" => report["usdt_arbitrum"] = usdt_leg(1, false, false, false),
+            "beside USDT not credited" => {
+                report["usdt_arbitrum"] = not_credited_leg("request_ended", false);
+            }
+            "expired order" => {
+                expire_due_payment_windows(&f.app.state, active.deadline + Duration::minutes(2))
+                    .await
+                    .expect("expiry runs");
+                assert_eq!(facts(&pool, &order_id).await.state, "cancelled", "{case}");
+            }
+            "cancelled order" => {
+                let cancel = order_command(
+                    "order.cancel_request",
+                    &order_id,
+                    facts(&pool, &order_id).await.revision,
+                    json!({ "reason": "Changed mind" }),
+                    9_001,
+                );
+                let (status, body) = execute(&f.app, &f.buyer.token, &cancel).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert_eq!(facts(&pool, &order_id).await.state, "cancelled", "{case}");
+            }
+            "released request" => {
+                let released = active.invoice;
+                assert_eq!(refuse(&f, &active, at(1)).await, 1, "{case}");
+                let second = bind_again(&f, active.order).await;
+                let quiet = nothing_observed(second.invoice, second.deadline);
+                f.paykit.set_marketplace_status(second.invoice, quiet);
+                active = second;
+                report["request_state"] = json!("rejected");
+                active.invoice = released;
+            }
+            _ => {}
+        }
+        let notices = review_notices(&f).await;
+        f.paykit.set_marketplace_status(active.invoice, report);
+        for poll in 2..5 {
+            poll_now(&f.app, at(20 * poll)).await;
+        }
+        let (payment, reason) = payment_and_reason(&pool, &order_id).await;
+        assert_eq!(payment, "manual_review", "{case}");
+        if !matches!(case, "expired order" | "cancelled order") {
+            assert_eq!(reason.as_deref(), Some("amount_mismatch"), "{case}");
+        }
+        assert_eq!(review_notices(&f).await, notices + 1, "{case}");
+        assert_eq!(receipts(&pool, &order_id).await, 0, "{case}");
+
+        // What the seller decided stands.
+        if case == "first seen in a block" {
+            let refund = json!({
+                "outcome": "refunded",
+                "external_refund_reference": "ef".repeat(32),
+            });
+            let key = Some(Uuid::new_v4());
+            let (status, body) =
+                resolve_call(&f.app, &f.seller.token, &order_id, key, &refund).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let decided = payment_and_reason(&pool, &order_id).await;
+            poll_now(&f.app, at(200)).await;
+            assert_eq!(payment_and_reason(&pool, &order_id).await, decided);
+            assert_eq!(review_notices(&f).await, notices + 1);
+        }
+    }
+}
+
+/// Less Bitcoin than asked for, in no block, is not money yet.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_short_bitcoin_payment_in_no_block_after_the_deadline_is_not_reviewed(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let mut report = short_bitcoin_mined_late(&active);
+    report["bitcoin"]["confirmations"] = json!(0);
+    f.paykit.set_marketplace_status(active.invoice, report);
+    poll_now(&f.app, at(1)).await;
+    let (payment, reason) = payment_and_reason(&pool, &active.order.order_id).await;
+    assert_eq!(
+        (payment.as_str(), reason.as_deref()),
+        ("awaiting_entitlement", None)
+    );
+}
+
+/// Less Bitcoin than asked for, in a block once the payment window is over.
+fn short_bitcoin_mined_late(active: &Active) -> Value {
+    let mut report = status_body(
+        active.invoice,
+        active.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(1, false)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    report["bitcoin"]["paid_on_time"] = json!(false);
+    report
 }
 
 // ---------------------------------------------------------------------------
