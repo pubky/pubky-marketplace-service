@@ -750,8 +750,10 @@ async fn route_released_settlement(
     let pays_by_itself =
         on_time && amount_matched && nothing_chosen_since(&mut tx, attempt).await?;
     // Only a request bound through `paykit` is in US dollars. It can also be
-    // paid in USDT, so the order is polled for a second payment.
-    let bound_through_paykit = pays_by_itself && identity.asset.as_deref() == Some("USD");
+    // paid in USDT, so keep the order on `paykit` and record its settlement
+    // rail even when the Bitcoin goes through seller review, so a later USDT
+    // payment on the same request is still polled and held for an operator.
+    let bound_through_paykit = identity.asset.as_deref() == Some("USD");
 
     // The order's other attempt, if it has one, is released in the paid
     // attempt's place and stays watched. A still-preparing one is never
@@ -825,9 +827,7 @@ async fn route_released_settlement(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    if pays_by_itself {
-        crate::workers::record_settlement_rail(&mut tx, order.id, observation, None, now).await?;
-    }
+    crate::workers::record_settlement_rail(&mut tx, order.id, observation, None, now).await?;
     crate::workers::record_confirmations(&mut tx, payment.id, observation, now).await?;
     let payment: PaymentRow = sqlx::query_as(&format!(
         "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1"
@@ -1137,21 +1137,18 @@ pub async fn resolve_needs_review(
     // sees this refund or is seen here.
     crate::workers::lock_order_payment(&mut tx, order_id).await?;
     let order = fetch_order_for_update(&mut tx, order_id).await?;
-    // The second column: a finality entry that took the place of an entry
-    // closed with this very note.
-    let entry: Option<(String, bool)> = sqlx::query_as(
-        "SELECT review_reason, COALESCE(\
-             starts_with(observation->>'status', 'usdt_finality_') \
-             AND observation#>>'{held_before,resolution_note}' = $3, FALSE) \
+    // Check the observation's full `held_before` chain so retrying a refund
+    // reference recorded for an earlier payment cannot close a reopened entry.
+    let entry: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT review_reason, observation \
          FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
     )
     .bind(order_id)
     .bind(invoice_id)
-    .bind(note)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((reason, sent_before)) = entry else {
+    let Some((reason, observation)) = entry else {
         tx.rollback().await?;
         return Ok(false);
     };
@@ -1167,11 +1164,23 @@ pub async fn resolve_needs_review(
              with the refund reference"
         );
     }
-    if outcome == ReviewOutcome::Refunded && sent_before {
+    if outcome == ReviewOutcome::Refunded && refund_note_recorded_before(observation.as_ref(), note)
+    {
         tx.rollback().await?;
+        let is_finality = observation
+            .as_ref()
+            .and_then(|obs| obs.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| status.starts_with("usdt_finality_"));
+        if is_finality {
+            anyhow::bail!(
+                "this refund is already recorded for an earlier payment of the request. The entry \
+                 waiting now is about USDT that was never finalized: check that transfer"
+            );
+        }
         anyhow::bail!(
-            "this refund is already recorded for an earlier payment of the request. The entry \
-             waiting now is about USDT that was never finalized: check that transfer"
+            "this refund is already recorded for an earlier payment of the request: check the \
+             payment waiting for review now and record its own refund reference"
         );
     }
     if outcome == ReviewOutcome::Refunded
@@ -1209,4 +1218,73 @@ pub async fn resolve_needs_review(
         );
     }
     Ok(resolved.rows_affected() == 1)
+}
+
+/// Whether `note` was already recorded as a refund reference on an earlier
+/// resolution anywhere in `observation`'s `held_before` chain.
+fn refund_note_recorded_before(observation: Option<&serde_json::Value>, note: &str) -> bool {
+    let note = note.trim();
+    let mut held = observation.and_then(|obs| obs.get("held_before"));
+    while let Some(before) = held {
+        let refunded = before
+            .get("resolution_outcome")
+            .and_then(serde_json::Value::as_str)
+            == Some("refunded");
+        let same_note = before
+            .get("resolution_note")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|recorded| recorded.trim().eq_ignore_ascii_case(note));
+        if refunded && same_note {
+            return true;
+        }
+        held = before
+            .get("observation")
+            .and_then(|obs| obs.get("held_before"));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refund_note_recorded_before;
+    use serde_json::json;
+
+    #[test]
+    fn detects_refund_reference_across_nested_held_before_chain_regardless_of_status() {
+        let nested = json!({
+            "status": "second_rail",
+            "held_before": {
+                "review_reason": "detected_unconfirmed",
+                "resolution_outcome": "dismissed",
+                "resolution_note": "checked",
+                "observation": {
+                    "status": "usdt_finality_pending",
+                    "held_before": {
+                        "review_reason": "payment_settled",
+                        "resolution_outcome": "refunded",
+                        "resolution_note": "0xabcd",
+                        "observation": {
+                            "status": "second_rail",
+                            "held_before": {
+                                "review_reason": "payment_settled",
+                                "resolution_outcome": "refunded",
+                                "resolution_note": "tx-first"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        assert!(refund_note_recorded_before(Some(&nested), "0xabcd"));
+        assert!(refund_note_recorded_before(Some(&nested), " 0xabcd "));
+        assert!(refund_note_recorded_before(Some(&nested), "0xABCD"));
+        assert!(refund_note_recorded_before(Some(&nested), "tx-first"));
+        assert!(
+            !refund_note_recorded_before(Some(&nested), "checked"),
+            "dismissed notes must not block a fresh refund reference"
+        );
+        assert!(!refund_note_recorded_before(Some(&nested), "0x9999"));
+        assert!(!refund_note_recorded_before(None, "0xabcd"));
+    }
 }

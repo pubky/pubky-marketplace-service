@@ -6317,12 +6317,15 @@ async fn late_bitcoin_on_a_refused_request_is_never_lost(pool: PgPool) {
             ("awaiting_entitlement", None),
         ),
     ] {
-        let active = active_order(&f).await;
-        assert_eq!(refuse(&f, &active, at(1)).await, 1, "round {round}");
-        let order_id = active.order.order_id.clone();
+        let mut active = Some(active_order(&f).await);
+        let (invoice, deadline, order_id) = {
+            let a = active.as_ref().expect("active order");
+            assert_eq!(refuse(&f, a, at(1)).await, 1, "round {round}");
+            (a.invoice, a.deadline, a.order.order_id.clone())
+        };
         match next {
             Some("paykit") => {
-                bind_again(&f, active.order).await;
+                bind_again(&f, active.take().expect("active order").order).await;
             }
             Some(_) => {
                 bind_paypal_method(&f.app, &f.seller, &f.buyer, &order_id).await;
@@ -6330,8 +6333,8 @@ async fn late_bitcoin_on_a_refused_request_is_never_lost(pool: PgPool) {
             None => {}
         }
         let mut paid = status_body(
-            active.invoice,
-            active.deadline,
+            invoice,
+            deadline,
             StatusSpec {
                 payment_state: "expired",
                 bitcoin: Some(bitcoin_leg(3, true)),
@@ -6341,7 +6344,7 @@ async fn late_bitcoin_on_a_refused_request_is_never_lost(pool: PgPool) {
         );
         paid["bitcoin"]["paid_on_time"] = json!(false);
         paid["request_state"] = json!("rejected");
-        f.paykit.set_marketplace_status(active.invoice, paid);
+        f.paykit.set_marketplace_status(invoice, paid);
         assert_eq!(poll_now(&f.app, at(20)).await, 1, "round {round}");
 
         let attempt: (String, Option<String>) = sqlx::query_as(
@@ -6349,7 +6352,7 @@ async fn late_bitcoin_on_a_refused_request_is_never_lost(pool: PgPool) {
              WHERE order_id = $1 AND invoice_id = $2",
         )
         .bind(uuid(&order_id))
-        .bind(active.invoice)
+        .bind(invoice)
         .fetch_one(&pool)
         .await
         .expect("the refused request is recorded");
@@ -6372,14 +6375,424 @@ async fn late_bitcoin_on_a_refused_request_is_never_lost(pool: PgPool) {
                 (TOTAL_CENTS as i64, "USD", 2)
             );
         } else {
-            assert_eq!(stored.paykit_invoice_id, Some(active.invoice));
+            assert_eq!(stored.paykit_invoice_id, Some(invoice));
             assert_eq!(stored.bitcoin_quoted_sats, Some(quoted_sats() as i64));
             assert_eq!(
                 (amount, currency.as_str(), exponent),
                 (quoted_sats() as i64, "SAT", 0)
             );
+            if round == 0 {
+                let active = active.as_ref().expect("round 0 keeps active");
+                let paid_resolution = json!({ "outcome": "paid" });
+                let key = Some(Uuid::new_v4());
+                let (status, body) =
+                    resolve_call(&f.app, &f.seller.token, &order_id, key, &paid_resolution).await;
+                assert_eq!(status, StatusCode::OK, "round 0 accept: {body}");
+                let accepted = facts(&pool, &order_id).await;
+                assert_eq!(accepted.state, "paid", "round 0 after seller acceptance");
+                assert_eq!(
+                    accepted.paykit_second_rail_at, None,
+                    "round 0 after seller acceptance"
+                );
+                assert_eq!(receipts(&pool, &order_id).await, 1);
+                assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
+
+                let mut leg = not_credited_leg("late", false);
+                leg["tx_hash"] = json!(transfer_for(active));
+                let mut both = status_body(
+                    invoice,
+                    deadline,
+                    StatusSpec {
+                        payment_state: "expired",
+                        bitcoin: Some(bitcoin_leg(3, true)),
+                        usdt: Some(leg),
+                        paid_asset: None,
+                    },
+                );
+                both["bitcoin"]["paid_on_time"] = json!(false);
+                both["request_state"] = json!("rejected");
+                f.paykit.set_marketplace_status(invoice, both);
+                poll_now(&f.app, at(25)).await;
+                assert_eq!(
+                    with_operator(&pool, &order_id).await,
+                    [transfer_for(active)],
+                    "delayed USDT on accepted late Bitcoin must reach an operator"
+                );
+                let after_usdt = facts(&pool, &order_id).await;
+                assert_eq!(after_usdt.state, "paid");
+                assert_eq!(after_usdt.payment_method.as_deref(), Some("paykit"));
+                assert_eq!(after_usdt.payment_asset.as_deref(), Some("BTC"));
+                assert!(after_usdt.paykit_second_rail_at.is_some());
+                assert_eq!(receipts(&pool, &order_id).await, 1);
+                assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
+
+                // Polling again does not duplicate the review or credit.
+                poll_now(&f.app, at(26)).await;
+                assert_eq!(
+                    with_operator(&pool, &order_id).await,
+                    [transfer_for(active)]
+                );
+                assert_eq!(receipts(&pool, &order_id).await, 1);
+                assert_eq!(payment_confirmed_events(&pool, &order_id).await, 1);
+            }
         }
     }
+}
+
+/// Short or abandoned Bitcoin on a refused USD request keeps watching for
+/// delayed USDT, while already-credited USDT and BTC-denominated binds keep
+/// their exceptions.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn delayed_usdt_after_seller_accepts_short_bitcoin_on_a_refused_request_and_exceptions(
+    pool: PgPool,
+) {
+    // 1. Short Bitcoin on a refused USD request, accepted by the seller, then delayed USDT.
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let short_active = active_order(&f).await;
+    let short_order_id = short_active.order.order_id.clone();
+    assert_eq!(refuse(&f, &short_active, at(1)).await, 1);
+    let mut short_btc = status_body(
+        short_active.invoice,
+        short_active.deadline,
+        StatusSpec {
+            payment_state: "confirmed",
+            bitcoin: Some(bitcoin_leg(2, false)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    short_btc["request_state"] = json!("rejected");
+    f.paykit
+        .set_marketplace_status(short_active.invoice, short_btc);
+    assert_eq!(poll_now(&f.app, at(2)).await, 1);
+    assert_eq!(
+        payment_and_reason(&pool, &short_order_id).await,
+        ("manual_review".into(), Some("amount_mismatch".into()))
+    );
+    let (status, body) = resolve_call(
+        &f.app,
+        &f.seller.token,
+        &short_order_id,
+        Some(Uuid::new_v4()),
+        &json!({ "outcome": "paid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "accept short BTC: {body}");
+    let short_accepted = facts(&pool, &short_order_id).await;
+    assert_eq!(short_accepted.state, "paid", "short BTC accepted");
+    assert_eq!(
+        short_accepted.paykit_second_rail_at, None,
+        "short BTC accepted"
+    );
+    assert_eq!(receipts(&pool, &short_order_id).await, 1);
+    assert_eq!(payment_confirmed_events(&pool, &short_order_id).await, 1);
+
+    let mut leg = usdt_leg(1, true, true, false);
+    leg["tx_hash"] = json!(transfer_for(&short_active));
+    let mut both = status_body(
+        short_active.invoice,
+        short_active.deadline,
+        StatusSpec {
+            payment_state: "confirmed",
+            bitcoin: Some(bitcoin_leg(2, false)),
+            usdt: Some(leg),
+            paid_asset: Some("USDT"),
+        },
+    );
+    both["request_state"] = json!("rejected");
+    f.paykit.set_marketplace_status(short_active.invoice, both);
+    poll_now(&f.app, at(3)).await;
+    assert_eq!(
+        with_operator(&pool, &short_order_id).await,
+        [transfer_for(&short_active)],
+        "delayed USDT on accepted short Bitcoin must reach an operator"
+    );
+    let short_after = facts(&pool, &short_order_id).await;
+    assert_eq!(short_after.state, "paid");
+    assert_eq!(short_after.payment_method.as_deref(), Some("paykit"));
+    assert_eq!(short_after.payment_asset.as_deref(), Some("BTC"));
+    assert!(short_after.paykit_second_rail_at.is_some());
+    assert_eq!(receipts(&pool, &short_order_id).await, 1);
+    assert_eq!(payment_confirmed_events(&pool, &short_order_id).await, 1);
+
+    // 2. Abandoned observation path: late Bitcoin on a refused USD request is
+    // abandoned by the seller, and delayed USDT inside the observation window
+    // still reaches an operator without crediting the cancelled order.
+    let abandoned_active = active_order(&f).await;
+    let abandoned_order_id = abandoned_active.order.order_id.clone();
+    assert_eq!(refuse(&f, &abandoned_active, at(4)).await, 1);
+    let mut abandoned_btc = status_body(
+        abandoned_active.invoice,
+        abandoned_active.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    abandoned_btc["bitcoin"]["paid_on_time"] = json!(false);
+    abandoned_btc["request_state"] = json!("rejected");
+    f.paykit
+        .set_marketplace_status(abandoned_active.invoice, abandoned_btc);
+    assert_eq!(poll_now(&f.app, at(10)).await, 1);
+    assert_eq!(
+        payment_and_reason(&pool, &abandoned_order_id).await,
+        ("manual_review".into(), Some("late_settlement".into()))
+    );
+    resolve_review(&f, &abandoned_order_id, "abandoned").await;
+    assert_eq!(facts(&pool, &abandoned_order_id).await.state, "cancelled");
+    assert_eq!(receipts(&pool, &abandoned_order_id).await, 0);
+    assert_eq!(
+        payment_confirmed_events(&pool, &abandoned_order_id).await,
+        0
+    );
+
+    let mut abandoned_usdt_leg = not_credited_leg("late", false);
+    abandoned_usdt_leg["tx_hash"] = json!(transfer_for(&abandoned_active));
+    let mut abandoned_both = status_body(
+        abandoned_active.invoice,
+        abandoned_active.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: Some(abandoned_usdt_leg),
+            paid_asset: None,
+        },
+    );
+    abandoned_both["bitcoin"]["paid_on_time"] = json!(false);
+    abandoned_both["request_state"] = json!("rejected");
+    f.paykit
+        .set_marketplace_status(abandoned_active.invoice, abandoned_both);
+    poll_now(&f.app, at(12)).await;
+    assert_eq!(
+        with_operator(&pool, &abandoned_order_id).await,
+        [transfer_for(&abandoned_active)],
+        "delayed USDT on abandoned late Bitcoin must reach an operator"
+    );
+    let abandoned_after = facts(&pool, &abandoned_order_id).await;
+    assert_eq!(abandoned_after.state, "cancelled");
+    assert_eq!(abandoned_after.payment_method.as_deref(), Some("paykit"));
+    assert_eq!(abandoned_after.payment_asset.as_deref(), Some("BTC"));
+    assert!(abandoned_after.paykit_second_rail_at.is_some());
+    assert_eq!(receipts(&pool, &abandoned_order_id).await, 0);
+    assert_eq!(
+        payment_confirmed_events(&pool, &abandoned_order_id).await,
+        0
+    );
+
+    // 3. Already-credited USDT exception: a USDT transfer already credited to
+    // another order is not held a second time on the late-BTC order.
+    let credited = active_order(&f).await;
+    let credited_tx = transfer_for(&credited);
+    report_paid_by(&f, credited_tx.clone(), &credited);
+    poll_now(&f.app, at(14)).await;
+    assert_eq!(facts(&pool, &credited.order.order_id).await.state, "paid");
+
+    let late_active = active_order(&f).await;
+    let late_order_id = late_active.order.order_id.clone();
+    assert_eq!(refuse(&f, &late_active, at(15)).await, 1);
+    let mut late_btc = status_body(
+        late_active.invoice,
+        late_active.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    late_btc["bitcoin"]["paid_on_time"] = json!(false);
+    late_btc["request_state"] = json!("rejected");
+    f.paykit
+        .set_marketplace_status(late_active.invoice, late_btc);
+    assert_eq!(poll_now(&f.app, at(20)).await, 1);
+    let (status, body) = resolve_call(
+        &f.app,
+        &f.seller.token,
+        &late_order_id,
+        Some(Uuid::new_v4()),
+        &json!({ "outcome": "paid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "accept late BTC: {body}");
+
+    let mut duplicate_leg = not_credited_leg("late", false);
+    duplicate_leg["tx_hash"] = json!(credited_tx);
+    let mut both_dup = status_body(
+        late_active.invoice,
+        late_active.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: Some(duplicate_leg),
+            paid_asset: None,
+        },
+    );
+    both_dup["bitcoin"]["paid_on_time"] = json!(false);
+    both_dup["request_state"] = json!("rejected");
+    f.paykit
+        .set_marketplace_status(late_active.invoice, both_dup);
+    poll_now(&f.app, at(25)).await;
+    assert!(with_operator(&pool, &late_order_id).await.is_empty());
+    assert_eq!(
+        facts(&pool, &late_order_id).await.paykit_second_rail_at,
+        None
+    );
+    assert_eq!(receipts(&pool, &late_order_id).await, 1);
+    assert_eq!(payment_confirmed_events(&pool, &late_order_id).await, 1);
+
+    // 4. Legacy BTC-only bind control (`method: "bitcoin"` on a USD order):
+    // keeps `payment_method = "bitcoin"` and leaves `payment_asset = None`.
+    let f_btc_only = fixture(pool.clone(), Setup::both()).await;
+    let btc_only_order = checkout_usd(&f_btc_only).await;
+    let (status, body) = bind(&f_btc_only, &btc_only_order.order_id, "bitcoin").await;
+    assert_eq!(status, StatusCode::OK, "legacy bitcoin bind: {body}");
+    drain(&f_btc_only).await;
+    let btc_only_bound = facts(&pool, &btc_only_order.order_id).await;
+    let btc_only = Active {
+        invoice: btc_only_bound
+            .paykit_invoice_id
+            .expect("bitcoin invoice pinned"),
+        deadline: btc_only_bound
+            .paykit_expires_at
+            .expect("bitcoin deadline pinned"),
+        order: btc_only_order,
+    };
+    let btc_only_id = btc_only.order.order_id.clone();
+    assert_eq!(refuse(&f_btc_only, &btc_only, at(1)).await, 1);
+    let mut late_btc_only = status_body(
+        btc_only.invoice,
+        btc_only.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    late_btc_only["bitcoin"]["paid_on_time"] = json!(false);
+    late_btc_only["request_state"] = json!("rejected");
+    f_btc_only
+        .paykit
+        .set_marketplace_status(btc_only.invoice, late_btc_only);
+    assert_eq!(poll_now(&f_btc_only.app, at(20)).await, 1);
+    assert_eq!(
+        payment_and_reason(&pool, &btc_only_id).await,
+        ("manual_review".into(), Some("late_settlement".into()))
+    );
+    let (status, body) = resolve_call(
+        &f_btc_only.app,
+        &f_btc_only.seller.token,
+        &btc_only_id,
+        Some(Uuid::new_v4()),
+        &json!({ "outcome": "paid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "accept legacy BTC: {body}");
+    let btc_only_facts = facts(&pool, &btc_only_id).await;
+    assert_eq!(btc_only_facts.state, "paid");
+    assert_eq!(btc_only_facts.payment_method.as_deref(), Some("bitcoin"));
+    assert_eq!(btc_only_facts.payment_asset, None);
+    assert_eq!(receipts(&pool, &btc_only_id).await, 1);
+
+    // 5. BTC-denominated request (`paykit_asset = 'BTC'`) control: an unbound
+    // SAT-priced auction stays on `bitcoin` when late Bitcoin arrives while
+    // its reservation is still active; if re-bound through `paykit`, restoring
+    // the released attempt keeps `paykit` and records `payment_asset = 'BTC'`.
+    let f_auction = fixture(pool.clone(), Setup::both()).await;
+    let auction = active_auction_order(&f_auction, 1).await;
+    let auction_id = auction.order.order_id.clone();
+    assert_eq!(
+        refuse(
+            &f_auction,
+            &auction,
+            auction.deadline - Duration::minutes(10)
+        )
+        .await,
+        1
+    );
+    let mut late_auction = status_body(
+        auction.invoice,
+        auction.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    late_auction["bitcoin"]["paid_on_time"] = json!(false);
+    late_auction["request_state"] = json!("rejected");
+    f_auction
+        .paykit
+        .set_marketplace_status(auction.invoice, late_auction);
+    assert_eq!(
+        poll_now(&f_auction.app, auction.deadline - Duration::minutes(1)).await,
+        1
+    );
+    assert_eq!(
+        payment_and_reason(&pool, &auction_id).await,
+        ("manual_review".into(), Some("late_settlement".into()))
+    );
+    let (status, body) = resolve_call(
+        &f_auction.app,
+        &f_auction.seller.token,
+        &auction_id,
+        Some(Uuid::new_v4()),
+        &json!({ "outcome": "paid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "accept auction late BTC: {body}");
+    let auction_facts = facts(&pool, &auction_id).await;
+    assert_eq!(auction_facts.state, "paid");
+    assert_eq!(auction_facts.payment_method.as_deref(), Some("bitcoin"));
+    assert_eq!(auction_facts.payment_asset, None);
+    assert_eq!(receipts(&pool, &auction_id).await, 1);
+
+    let f_rebind = fixture(pool.clone(), Setup::both()).await;
+    let rebind_auction = active_auction_order(&f_rebind, 2).await;
+    let rebind_auction_id = rebind_auction.order.order_id.clone();
+    assert_eq!(
+        refuse(
+            &f_rebind,
+            &rebind_auction,
+            rebind_auction.deadline - Duration::minutes(10),
+        )
+        .await,
+        1
+    );
+    let second = bind_again(&f_rebind, rebind_auction.order).await;
+    f_rebind.paykit.set_marketplace_status(
+        second.invoice,
+        nothing_observed(second.invoice, second.deadline),
+    );
+    let mut late_rebind = status_body(
+        rebind_auction.invoice,
+        rebind_auction.deadline,
+        StatusSpec {
+            payment_state: "expired",
+            bitcoin: Some(bitcoin_leg(3, true)),
+            usdt: None,
+            paid_asset: None,
+        },
+    );
+    late_rebind["bitcoin"]["paid_on_time"] = json!(false);
+    late_rebind["request_state"] = json!("rejected");
+    f_rebind
+        .paykit
+        .set_marketplace_status(rebind_auction.invoice, late_rebind);
+    assert_eq!(
+        poll_now(
+            &f_rebind.app,
+            rebind_auction.deadline - Duration::minutes(1)
+        )
+        .await,
+        1
+    );
+    let rebind_facts = facts(&pool, &rebind_auction_id).await;
+    assert_eq!(rebind_facts.payment_method.as_deref(), Some("paykit"));
+    assert_eq!(rebind_facts.payment_asset.as_deref(), Some("BTC"));
 }
 
 /// Paykit sees Bitcoin on time on a request that the buyer refused before.
@@ -9085,6 +9498,133 @@ async fn a_refund_sent_again_does_not_close_the_finality_entry(pool: PgPool) {
     assert!(close_review(&f, &active, ReviewOutcome::Dismissed)
         .await
         .expect("finality alone can be dismissed"));
+}
+
+/// Retrying an earlier refund reference is refused for a reopened `second_rail`
+/// entry as well as nested repeats deeper in `held_before`, while a fresh
+/// refund reference closes each new payment cleanly.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_entry(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    let order_id = uuid(&first.order.order_id);
+    let transfers = [
+        second_transfer_for(&first),
+        new_refund_hash(),
+        new_refund_hash(),
+    ];
+    let refs = [
+        format!("0x{}", "1".repeat(64)),
+        format!("0x{}", "2".repeat(64)),
+        format!("0x{}", "3".repeat(64)),
+    ];
+
+    // First second_rail payment held and refunded with refs[0].
+    let mut leg0 = not_credited_leg("late", false);
+    leg0["tx_hash"] = json!(transfers[0]);
+    f.paykit
+        .set_marketplace_status(first.invoice, mismatched_usdt_status(&first, leg0));
+    poll_now(&f.app, at(2)).await;
+    assert!(resolve_needs_review(
+        &pool,
+        order_id,
+        first.invoice,
+        ReviewOutcome::Refunded,
+        &refs[0],
+        "operator",
+        at(2),
+    )
+    .await
+    .expect("first refund resolves"));
+
+    // Second payment reopens the same row as status = "second_rail" with refs[0] in held_before.
+    let mut leg1 = not_credited_leg("late", false);
+    leg1["tx_hash"] = json!(transfers[1]);
+    f.paykit
+        .set_marketplace_status(first.invoice, mismatched_usdt_status(&first, leg1));
+    poll_now(&f.app, at(3)).await;
+    assert_eq!(review_queue(&f).await.len(), 1);
+    assert_eq!(
+        review_queue(&f).await[0].observation.as_ref().expect("obs")["status"],
+        json!("second_rail")
+    );
+
+    // Repeating refs[0] (exact or uppercase hex) must fail and keep the entry open.
+    resolve_needs_review(
+        &pool,
+        order_id,
+        first.invoice,
+        ReviewOutcome::Refunded,
+        &refs[0],
+        "operator",
+        at(3),
+    )
+    .await
+    .expect_err("retrying first refund on second_rail must fail");
+    resolve_needs_review(
+        &pool,
+        order_id,
+        first.invoice,
+        ReviewOutcome::Refunded,
+        &refs[0].to_uppercase(),
+        "operator",
+        at(3),
+    )
+    .await
+    .expect_err("case-variant retry of first refund must fail");
+    assert_eq!(review_queue(&f).await.len(), 1);
+
+    // Fresh reference control: refs[1] resolves the second payment cleanly.
+    assert!(resolve_needs_review(
+        &pool,
+        order_id,
+        first.invoice,
+        ReviewOutcome::Refunded,
+        &refs[1],
+        "operator",
+        at(3),
+    )
+    .await
+    .expect("fresh second refund resolves"));
+    assert!(review_queue(&f).await.is_empty());
+
+    // Third payment reopens the row again: refs[0] is now nested at held_before.observation.held_before.
+    let mut leg2 = not_credited_leg("late", false);
+    leg2["tx_hash"] = json!(transfers[2]);
+    f.paykit
+        .set_marketplace_status(first.invoice, mismatched_usdt_status(&first, leg2));
+    poll_now(&f.app, at(4)).await;
+    assert_eq!(review_queue(&f).await.len(), 1);
+
+    // Both refs[0] (nested) and refs[1] (immediate) must be refused.
+    for stale in [&refs[0], &refs[1]] {
+        resolve_needs_review(
+            &pool,
+            order_id,
+            first.invoice,
+            ReviewOutcome::Refunded,
+            stale,
+            "operator",
+            at(4),
+        )
+        .await
+        .expect_err("nested stale refund reference must be refused");
+    }
+    assert_eq!(review_queue(&f).await.len(), 1);
+
+    // Fresh reference control: refs[2] resolves the third payment cleanly.
+    assert!(resolve_needs_review(
+        &pool,
+        order_id,
+        first.invoice,
+        ReviewOutcome::Refunded,
+        &refs[2],
+        "operator",
+        at(4),
+    )
+    .await
+    .expect("fresh third refund resolves"));
+    assert!(review_queue(&f).await.is_empty());
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
