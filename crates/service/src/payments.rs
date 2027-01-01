@@ -249,6 +249,10 @@ pub const PAYKIT_STATUS_CONTRACT: &str = "paykit.bitcoin_status/v2";
 /// record — never supplied by any peer (design §B.8.8).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PaykitObservation {
+    /// The validated status of this Bitcoin invoice also offers USDT.
+    /// This identifies an older released Paykit bind without changing its audit record.
+    #[serde(skip)]
+    pub also_offered_usdt: bool,
     /// The Bitcoin txid, or the Arbitrum transaction hash of a USDT leg.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txid: Option<String>,
@@ -378,6 +382,7 @@ impl PaykitUsdtObservation {
     /// The observation as the shared observation facts carry it.
     pub fn as_observation(&self) -> PaykitObservation {
         PaykitObservation {
+            also_offered_usdt: false,
             txid: Some(self.tx_hash.clone()),
             observed_sats: None,
             confirmations: Some(self.confirmations),
@@ -613,6 +618,7 @@ pub enum PaykitRequestError {
 
 /// The USDT leg a status carries, once its multi-asset fields agree.
 struct StatusEcho {
+    usdt_offered: bool,
     usdt: Option<PaykitUsdtObservation>,
     paid_asset: Option<AcceptedAsset>,
 }
@@ -2300,6 +2306,7 @@ impl PaykitClient {
                     late_settlement: !bitcoin.paid_on_time || payment_state == Some("expired"),
                     payment_deadline: body.payment_deadline,
                     observation: PaykitObservation {
+                        also_offered_usdt: multi_asset.usdt_offered,
                         txid: Some(bitcoin.txid),
                         observed_sats: Some(bitcoin.observed_sats),
                         confirmations: Some(bitcoin.confirmations),
@@ -2363,18 +2370,19 @@ impl PaykitClient {
     /// needs USDT in the offer, and `paid_asset` must name a rail whose own
     /// object is a verified, matched, on-time payment.
     fn multi_asset_echo(&self, body: &MarketplaceStatusBody) -> Result<StatusEcho, ()> {
-        match (&body.accepted_assets, &body.payment_amounts) {
-            (None, None) => {}
+        let usdt_offered = match (&body.accepted_assets, &body.payment_amounts) {
+            (None, None) => false,
             (Some(accepted), Some(amounts)) => {
                 let offered = offered_assets_from_wire(accepted, amounts).ok_or(())?;
-                if body.usdt_arbitrum.is_some() && offered.usdt_units.is_none() {
-                    return Err(());
-                }
                 if body.bitcoin.is_some() && offered.btc_sats.is_none() {
                     return Err(());
                 }
+                offered.usdt_units.is_some()
             }
             _ => return Err(()),
+        };
+        if body.usdt_arbitrum.is_some() && !usdt_offered {
+            return Err(());
         }
         let usdt = body
             .usdt_arbitrum
@@ -2433,7 +2441,11 @@ impl PaykitClient {
             .paid_asset
             .as_deref()
             .and_then(AcceptedAsset::from_wire);
-        Ok(StatusEcho { usdt, paid_asset })
+        Ok(StatusEcho {
+            usdt_offered,
+            usdt,
+            paid_asset,
+        })
     }
 
     /// Polls the payment status for one order reference against the strict

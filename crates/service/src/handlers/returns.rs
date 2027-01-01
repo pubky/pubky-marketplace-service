@@ -560,6 +560,15 @@ pub async fn record_external_refund(
     } else {
         None
     };
+    if crate::paykit_attempts::operator_recorded_refund(tx, &order, &payload.transaction_id).await?
+    {
+        return Ok(Err(CommandFailure::refused_with_reason(
+            crate::refusal_audit::RefusalKind::InvalidCommand,
+            ErrorCode::InvalidCommand,
+            "This reference already records a refund of another payment on this request.",
+            REASON_REFUND_TRANSACTION_ALREADY_RECORDED,
+        )));
+    }
     // One Arbitrum transaction is evidence for one order's refund: a hash
     // already recorded on another order would read as checked there too.
     if usdt_destination.is_some() {

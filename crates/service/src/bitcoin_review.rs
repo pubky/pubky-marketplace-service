@@ -1257,6 +1257,14 @@ async fn resolve_bitcoin_payment_inner(
             ReviewReason::RefundRequired,
             REFUND_REQUIRED_PAID_MESSAGE,
         ),
+        Err(ResolutionFailure::RefundAlreadyRecorded) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidCommand,
+            ReviewReason::InvalidRefundReference,
+            "This reference already records a refund of another payment on this request.",
+        ),
         Err(ResolutionFailure::RefundPaymentUnknown) => audited_resolve_refusal(
             &state,
             &actor.0,
@@ -1315,6 +1323,8 @@ pub(crate) enum ResolutionFailure {
     RefundRequired,
     /// No amount received was recorded, so a refund has none to follow.
     RefundPaymentUnknown,
+    /// An operator used this reference for a different payment on the same request.
+    RefundAlreadyRecorded,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
     Internal(String, String),
@@ -2754,6 +2764,16 @@ async fn apply_refunded_effects(
     input: &ResolutionInput<'_>,
     sample_now: impl FnOnce() -> DateTime<Utc>,
 ) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
+    if let Some(reference) = input.refund_reference {
+        if crate::paykit_attempts::operator_recorded_refund(tx, order, reference)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("operator refund lookup".into(), e.to_string())
+            })?
+        {
+            return Err(ResolutionFailure::RefundAlreadyRecorded);
+        }
+    }
     let (current, now) = if order.state == "pending_payment" {
         cancel_held_order(
             tx,

@@ -73,7 +73,7 @@ pub(crate) async fn record_released_attempt(
          bitcoin_quote_currency, bitcoin_quote_exponent, bitcoin_quote_spread_bps, \
          usd_conversion_pair, usd_conversion_source, usd_conversion_usd_rate, \
          usd_conversion_currency_rate, usd_conversion_fetched_at, usd_conversion_cents, \
-         released_at) \
+         released_at, bound_method) \
          SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, paykit_stack_id, \
          paykit_stack_endpoint, paykit_payment_reference, paykit_operation_id, \
          paykit_payment_window_seconds, paykit_asset, paykit_total_sats, paykit_expires_at, \
@@ -82,7 +82,8 @@ pub(crate) async fn record_released_attempt(
          bitcoin_quoted_sats, bitcoin_quote_expires_at, bitcoin_quote_currency, \
          bitcoin_quote_exponent, bitcoin_quote_spread_bps, usd_conversion_pair, \
          usd_conversion_source, usd_conversion_usd_rate, usd_conversion_currency_rate, \
-         usd_conversion_fetched_at, usd_conversion_cents, $2 FROM orders \
+         usd_conversion_fetched_at, usd_conversion_cents, $2, \
+         CASE WHEN payment_method IN ('bitcoin', 'paykit') THEN payment_method END FROM orders \
          WHERE id = $1 AND paykit_invoice_id IS NOT NULL AND paykit_api IS NOT NULL \
          AND (paykit_total_sats > 0 OR paykit_amount_minor > 0) \
          AND ((paykit_api = 'fork' AND paykit_stack_id IS NOT NULL AND paykit_stack_endpoint IS NOT NULL) \
@@ -501,6 +502,7 @@ async fn hold_released_usdt_for_review(
 #[derive(Debug, sqlx::FromRow)]
 struct ReleasedPins {
     state: String,
+    bound_method: Option<String>,
     reference: Option<String>,
     paykit_api: String,
     stack_id: Option<String>,
@@ -662,7 +664,7 @@ async fn route_released_settlement(
         anyhow::bail!("released paykit attempt names a missing order");
     };
     let pins: Option<ReleasedPins> = sqlx::query_as(
-        "SELECT state, reference, paykit_api, stack_id, stack_endpoint, payment_reference, \
+        "SELECT state, bound_method, reference, paykit_api, stack_id, stack_endpoint, payment_reference, \
          operation_id, payment_window_seconds, asset, total_sats, expires_at, \
          prepare_expires_at, allocation_mode, address_fingerprint, bitcoin_quote_rate, \
          bitcoin_quote_source, bitcoin_quote_fetched_at, bitcoin_quoted_sats, \
@@ -749,11 +751,6 @@ async fn route_released_settlement(
 
     let pays_by_itself =
         on_time && amount_matched && nothing_chosen_since(&mut tx, attempt).await?;
-    // Only a request bound through `paykit` is in US dollars. It can also be
-    // paid in USDT, so keep the order on `paykit` and record its settlement
-    // rail even when the Bitcoin goes through seller review, so a later USDT
-    // payment on the same request is still polled and held for an operator.
-    let bound_through_paykit = identity.asset.as_deref() == Some("USD");
 
     // The order's other attempt, if it has one, is released in the paid
     // attempt's place and stays watched. A still-preparing one is never
@@ -765,10 +762,13 @@ async fn route_released_settlement(
             crate::handlers::cancellation::void_preparing_request(&mut tx, order.id, now).await?;
         }
     }
+    // Only a Paykit bind can request USD or offer USDT. Before 0121 those
+    // are the only positive signals. Otherwise keep the legacy Bitcoin
+    // projection, regardless of what the buyer chose for a later invoice.
     sqlx::query(
         "UPDATE orders SET \
-         payment_method = CASE WHEN payment_method = 'paykit' OR $27 THEN 'paykit' \
-             ELSE 'bitcoin' END, \
+         payment_method = COALESCE($27, CASE WHEN $26 = 'USD' OR $28 \
+             THEN 'paykit' ELSE 'bitcoin' END), \
          paykit_invoice_id = $2, paykit_api = $22, \
          paykit_request_reference = $3, paykit_stack_id = $4, paykit_stack_endpoint = $5, \
          paykit_total_sats = $6, paykit_expires_at = $7, paykit_prepare_expires_at = $8, \
@@ -815,7 +815,8 @@ async fn route_released_settlement(
     .bind(&identity.operation_id)
     .bind(identity.payment_window_seconds)
     .bind(&identity.asset)
-    .bind(bound_through_paykit)
+    .bind(&pins.bound_method)
+    .bind(observation.also_offered_usdt)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -1164,7 +1165,14 @@ pub async fn resolve_needs_review(
              with the refund reference"
         );
     }
-    if outcome == ReviewOutcome::Refunded && refund_note_recorded_before(observation.as_ref(), note)
+    let seller_refund = order
+        .as_ref()
+        .filter(|order| order.paykit_invoice_id == Some(invoice_id))
+        .and_then(|order| order.external_refund.as_ref())
+        .and_then(|refund| refund["transaction_id"].as_str());
+    if outcome == ReviewOutcome::Refunded
+        && (same_refund(seller_refund, note)
+            || refund_note_recorded_before(observation.as_ref(), note))
     {
         tx.rollback().await?;
         let is_finality = observation
@@ -1220,21 +1228,44 @@ pub async fn resolve_needs_review(
     Ok(resolved.rows_affected() == 1)
 }
 
+/// The caller holds the order lock, as does the operator recording a refund.
+/// A new payment can move a previous refund into the observation's history.
+pub(crate) async fn operator_recorded_refund(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+    reference: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(invoice_id) = order.paykit_invoice_id else {
+        return Ok(false);
+    };
+    let entry: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT CASE WHEN resolution_outcome = 'refunded' THEN resolution_note END, observation \
+         FROM paykit_superseded_attempts WHERE order_id = $1 AND invoice_id = $2",
+    )
+    .bind(order.id)
+    .bind(invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(entry.is_some_and(|(note, observation)| {
+        same_refund(note.as_deref(), reference)
+            || refund_note_recorded_before(observation.as_ref(), reference)
+    }))
+}
+
+fn same_refund(recorded: Option<&str>, reference: &str) -> bool {
+    recorded.is_some_and(|value| value.trim().eq_ignore_ascii_case(reference.trim()))
+}
+
 /// Whether `note` was already recorded as a refund reference on an earlier
 /// resolution anywhere in `observation`'s `held_before` chain.
 fn refund_note_recorded_before(observation: Option<&serde_json::Value>, note: &str) -> bool {
-    let note = note.trim();
     let mut held = observation.and_then(|obs| obs.get("held_before"));
     while let Some(before) = held {
         let refunded = before
             .get("resolution_outcome")
             .and_then(serde_json::Value::as_str)
             == Some("refunded");
-        let same_note = before
-            .get("resolution_note")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|recorded| recorded.trim().eq_ignore_ascii_case(note));
-        if refunded && same_note {
+        if refunded && same_refund(before["resolution_note"].as_str(), note) {
             return true;
         }
         held = before

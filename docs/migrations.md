@@ -1002,6 +1002,7 @@ assume it is free:
 | 0118 | `0118_usdt_payment_address.sql` | `orders.payment_address`, the Arbitrum address a USDT payment came from |
 | 0119 | `0119_usdt_used_elsewhere_review.sql` | allows the `used_elsewhere` review reason on payments and notifications; the service doesn't write it |
 | 0120 | `0120_orders_usdt_transfer_idx.sql` | the index on the transfer hash of orders paid in USDT through Paykit |
+| 0121 | `0121_paykit_released_method.sql` | `paykit_superseded_attempts.bound_method`, the buyer’s choice when a request is released |
 
 This table describes unmerged work and goes stale as pull requests land; trust
 `crates/service/migrations/` on `main` over it. sqlx does not reject two files
