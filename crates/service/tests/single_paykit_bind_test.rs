@@ -1220,6 +1220,8 @@ async fn on_an_rc16_upstream_the_paykit_bind_is_the_legacy_sats_request(pool: Pg
     assert_eq!(restored.paykit_invoice_id, Some(invoice));
     assert_eq!(restored.payment_method.as_deref(), Some("paykit"));
     assert_eq!(restored.payment_asset.as_deref(), Some("BTC"));
+    let view = read_order(&f, &f.buyer.token, &second.order.order_id).await;
+    assert_eq!(view["payment_quote_basis"], json!("fixed_rate"));
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -8482,6 +8484,72 @@ async fn close_review(
     .await
 }
 
+async fn cancel_for_usdt_refund(f: &Fixture, active: &Active) {
+    let order_id = &active.order.order_id;
+    let (status, body) = confirm_refund_address(f, order_id, 41).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cancel_order(f, active).await;
+    let revision = facts(&f.app.pool, order_id).await.revision;
+    let (status, body) = execute(
+        &f.app,
+        &f.seller.token,
+        &order_command("order.cancel_approve", order_id, revision, json!({}), 42),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn seller_can_record_the_refund_that_closed_the_usdt_finality_review(pool: PgPool) {
+    refund_order_and_close_finality(pool, true).await;
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn operator_can_close_the_usdt_finality_review_with_the_sellers_refund(pool: PgPool) {
+    refund_order_and_close_finality(pool, false).await;
+}
+
+async fn refund_order_and_close_finality(pool: PgPool, operator_first: bool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = paid_with_unfinal_usdt(&f).await;
+    let order_id = &active.order.order_id;
+    assert_eq!(escalate_after(&f, 8).await, 1);
+    cancel_for_usdt_refund(&f, &active).await;
+    let hash = new_refund_hash();
+    let seller = async {
+        let (status, body) = record_refund(&f, order_id, TOTAL_CENTS, &hash, 43).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    let operator = async {
+        assert!(resolve_needs_review(
+            &pool,
+            uuid(order_id),
+            active.invoice,
+            ReviewOutcome::Refunded,
+            &hash,
+            "operator",
+            Utc::now(),
+        )
+        .await
+        .expect("closes the finality review"));
+    };
+    if operator_first {
+        operator.await;
+        seller.await;
+    } else {
+        seller.await;
+        operator.await;
+    }
+    let order = read_order(&f, &f.seller.token, order_id).await;
+    assert_eq!(order["state"], "refunded_external");
+    assert_eq!(order["external_refund"]["transaction_id"], hash);
+    let entries = released_requests(&pool, order_id).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["state"], "resolved");
+    assert_eq!(entries[0]["resolution_outcome"], "refunded");
+    assert_eq!(entries[0]["resolution_note"], hash);
+}
+
 /// The entry of a second payment keeps what it holds and names the missing
 /// finality. Closing it leaves the finality to check.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -8505,9 +8573,7 @@ async fn usdt_finality_beside_a_second_payment_still_goes_to_an_operator(pool: P
         .await
         .expect_err("confirmed money closes only as refunded");
 
-    assert!(close_review(&f, &active, ReviewOutcome::Refunded)
-        .await
-        .expect("resolves"));
+    operator_refunds(&pool, &active.order.order_id).await;
     assert_eq!(escalate_after(&f, 9).await, 1);
     assert_finality_entry_over_refund(&review_queue(&f).await);
     assert!(close_review(&f, &active, ReviewOutcome::Dismissed)
@@ -8524,6 +8590,21 @@ async fn usdt_finality_beside_a_second_payment_still_goes_to_an_operator(pool: P
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["reason"], json!("payment_not_final"));
+
+    // This earlier refund belongs to the second payment even though its entry
+    // also reported overdue finality on the order's own transfer.
+    let order_id = &active.order.order_id;
+    let entries = released_requests(&pool, order_id).await;
+    let hash = entries[0]["observation"]["held_before"]["resolution_note"]
+        .as_str()
+        .expect("refund of the second payment");
+    cancel_for_usdt_refund(&f, &active).await;
+    let (status, body) = record_refund(&f, order_id, TOTAL_CENTS, hash, 43).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"]["reason"],
+        "refund_transaction_already_recorded"
+    );
 }
 
 /// The finality entry of an order whose second payment was refunded before.

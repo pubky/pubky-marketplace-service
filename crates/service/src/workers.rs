@@ -63,7 +63,9 @@ use crate::locks::{
     BindingRefusal, LocksClientBinding, LocksLookupOutcome, LocksRuntime, LocksTaskStatus,
 };
 use crate::model::{ListingRow, PaymentRow};
-use crate::payment_attempt::{AcceptedAsset, OfferedAssets, PaymentAsset, PaymentTerms};
+use crate::payment_attempt::{
+    AcceptedAsset, OfferedAssets, PaymentAsset, PaymentTerms, QuoteBasis,
+};
 use crate::payments::{
     ActivationTerms, PaykitClient, PaykitCommandError, PaykitLifecycleTarget, PaykitStatusOutcome,
     PaykitStatusSource, PaykitUsdtObservation,
@@ -2861,9 +2863,16 @@ pub(crate) async fn record_settlement_rail(
     else {
         return Ok(());
     };
-    let Some(terms) = PaymentTerms::settled(denomination, asset, amount) else {
+    let Some(mut terms) = PaymentTerms::settled(denomination, asset, amount) else {
         return Ok(());
     };
+    // A restored legacy request named satoshis even for a price quoted from fiat.
+    if order.paykit_amount_minor.is_none()
+        && terms.quote_basis == QuoteBasis::Native
+        && order.bitcoin_quoted_sats.is_some()
+    {
+        terms.quote_basis = QuoteBasis::FixedRate;
+    }
     if terms.store(tx, order_id).await? && asset == AcceptedAsset::Usdt {
         sqlx::query(
             "UPDATE payments SET amount_minor = $2, currency = 'USDT', exponent = 6, \

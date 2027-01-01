@@ -35,7 +35,7 @@ Starting with migration 0121, each new attempt records the buyer's original meth
 
 A request has one row. A payment that comes after another one was held there, resolved or not, takes its place and moves the row to `needs_review` again. `observation.held_before` then has the earlier payment, with its `review_reason` and its resolution, if any.
 
-Use a distinct refund reference for each payment. On the same invoice, a reference the seller already recorded cannot close an operator entry. A reference the operator recorded, including one under `held_before`, cannot close the seller's refund either.
+Use a distinct refund reference for each payment, including payments under `held_before`, but the seller and operator can record the same refund hash in either order for the order's own transfer (`detected_unconfirmed` with an `observation.status` starting with `usdt_finality_`).
 
 A USDT transfer held as `payment_settled` or `other_rail` counts for that request, also under `held_before` and after its refund. It pays no other order and no other request of the same order, it isn't held for a second one, and a review of it on another order ends. A transfer of the same transaction with another amount is another one. With the same amount it is another one if Paykit has credited both, or if it has credited neither and names an address (`payment_address`) for both.
 

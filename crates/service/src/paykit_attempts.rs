@@ -1170,16 +1170,12 @@ pub async fn resolve_needs_review(
         .filter(|order| order.paykit_invoice_id == Some(invoice_id))
         .and_then(|order| order.external_refund.as_ref())
         .and_then(|refund| refund["transaction_id"].as_str());
+    let is_finality = reviews_order_finality(Some(&reason), observation.as_ref());
     if outcome == ReviewOutcome::Refunded
-        && (same_refund(seller_refund, note)
+        && ((!is_finality && same_refund(seller_refund, note))
             || refund_note_recorded_before(observation.as_ref(), note))
     {
         tx.rollback().await?;
-        let is_finality = observation
-            .as_ref()
-            .and_then(|obs| obs.get("status"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|status| status.starts_with("usdt_finality_"));
         if is_finality {
             anyhow::bail!(
                 "this refund is already recorded for an earlier payment of the request. The entry \
@@ -1238,18 +1234,37 @@ pub(crate) async fn operator_recorded_refund(
     let Some(invoice_id) = order.paykit_invoice_id else {
         return Ok(false);
     };
-    let entry: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT CASE WHEN resolution_outcome = 'refunded' THEN resolution_note END, observation \
-         FROM paykit_superseded_attempts WHERE order_id = $1 AND invoice_id = $2",
-    )
-    .bind(order.id)
-    .bind(invoice_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(entry.is_some_and(|(note, observation)| {
-        same_refund(note.as_deref(), reference)
-            || refund_note_recorded_before(observation.as_ref(), reference)
+    let entry: Option<(Option<String>, Option<String>, Option<serde_json::Value>)> =
+        sqlx::query_as(
+            "SELECT CASE WHEN resolution_outcome = 'refunded' THEN resolution_note END, \
+                    review_reason, observation \
+             FROM paykit_superseded_attempts WHERE order_id = $1 AND invoice_id = $2",
+        )
+        .bind(order.id)
+        .bind(invoice_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(entry.is_some_and(|(note, reason, observation)| {
+        (same_refund(note.as_deref(), reference)
+            && !reviews_order_finality(reason.as_deref(), observation.as_ref()))
+            || earlier_refunds(observation.as_ref()).any(|before| {
+                same_refund(before["resolution_note"].as_str(), reference)
+                    && !reviews_order_finality(
+                        before["review_reason"].as_str(),
+                        before.get("observation"),
+                    )
+            })
     }))
+}
+
+/// An overdue finality review concerns the order's own transfer. A separate
+/// payment may mention it under `finality_overdue` but still needs its own refund.
+fn reviews_order_finality(reason: Option<&str>, observation: Option<&serde_json::Value>) -> bool {
+    reason == Some("detected_unconfirmed")
+        && observation
+            .and_then(|obs| obs.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| status.starts_with("usdt_finality_"))
 }
 
 fn same_refund(recorded: Option<&str>, reference: &str) -> bool {
@@ -1259,20 +1274,15 @@ fn same_refund(recorded: Option<&str>, reference: &str) -> bool {
 /// Whether `note` was already recorded as a refund reference on an earlier
 /// resolution anywhere in `observation`'s `held_before` chain.
 fn refund_note_recorded_before(observation: Option<&serde_json::Value>, note: &str) -> bool {
-    let mut held = observation.and_then(|obs| obs.get("held_before"));
-    while let Some(before) = held {
-        let refunded = before
-            .get("resolution_outcome")
-            .and_then(serde_json::Value::as_str)
-            == Some("refunded");
-        if refunded && same_refund(before["resolution_note"].as_str(), note) {
-            return true;
-        }
-        held = before
-            .get("observation")
-            .and_then(|obs| obs.get("held_before"));
-    }
-    false
+    earlier_refunds(observation).any(|before| same_refund(before["resolution_note"].as_str(), note))
+}
+
+fn earlier_refunds(
+    observation: Option<&serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let first = observation.and_then(|obs| obs.get("held_before"));
+    std::iter::successors(first, |before| before["observation"].get("held_before"))
+        .filter(|before| before["resolution_outcome"] == "refunded")
 }
 
 #[cfg(test)]
