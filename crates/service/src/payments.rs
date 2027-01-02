@@ -416,6 +416,9 @@ pub enum PaykitStatusOutcome {
     /// the worker can keep polling through the bounded late-observation tail.
     ActiveUndetected {
         payment_deadline: chrono::DateTime<chrono::Utc>,
+        /// The Bitcoin payment the status still names although no block has it:
+        /// it is gone, or too small and late.
+        unconfirmed_bitcoin: Option<String>,
     },
     /// The request was rejected or canceled before its deadline and no payment
     /// was seen. It is canceled when the seller disconnected Paykit and came
@@ -2265,7 +2268,10 @@ impl PaykitClient {
             .usdt_arbitrum
             .is_some_and(|usdt| usdt.not_credited.as_deref() == Some("used_elsewhere"));
         let bitcoin_outcome = match body.bitcoin {
-            None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected { payment_deadline },
+            None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected {
+                payment_deadline,
+                unconfirmed_bitcoin: None,
+            },
             None => {
                 return match body.payment_state.as_deref() {
                     Some("undetected")
@@ -2274,7 +2280,10 @@ impl PaykitClient {
                         (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
                     }
                     Some("undetected" | "expired") => (
-                        PaykitStatusOutcome::ActiveUndetected { payment_deadline },
+                        PaykitStatusOutcome::ActiveUndetected {
+                            payment_deadline,
+                            unconfirmed_bitcoin: None,
+                        },
                         delivery,
                     ),
                     _ => (PaykitStatusOutcome::Unavailable, delivery),
@@ -2343,9 +2352,10 @@ impl PaykitClient {
                                 facts,
                             }
                         }
-                        Some("undetected" | "expired") => {
-                            PaykitStatusOutcome::ActiveUndetected { payment_deadline }
-                        }
+                        Some("undetected" | "expired") => PaykitStatusOutcome::ActiveUndetected {
+                            payment_deadline,
+                            unconfirmed_bitcoin: facts.observation.txid,
+                        },
                         _ => PaykitStatusOutcome::Unavailable,
                     }
                 }

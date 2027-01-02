@@ -6775,6 +6775,7 @@ async fn a_slow_delivery_report_after_a_refusal_is_dropped(pool: PgPool) {
         report: Mutex::new(Some((
             PaykitStatusOutcome::ActiveUndetected {
                 payment_deadline: first.deadline,
+                unconfirmed_bitcoin: None,
             },
             Some(PaykitDeliveryState::Delivered),
         ))),
@@ -10471,6 +10472,259 @@ async fn a_slow_report_does_not_reopen_a_review_the_seller_closed(pool: PgPool) 
         assert_eq!(Some(now), closed, "{case}");
         let held = if bitcoin { vec![BTC_TXID] } else { vec![] };
         assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
+    }
+}
+
+/// The transaction of the buyer's n-th Bitcoin payment.
+fn bitcoin_txid(n: u8) -> String {
+    format!("{n:064}")
+}
+
+/// Reports the buyer's n-th Bitcoin payment alone, on time.
+fn report_nth_bitcoin(f: &Fixture, active: &Active, n: u8, confirmations: u32, matched: bool) {
+    let mut bitcoin = bitcoin_leg(confirmations, matched);
+    bitcoin["txid"] = json!(bitcoin_txid(n));
+    if !matched {
+        bitcoin["observed_sats"] = json!(quoted_sats() - 1_000);
+    }
+    let report = status_body(
+        active.invoice,
+        active.deadline,
+        StatusSpec {
+            payment_state: if confirmations > 0 {
+                "confirmed"
+            } else {
+                "detected"
+            },
+            bitcoin: Some(bitcoin),
+            usdt: None,
+            paid_asset: matched.then_some("BTC"),
+        },
+    );
+    f.paykit.set_marketplace_status(active.invoice, report);
+}
+
+/// An order in review because its first Bitcoin payment is short.
+async fn short_bitcoin_in_review(f: &Fixture) -> Active {
+    let active = active_order(f).await;
+    report_nth_bitcoin(f, &active, 1, 1, false);
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    assert_eq!(
+        payment_and_reason(&f.app.pool, &active.order.order_id).await,
+        ("manual_review".into(), Some("amount_mismatch".into()))
+    );
+    active
+}
+
+/// A buyer whose first Bitcoin payment was short pays again. Each further
+/// payment in a block reaches an operator once, whether the seller has closed
+/// the review or not and however they did. The order keeps the first payment
+/// and the decision. Polls end two weeks after the review, as for USDT.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_second_bitcoin_payment_after_a_short_one_reaches_an_operator(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for outcome in [None, Some("paid"), Some("refunded"), Some("abandoned")] {
+        let active = short_bitcoin_in_review(&f).await;
+        let order_id = &active.order.order_id;
+        if let Some(outcome) = outcome {
+            let mut resolution = json!({ "outcome": outcome, "reason": "checked my wallet" });
+            if outcome == "refunded" {
+                resolution["external_refund_reference"] =
+                    json!(format!("{0}{0}", active.invoice.simple()));
+            }
+            let key = Some(Uuid::new_v4());
+            let (status, body) =
+                resolve_call(&f.app, &f.seller.token, order_id, key, &resolution).await;
+            assert_eq!(status, StatusCode::OK, "{outcome:?}: {body}");
+        }
+        let decided = (
+            facts(&pool, order_id).await.state,
+            payment_and_reason(&pool, order_id).await,
+            stored_observation(&pool, order_id).await,
+            receipts(&pool, order_id).await,
+        );
+
+        let later = active.deadline + Duration::days(3);
+        let (second, third) = (bitcoin_txid(2), bitcoin_txid(3));
+        for (hour, n, confirmations, held) in [
+            (0, 2, 0, vec![]),
+            (1, 2, 1, vec![&second]),
+            (2, 2, 2, vec![&second]),
+            (3, 1, 9, vec![&second]),
+            (4, 3, 1, vec![&third, &second]),
+            (5, 2, 5, vec![&third, &second]),
+        ] {
+            report_nth_bitcoin(&f, &active, n, confirmations, n != 1);
+            poll_now(&f.app, later + Duration::hours(hour)).await;
+            assert_eq!(
+                with_operator(&pool, order_id)
+                    .await
+                    .iter()
+                    .collect::<Vec<_>>(),
+                held,
+                "{outcome:?}, hour {hour}"
+            );
+        }
+
+        report_nth_bitcoin(&f, &active, 4, 1, true);
+        poll_now(&f.app, at(2) + Duration::days(14)).await;
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [third, second],
+            "{outcome:?}: not polled any more"
+        );
+        let now = (
+            facts(&pool, order_id).await.state,
+            payment_and_reason(&pool, order_id).await,
+            stored_observation(&pool, order_id).await,
+            receipts(&pool, order_id).await,
+        );
+        assert_eq!(now, decided, "{outcome:?}");
+    }
+}
+
+/// A payment that no block had yet can be replaced with a higher fee. The one
+/// that gets into a block is then the order's own. One after it is a second one.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_replaced_bitcoin_payment_is_no_second_one(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    for closed in [false, true] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        report_nth_bitcoin(&f, &active, 1, 0, true);
+        poll_now(&f.app, at(1)).await;
+        let over = at(1) + Duration::hours(25);
+        if closed {
+            give_bitcoin_up(&f, order_id, over).await;
+        } else {
+            let routed =
+                marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+                    &f.app.state,
+                    over,
+                )
+                .await
+                .expect("window reaper runs");
+            assert_eq!(routed, 1);
+        }
+
+        for (hours, n, held) in [
+            (1, 2, vec![]),
+            (2, 2, vec![]),
+            (3, 3, vec![bitcoin_txid(3)]),
+        ] {
+            report_nth_bitcoin(&f, &active, n, 1, true);
+            poll_now(&f.app, over + Duration::hours(hours)).await;
+            assert_eq!(
+                with_operator(&pool, order_id).await,
+                held,
+                "closed {closed}, payment {n}"
+            );
+        }
+    }
+}
+
+/// A block can be undone, and the payment in it replaced. The payment that gets
+/// into a block instead is no second one, unless the first one comes back.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_that_replaces_a_payment_without_its_block_is_no_second_one(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for without_block in ["detected", "undetected", "expired"] {
+        let active = short_bitcoin_in_review(&f).await;
+        let order_id = &active.order.order_id;
+        let mut lost = short_bitcoin_mined_late(&active);
+        lost["payment_state"] = json!(without_block);
+        lost["bitcoin"]["txid"] = json!(bitcoin_txid(1));
+        lost["bitcoin"]["confirmations"] = json!(0);
+        f.paykit.set_marketplace_status(active.invoice, lost);
+        poll_now(&f.app, at(2)).await;
+
+        for (poll, n, held) in [
+            (3, 2, vec![]),
+            (4, 1, vec![]),
+            (5, 2, vec![bitcoin_txid(2)]),
+        ] {
+            report_nth_bitcoin(&f, &active, n, 1, n != 1);
+            poll_now(&f.app, at(poll)).await;
+            assert_eq!(
+                with_operator(&pool, order_id).await,
+                held,
+                "{without_block}, poll {poll}"
+            );
+        }
+        let shown = stored_observation(&pool, order_id).await;
+        assert_eq!(shown["txid"], json!(bitcoin_txid(1)), "{without_block}");
+        assert_eq!(shown["confirmations"], json!(1), "{without_block}");
+    }
+}
+
+/// Each Bitcoin payment in a block beside the USDT that paid an order is one of
+/// its own, and an operator gets it once.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn every_bitcoin_payment_beside_a_paid_order_reaches_an_operator_once(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    let leg = usdt_leg(1, true, true, true);
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, leg.clone()),
+    );
+    poll_now(&f.app, at(1)).await;
+    assert_eq!(facts(&pool, order_id).await.state, "paid");
+
+    let (first, second) = (bitcoin_txid(1), bitcoin_txid(2));
+    for (poll, n, confirmations, held) in [
+        (2, 1, 1, vec![&first]),
+        (3, 1, 2, vec![&first]),
+        (4, 2, 0, vec![&first]),
+        (5, 2, 1, vec![&second, &first]),
+        (6, 1, 5, vec![&second, &first]),
+    ] {
+        let mut report = bitcoin_beside(&active, Some(leg.clone()), "USDT");
+        report["bitcoin"]["txid"] = json!(bitcoin_txid(n));
+        report["bitcoin"]["confirmations"] = json!(confirmations);
+        f.paykit.set_marketplace_status(active.invoice, report);
+        poll_now(&f.app, at(poll)).await;
+        assert_eq!(
+            with_operator(&pool, order_id)
+                .await
+                .iter()
+                .collect::<Vec<_>>(),
+            held,
+            "poll {poll}"
+        );
+    }
+    assert_eq!(facts(&pool, order_id).await.state, "paid");
+}
+
+/// The seller deals with both payments that a review names. Another Bitcoin
+/// payment is an operator's.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn only_bitcoin_that_a_review_of_both_rails_does_not_name_reaches_an_operator(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for paid_first in ["BTC", "USDT"] {
+        for paid in [false, true] {
+            let case = format!("{paid_first} first, paid {paid}");
+            let mut leg = usdt_leg(1, true, true, true);
+            let active = both_rails_in_review(&f, leg.clone(), Some(paid_first)).await;
+            let order_id = &active.order.order_id;
+            if paid {
+                resolve_review(&f, order_id, "paid").await;
+            }
+            poll_now(&f.app, at(2)).await;
+            assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
+
+            leg["tx_hash"] = json!(transfer_for(&active));
+            let mut report = bitcoin_beside(&active, Some(leg), paid_first);
+            report["bitcoin"]["txid"] = json!(bitcoin_txid(2));
+            f.paykit.set_marketplace_status(active.invoice, report);
+            poll_now(&f.app, at(3)).await;
+            assert_eq!(
+                with_operator(&pool, order_id).await,
+                [bitcoin_txid(2)],
+                "{case}"
+            );
+        }
     }
 }
 

@@ -26,7 +26,8 @@ Starting with migration 0121, each new attempt records the buyer's original meth
 `review_reason` values:
 
 - `payment_settled`: money confirmed on a released attempt after the order's payment was already confirmed, resolved, or under review. A review that the seller closed counts as resolved also after it has ended. The buyer paid twice. Also money on the order's own request that the order can't take:
-  - on the rail that did not pay it;
+  - on the rail that did not pay it, each payment once;
+  - a second Bitcoin payment in a block, after the first one went to review, open or closed in any way. Check that the first one (`paykit_observation.txid` of the order) is still in a block: if its block was undone between two polls, this one may have replaced it, and then it is the buyer's only payment;
   - another USDT transfer than the one its seller still decides about or has closed as `abandoned`;
   - once the USDT transfer in review counts for another order, every payment that comes after the seller has closed that review as `abandoned`, or after an operator got another payment of the request.
 - `other_rail`: money confirmed on a released Bitcoin attempt while another rail owns the payment: the order is bound to PayPal (or, for an order that predates the Stripe removal, Stripe), or the payment is managed by Locks (or any adapter other than `paykit` or `sandbox`). The order and payment are left untouched. USDT on a released attempt is held under this reason whatever the order's rail; if the same report shows Bitcoin on the request, `observation.bitcoin` names it, and both go back. With 0 `confirmations`, check first that a block has taken it.
