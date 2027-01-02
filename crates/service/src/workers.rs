@@ -2581,7 +2581,6 @@ struct ClaimedPaykitOrder {
     paykit_expires_at: Option<DateTime<Utc>>,
     /// [`LATEST_PAYKIT_DEADLINE`].
     latest_deadline: DateTime<Utc>,
-    paykit_allocation_mode: Option<String>,
     paykit_stack_id: Option<String>,
     paykit_stack_endpoint: Option<String>,
     /// The seller's Bitcoin confirmation option frozen at the payment start
@@ -2682,7 +2681,7 @@ async fn claim_due_paykit_orders(
              ORDER BY o.paykit_last_checked_at ASC NULLS FIRST LIMIT $3 \
              FOR UPDATE OF o SKIP LOCKED\
          ) RETURNING id, payment_id, buyer_pubky, seller_pubky, paykit_invoice_id, paykit_api, \
-         paykit_request_reference, paykit_request_state, paykit_expires_at, paykit_allocation_mode, \
+         paykit_request_reference, paykit_request_state, paykit_expires_at, \
          state = 'cancelled' AS order_cancelled, {LATEST_PAYKIT_DEADLINE} AS latest_deadline, \
          paykit_stack_id, paykit_stack_endpoint, seller_confirms_bitcoin, payment_confirmation",
     ))
