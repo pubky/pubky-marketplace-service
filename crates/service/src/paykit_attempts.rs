@@ -724,17 +724,10 @@ async fn route_released_settlement(
     // An order waiting for its seller is settling on its current attempt:
     // only the seller or the seller-window reaper may move it, so money on
     // a released attempt waits for an operator like money on a settled one.
-    // A closed review is never opened again. It left the payment `expired` if
-    // it was given up, and the payment no longer names the decision once that
-    // review has ended (`end_review_without_payment`): its own record does.
-    let decided: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM paykit_manual_resolutions WHERE order_id = $1)",
-    )
-    .bind(attempt.order_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    // A closed review is never opened again: it left the payment `expired` if
+    // it was given up.
     let settled = !matches!(payment.state.as_str(), "awaiting_entitlement" | "expired")
-        || decided
+        || crate::workers::review_decided(&mut tx, attempt.order_id).await?
         || order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation");
     if other_rail || settled {
         let reason = if settled {

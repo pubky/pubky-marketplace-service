@@ -10346,6 +10346,59 @@ async fn short_bitcoin_on_a_released_request_after_a_closed_review_ended_goes_to
     assert_eq!(review_notices(&f).await, notices);
 }
 
+/// A report read before a review opened, but applied after the seller closed
+/// it, doesn't open it again. Money that the review wasn't about goes to an
+/// operator. The order was cancelled before: closing the review of an open one
+/// cancels it, and then a report read before is dropped.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_report_does_not_reopen_a_review_the_seller_closed(pool: PgPool) {
+    for (case, bitcoin, transfer) in [
+        ("the same transfer", false, true),
+        ("Bitcoin", true, false),
+        ("both", true, true),
+    ] {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        cancel_order(&f, &active).await;
+        let usdt = transfer.then(|| {
+            let mut leg = not_credited_leg("late", false);
+            leg["tx_hash"] = json!(transfer_for(&active));
+            leg
+        });
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            status_body(
+                active.invoice,
+                active.deadline,
+                StatusSpec {
+                    payment_state: "confirmed",
+                    bitcoin: bitcoin.then(|| bitcoin_leg(3, true)),
+                    usdt,
+                    paid_asset: bitcoin.then_some("BTC"),
+                },
+            ),
+        );
+        let mut closed = None;
+        poll_slowly(&f, active.invoice, at(1), async {
+            report_late_transfer(&f, &active, None);
+            assert_eq!(poll_now(&f.app, at(2)).await, 1, "{case}");
+            resolve_review(&f, order_id, "abandoned").await;
+            let payment = payment_and_reason(&pool, order_id).await;
+            closed = Some((payment, review_notices(&f).await));
+        })
+        .await;
+
+        let now = (
+            payment_and_reason(&pool, order_id).await,
+            review_notices(&f).await,
+        );
+        assert_eq!(Some(now), closed, "{case}");
+        let held = if bitcoin { vec![BTC_TXID] } else { vec![] };
+        assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
+    }
+}
+
 /// A closed entry with no observation keeps who closed it and how.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn usdt_finality_keeps_the_resolution_of_an_entry_without_observation(pool: PgPool) {

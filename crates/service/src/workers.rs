@@ -2956,6 +2956,54 @@ async fn set_payment_finality(
     Ok(true)
 }
 
+/// Whether a review of this order is closed for good. The payment no longer says
+/// so once that review has ended ([`end_review_without_payment`]), but the
+/// decision's own record does. The caller holds the payment row, which every
+/// decision locks first.
+pub(crate) async fn review_decided(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paykit_manual_resolutions WHERE order_id = $1)",
+    )
+    .bind(order_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// Money in a report that was read before the order's review was closed. The
+/// decision stands: a payment it was about changes nothing, and any other goes
+/// to an operator. `usdt` is the transfer that `observation` shows, if any. The
+/// caller holds the payment and order rows.
+async fn hold_beside_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    observation: &crate::payments::PaykitObservation,
+    usdt: Option<&PaykitUsdtObservation>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let Some(order) = fetch_order_for_update(tx, order_id).await? else {
+        anyhow::bail!("paykit order {order_id} is missing");
+    };
+    let shown = |key: &str| {
+        order
+            .paykit_observation
+            .as_ref()
+            .and_then(|shown| shown[key].as_str())
+            .zip(observation.txid.as_deref())
+            .is_some_and(|(shown, txid)| shown.eq_ignore_ascii_case(txid))
+    };
+    let decided_on = match usdt {
+        Some(usdt) => refund_destination::is_transfer_of(&order, usdt),
+        None => shown("txid"),
+    };
+    if !decided_on && !shown("other_rail_reference") {
+        hold_for_operator(tx, &order, observation, now).await?;
+    }
+    Ok(())
+}
+
 /// Applies one confirmed paykit payment: `awaiting_entitlement → confirmed`
 /// exactly once via the shared confirmation effects; a confirmation the
 /// order can no longer accept (or an amount mismatch paykit observed) routes
@@ -3046,6 +3094,11 @@ async fn apply_confirmed_paykit_payment(
             tx.rollback().await?;
             return Ok(false);
         }
+    }
+    if review_decided(&mut tx, row.id).await? {
+        hold_beside_decision(&mut tx, row.id, facts.observation, facts.usdt, now).await?;
+        tx.commit().await?;
+        return Ok(false);
     }
     let review_notice = facts.review_notice();
     let Settlement {
@@ -3515,6 +3568,11 @@ async fn apply_confirmed_paykit_payment(
                     tx.rollback().await?;
                     return Ok(false);
                 }
+            }
+            if review_decided(&mut tx, row.id).await? {
+                hold_beside_decision(&mut tx, row.id, observation, usdt, now).await?;
+                tx.commit().await?;
+                return Ok(false);
             }
             let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
             record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?;
@@ -5007,6 +5065,12 @@ async fn apply_dual_rail_review(
         return Ok(false);
     }
     let usdt_observation = usdt.as_observation();
+    if review_decided(&mut tx, row.id).await? {
+        hold_beside_decision(&mut tx, row.id, &usdt_observation, Some(usdt), now).await?;
+        hold_beside_decision(&mut tx, row.id, &facts.observation, None, now).await?;
+        tx.commit().await?;
+        return Ok(false);
+    }
     let rail_known = paid_asset.is_some();
     let first_is_usdt = paid_asset == Some(AcceptedAsset::Usdt);
     let (first, first_matched, other) = if first_is_usdt {
