@@ -11025,9 +11025,12 @@ async fn every_payment_beside_the_one_the_seller_decides_about_reaches_an_operat
         if paid_on == "USDT" {
             leg["confirmations"] = json!(0);
             leg["finalized"] = json!(false);
-            let no_block = usdt_status(active.invoice, active.deadline, leg.clone());
+            let mut no_block = mismatched_usdt_status(&active, leg.clone());
+            no_block["payment_state"] = json!("detected");
             f.paykit.set_marketplace_status(active.invoice, no_block);
             poll_now(&f.app, at(6)).await;
+            let stored = stored_observation(&pool, order_id).await;
+            assert_eq!(stored["confirmations"], json!(0), "{case}");
             assert_gone_cannot_be_confirmed(&f, order_id).await;
         }
         f.paykit.set_marketplace_status(active.invoice, own);
@@ -11112,7 +11115,8 @@ async fn a_transfer_used_elsewhere_cannot_be_confirmed(pool: PgPool) {
     let nothing = nothing_observed(active.invoice, active.deadline);
     let mut leg = usdt_leg(0, true, true, false);
     leg["tx_hash"] = json!(transfer_for(&active));
-    let no_block = usdt_status(active.invoice, active.deadline, leg);
+    let mut no_block = mismatched_usdt_status(&active, leg);
+    no_block["payment_state"] = json!("detected");
     let mut leg = not_credited_leg("late", false);
     leg["tx_hash"] = json!(transfer_for(&active));
     let late = mismatched_usdt_status(&active, leg);
@@ -11120,11 +11124,12 @@ async fn a_transfer_used_elsewhere_cannot_be_confirmed(pool: PgPool) {
         f.paykit.set_marketplace_status(active.invoice, status);
         poll_now(&f.app, at(poll)).await;
         assert_gone_cannot_be_confirmed(&f, order_id).await;
+        let stored = stored_observation(&pool, order_id).await;
+        assert_eq!(stored["used_elsewhere"], json!(true), "poll {poll}");
+        if poll == 4 {
+            assert_eq!(stored["confirmations"], json!(0));
+        }
     }
-    assert_eq!(
-        stored_observation(&pool, order_id).await["used_elsewhere"],
-        json!(true)
-    );
 
     report_paid_by_the_transfer_for(&f, &active, &active);
     poll_now(&f.app, at(6)).await;
