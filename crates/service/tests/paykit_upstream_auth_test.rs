@@ -19,7 +19,9 @@ use common::*;
 use ed25519_dalek::{Signer, SigningKey, Verifier};
 use marketplace_service::clock::Clock;
 use marketplace_service::expiry::expire_due_reservations;
-use marketplace_service::paykit_attempts::{resolve_needs_review, ReviewOutcome};
+use marketplace_service::paykit_attempts::{
+    list_needs_review, resolve_needs_review, ListedEntry, ReviewOutcome,
+};
 use marketplace_service::payments::{
     paykit_signature_preimage, upstream_attempt_reference, upstream_operation_id, PaykitApi,
     PaykitClient, PaykitLifecycleTarget, PaykitPrepared, PaykitRequestError, PaykitStatusOutcome,
@@ -294,6 +296,22 @@ async fn the_rail_gate_reads_upstream_health_ready_in_upstream_mode() {
         Err(PaykitRequestError::Unavailable),
         "upstream answers 503 when not ready"
     );
+}
+
+/// The entry as the listing gives it now, without a version if none waits there.
+async fn listed_entry(pool: &PgPool, order_id: uuid::Uuid, invoice_id: uuid::Uuid) -> ListedEntry {
+    let version = list_needs_review(pool)
+        .await
+        .expect("queue")
+        .into_iter()
+        .find(|entry| (entry.order_id, entry.invoice_id) == (order_id, invoice_id))
+        .map(|entry| entry.version)
+        .unwrap_or_default();
+    ListedEntry {
+        order_id,
+        invoice_id,
+        version,
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -1315,8 +1333,7 @@ async fn released_upstream_lifecycle_error_is_review_not_fabricated_money(pool: 
     assert_eq!(payment, ("awaiting_entitlement".into(), None));
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        invoice_id,
+        listed_entry(&pool, order_id, invoice_id).await,
         ReviewOutcome::Dismissed,
         "upstream lifecycle inspected; no money",
         "test-operator",
