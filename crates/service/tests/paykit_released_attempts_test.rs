@@ -13,7 +13,7 @@ use common::paykit_review::{
 use common::*;
 use marketplace_service::clock::Clock;
 use marketplace_service::paykit_attempts::{
-    list_needs_review, resolve_needs_review, ReviewOutcome,
+    list_needs_review, resolve_needs_review, ListedEntry, ReviewOutcome,
 };
 use marketplace_service::payments::{attempt_reference, legacy_order_reference};
 use marketplace_service::workers::drain_outbox;
@@ -130,6 +130,22 @@ async fn released_first_attempt(
 fn late(mut status: Value) -> Value {
     status["late_settlement"] = json!(true);
     status
+}
+
+/// The entry as the listing gives it now, without a version if none waits there.
+async fn listed_entry(pool: &PgPool, order_id: Uuid, invoice_id: Uuid) -> ListedEntry {
+    let version = list_needs_review(pool)
+        .await
+        .expect("queue")
+        .into_iter()
+        .find(|entry| (entry.order_id, entry.invoice_id) == (order_id, invoice_id))
+        .map(|entry| entry.version)
+        .unwrap_or_default();
+    ListedEntry {
+        order_id,
+        invoice_id,
+        version,
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -745,8 +761,7 @@ async fn released_attempt_checks_back_off_and_a_stale_detection_escalates(pool: 
     // No money was confirmed: the operator may dismiss it.
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        first,
+        listed_entry(&pool, order_id, first).await,
         ReviewOutcome::Dismissed,
         "transaction replaced; never confirmed",
         "ops@synonym",
@@ -773,8 +788,7 @@ async fn dismissal_is_refused_then_refund_resolves(pool: &PgPool, order_id: Uuid
     let now = Utc::now();
     let refused = resolve_needs_review(
         pool,
-        order_id,
-        invoice,
+        listed_entry(pool, order_id, invoice).await,
         ReviewOutcome::Dismissed,
         "not ours",
         "ops@synonym",
@@ -798,8 +812,7 @@ async fn dismissal_is_refused_then_refund_resolves(pool: &PgPool, order_id: Uuid
     assert!(direct.is_err(), "the database refuses the dismissal too");
     assert!(resolve_needs_review(
         pool,
-        order_id,
-        invoice,
+        listed_entry(pool, order_id, invoice).await,
         ReviewOutcome::Refunded,
         "refund-txid-7a1b",
         "ops@synonym",
@@ -848,8 +861,7 @@ async fn an_operator_resolves_a_released_attempt_held_for_review(pool: PgPool) {
     assert!(
         resolve_needs_review(
             &pool,
-            order_id,
-            first,
+            listed_entry(&pool, order_id, first).await,
             ReviewOutcome::Dismissed,
             "duplicate",
             "ops",
@@ -865,8 +877,7 @@ async fn an_operator_resolves_a_released_attempt_held_for_review(pool: PgPool) {
     );
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        first,
+        listed_entry(&pool, order_id, first).await,
         ReviewOutcome::Refunded,
         "  ",
         "ops",
@@ -876,8 +887,7 @@ async fn an_operator_resolves_a_released_attempt_held_for_review(pool: PgPool) {
     .is_err());
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        first,
+        listed_entry(&pool, order_id, first).await,
         ReviewOutcome::Refunded,
         "refund-txid-9f2c",
         "ops@synonym",
@@ -905,8 +915,7 @@ async fn an_operator_resolves_a_released_attempt_held_for_review(pool: PgPool) {
     );
     assert!(!resolve_needs_review(
         &pool,
-        order_id,
-        first,
+        listed_entry(&pool, order_id, first).await,
         ReviewOutcome::Dismissed,
         "again",
         "ops",

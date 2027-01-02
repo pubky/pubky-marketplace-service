@@ -26,7 +26,7 @@ use marketplace_service::config::{Config, PaymentConfirmation};
 use marketplace_service::expiry::expire_due_reservations;
 use marketplace_service::locks::LocksRuntime;
 use marketplace_service::paykit_attempts::{
-    list_needs_review, resolve_needs_review, NeedsReview, ReviewOutcome,
+    list_needs_review, resolve_needs_review, ListedEntry, NeedsReview, ReviewOutcome,
 };
 use marketplace_service::payment_attempt::{MarketplaceAssets, MarketplaceContract};
 use marketplace_service::payments::{
@@ -479,6 +479,22 @@ fn ship(order_id: &str, revision: i64, number: u64) -> Value {
 // ---------------------------------------------------------------------------
 // The request the service sends and the offer it records
 // ---------------------------------------------------------------------------
+
+/// The entry as the listing gives it now, without a version if none waits there.
+async fn listed_entry(pool: &PgPool, order_id: Uuid, invoice_id: Uuid) -> ListedEntry {
+    let version = list_needs_review(pool)
+        .await
+        .expect("queue")
+        .into_iter()
+        .find(|entry| (entry.order_id, entry.invoice_id) == (order_id, invoice_id))
+        .map(|entry| entry.version)
+        .unwrap_or_default();
+    ListedEntry {
+        order_id,
+        invoice_id,
+        version,
+    }
+}
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn the_paykit_bind_sends_the_denomination_and_records_every_offered_asset(pool: PgPool) {
@@ -3742,8 +3758,7 @@ async fn another_transfer_beside_an_unrefunded_one_is_held_for_an_operator(pool:
             .expect("seller refund");
         resolve_needs_review(
             &pool,
-            uuid(order_id),
-            active.invoice,
+            listed_entry(&pool, uuid(order_id), active.invoice).await,
             ReviewOutcome::Refunded,
             &format!(" {} ", hash.to_ascii_uppercase()),
             "operator",
@@ -5085,8 +5100,7 @@ async fn operator_decides(pool: &PgPool, order_id: &str, outcome: ReviewOutcome)
     .expect("operator's entry");
     let resolved = resolve_needs_review(
         pool,
-        uuid(order_id),
-        invoice,
+        listed_entry(pool, uuid(order_id), invoice).await,
         outcome,
         &new_refund_hash(),
         "operator",
@@ -5478,7 +5492,11 @@ fn listed_then_refunded(pool: &PgPool, order_id: &str, invoice: Uuid) -> (Value,
         .expect("the entry");
     let invoice = invoice.to_string();
     let refund = new_refund_hash();
-    let answer = attempts_admin(pool, &["resolve", order_id, &invoice, "refunded", &refund]);
+    let version = entry["version"].as_str().expect("its version");
+    let answer = attempts_admin(
+        pool,
+        &["resolve", order_id, &invoice, version, "refunded", &refund],
+    );
     let said = String::from_utf8_lossy(&answer.stderr);
     let answer = match (answer.status.success(), said.contains("warning: ")) {
         (true, true) => "warned",
@@ -8474,8 +8492,7 @@ async fn close_review(
 ) -> anyhow::Result<bool> {
     resolve_needs_review(
         &f.app.pool,
-        uuid(&active.order.order_id),
-        active.invoice,
+        listed_entry(&f.app.pool, uuid(&active.order.order_id), active.invoice).await,
         outcome,
         "checked",
         "operator",
@@ -8523,8 +8540,7 @@ async fn refund_order_and_close_finality(pool: PgPool, operator_first: bool) {
     let operator = async {
         assert!(resolve_needs_review(
             &pool,
-            uuid(order_id),
-            active.invoice,
+            listed_entry(&pool, uuid(order_id), active.invoice).await,
             ReviewOutcome::Refunded,
             &hash,
             "operator",
@@ -9857,6 +9873,83 @@ async fn a_refund_sent_again_does_not_close_the_finality_entry(pool: PgPool) {
         .expect("finality alone can be dismissed"));
 }
 
+/// An answer to a listing closes only the entry as it was listed.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_answer_to_an_entry_that_changed_since_the_listing_is_refused(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = late_transfer_in_review(&f).await;
+    let order_id = uuid(&first.order.order_id);
+    let report = |transfer: String| {
+        let mut leg = not_credited_leg("late", false);
+        leg["tx_hash"] = json!(transfer);
+        f.paykit
+            .set_marketplace_status(first.invoice, mismatched_usdt_status(&first, leg));
+    };
+    report(second_transfer_for(&first));
+    poll_now(&f.app, at(2)).await;
+    let listed = review_queue(&f).await.remove(0);
+    let newer = new_refund_hash();
+    report(newer.clone());
+    poll_now(&f.app, at(3)).await;
+
+    let refund = format!("0x{}", "1".repeat(64));
+    let answer = resolve_needs_review(
+        &pool,
+        ListedEntry {
+            order_id,
+            invoice_id: first.invoice,
+            version: listed.version.clone(),
+        },
+        ReviewOutcome::Refunded,
+        &refund,
+        "operator",
+        at(3),
+    )
+    .await;
+
+    let waiting = review_queue(&f).await;
+    assert_eq!(
+        waiting.len(),
+        1,
+        "the newer transfer still waits: {answer:?}"
+    );
+    assert_eq!(
+        waiting[0].observation.as_ref().expect("observation")["observation"]["txid"],
+        json!(newer)
+    );
+    let refused = answer.expect_err("the entry changed");
+    assert!(refused.to_string().contains("list again"), "{refused}");
+
+    let answer_with = |version: String| {
+        let (pool, refund, invoice) = (pool.clone(), refund.clone(), first.invoice);
+        async move {
+            let outcome = ReviewOutcome::Refunded;
+            resolve_needs_review(
+                &pool,
+                ListedEntry {
+                    order_id,
+                    invoice_id: invoice,
+                    version,
+                },
+                outcome,
+                &refund,
+                "op",
+                at(3),
+            )
+            .await
+        }
+    };
+    answer_with(String::new()).await.expect_err("no version");
+    answer_with("0".repeat(16))
+        .await
+        .expect_err("another version");
+    assert_eq!(review_queue(&f).await.len(), 1);
+    assert!(answer_with(waiting[0].version.clone())
+        .await
+        .expect("the entry as listed now"));
+    assert!(review_queue(&f).await.is_empty());
+}
+
 /// Retrying an earlier refund reference is refused for a reopened `second_rail`
 /// entry as well as nested repeats deeper in `held_before`, while a fresh
 /// refund reference closes each new payment cleanly.
@@ -9884,8 +9977,7 @@ async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_ent
     poll_now(&f.app, at(2)).await;
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        first.invoice,
+        listed_entry(&pool, order_id, first.invoice).await,
         ReviewOutcome::Refunded,
         &refs[0],
         "operator",
@@ -9909,8 +10001,7 @@ async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_ent
     // Repeating refs[0] (exact or uppercase hex) must fail and keep the entry open.
     resolve_needs_review(
         &pool,
-        order_id,
-        first.invoice,
+        listed_entry(&pool, order_id, first.invoice).await,
         ReviewOutcome::Refunded,
         &refs[0],
         "operator",
@@ -9920,8 +10011,7 @@ async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_ent
     .expect_err("retrying first refund on second_rail must fail");
     resolve_needs_review(
         &pool,
-        order_id,
-        first.invoice,
+        listed_entry(&pool, order_id, first.invoice).await,
         ReviewOutcome::Refunded,
         &refs[0].to_uppercase(),
         "operator",
@@ -9934,8 +10024,7 @@ async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_ent
     // Fresh reference control: refs[1] resolves the second payment cleanly.
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        first.invoice,
+        listed_entry(&pool, order_id, first.invoice).await,
         ReviewOutcome::Refunded,
         &refs[1],
         "operator",
@@ -9957,8 +10046,7 @@ async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_ent
     for stale in [&refs[0], &refs[1]] {
         resolve_needs_review(
             &pool,
-            order_id,
-            first.invoice,
+            listed_entry(&pool, order_id, first.invoice).await,
             ReviewOutcome::Refunded,
             stale,
             "operator",
@@ -9972,8 +10060,7 @@ async fn a_refund_sent_again_does_not_close_a_reopened_second_rail_or_nested_ent
     // Fresh reference control: refs[2] resolves the third payment cleanly.
     assert!(resolve_needs_review(
         &pool,
-        order_id,
-        first.invoice,
+        listed_entry(&pool, order_id, first.invoice).await,
         ReviewOutcome::Refunded,
         &refs[2],
         "operator",

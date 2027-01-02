@@ -65,20 +65,21 @@ A released attempt is first checked on the next Paykit poll pass. After each che
 # seller, buyer, the order's state, whether the order is on this request
 # (`order_on_request`), reason, invoice total (`null` when the attempt offered no
 # Bitcoin), frozen observation (txid, confirmations, and observed sats, or for USDT
-# observed units and the payment address if Paykit named one), and when it was held.
+# observed units and the payment address if Paykit named one), when it was held,
+# and the `version` that names what the entry holds.
 cargo run -p marketplace-service --bin paykit-attempts-admin -- list
 
 # The buyer's extra payment was returned: record the external refund reference.
 # Refused for upstream_inconsistent if the order is on this request again. Warns
 # if the order is paid and the entry may be about the payment that paid it.
 PAYKIT_ADMIN_OPERATOR=<operator> cargo run -p marketplace-service --bin paykit-attempts-admin -- \
-  resolve <order_id> <invoice_id> refunded '<refund reference>'
+  resolve <order_id> <invoice_id> <version> refunded '<refund reference>'
 
 # detected_unconfirmed or upstream_inconsistent only: no money was confirmed,
 # so no refund is due. Refused for payment_settled and other_rail, which close
 # only as refunded.
 PAYKIT_ADMIN_OPERATOR=<operator> cargo run -p marketplace-service --bin paykit-attempts-admin -- \
-  resolve <order_id> <invoice_id> dismissed '<reason>'
+  resolve <order_id> <invoice_id> <version> dismissed '<reason>'
 ```
 
 For each entry:
@@ -88,4 +89,4 @@ For each entry:
 3. `detected_unconfirmed`: if the transaction was dropped or replaced, dismiss with the reason. If it has since confirmed, the buyer's money is real: have the seller refund it and resolve as `refunded` with the reference.
 4. `upstream_inconsistent`: inspect the persisted lifecycle reason and upstream state. If no money exists, or the order has come back to the request (`order_on_request`) and takes the money itself, dismiss with the operator finding; if money exists otherwise, refund it before resolving as `refunded`. If you returned money before the order came back, tell the seller before they ship, and dismiss the entry: the seller can record that refund once the order is cancelled.
 
-A resolution is recorded once for what the entry holds; return a payment under `held_before` too, unless it has a resolution there. Resolving an entry that is not waiting for review fails, and the row is left unchanged. `dismissed` is refused for `payment_settled` and `other_rail`, which close only as `refunded`; the database enforces the same rule.
+A resolution names the `version` of the entry it answers. If the entry has changed since it was listed, the resolution is refused and nothing is recorded: list again, check what waits now and answer with its version. A resolution is recorded once for what the entry holds; return a payment under `held_before` too, unless it has a resolution there. Check first that it wasn't returned already, as a return that nobody recorded before the newer payment came shows no resolution. Resolving an entry that is not waiting for review fails, and the row is left unchanged. `dismissed` is refused for `payment_settled` and `other_rail`, which close only as `refunded`; the database enforces the same rule.

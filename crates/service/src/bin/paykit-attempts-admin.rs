@@ -3,15 +3,16 @@
 //!
 //! ```text
 //! paykit-attempts-admin list
-//! paykit-attempts-admin resolve <order_id> <invoice_id> refunded <refund reference>
-//! paykit-attempts-admin resolve <order_id> <invoice_id> dismissed <reason>
+//! paykit-attempts-admin resolve <order_id> <invoice_id> <version> refunded <refund reference>
+//! paykit-attempts-admin resolve <order_id> <invoice_id> <version> dismissed <reason>
 //! ```
 //!
+//! `<version>` is the entry's `version` from `list`.
 //! `DATABASE_URL` names the database; `PAYKIT_ADMIN_OPERATOR` names the
 //! operator recorded on a resolution.
 
 use marketplace_service::paykit_attempts::{
-    list_needs_review, resolve_needs_review, ReviewOutcome,
+    list_needs_review, resolve_needs_review, ListedEntry, ReviewOutcome,
 };
 use uuid::Uuid;
 
@@ -36,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        ["resolve", order_id, invoice_id, outcome, note] => {
+        ["resolve", order_id, invoice_id, version, outcome, note] => {
             let operator = std::env::var("PAYKIT_ADMIN_OPERATOR")
                 .map_err(|_| anyhow::anyhow!("PAYKIT_ADMIN_OPERATOR is required"))?;
             let (order_id, invoice_id) = (order_id.parse::<Uuid>()?, invoice_id.parse::<Uuid>()?);
@@ -47,8 +48,11 @@ async fn main() -> anyhow::Result<()> {
                 .find(|entry| (entry.order_id, entry.invoice_id) == (order_id, invoice_id));
             let resolved = resolve_needs_review(
                 &pool,
-                order_id,
-                invoice_id,
+                ListedEntry {
+                    order_id,
+                    invoice_id,
+                    version: version.to_string(),
+                },
                 outcome,
                 note,
                 &operator,
@@ -74,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => anyhow::bail!(
             "usage: paykit-attempts-admin list | resolve <order_id> <invoice_id> \
-             <refunded|dismissed> <note>"
+             <version> <refunded|dismissed> <note>"
         ),
     }
 }

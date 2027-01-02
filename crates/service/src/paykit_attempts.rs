@@ -32,6 +32,7 @@
 use chrono::{DateTime, Utc};
 use marketplace_domain::ids;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -1049,6 +1050,20 @@ pub struct NeedsReview {
     pub total_sats: Option<i64>,
     pub observation: Option<serde_json::Value>,
     pub closed_at: DateTime<Utc>,
+    /// Names what this entry holds as listed. A resolution has to carry it.
+    #[sqlx(skip)]
+    pub version: String,
+}
+
+/// The version of a `needs_review` entry, from what is stored of it. It changes
+/// whenever the entry comes to hold something else.
+fn entry_version(
+    review_reason: &str,
+    observation: Option<&serde_json::Value>,
+    closed_at: DateTime<Utc>,
+) -> String {
+    let stored = serde_json::json!([review_reason, observation, closed_at.timestamp_micros()]);
+    hex::encode(&Sha256::digest(stored.to_string().as_bytes())[..8])
 }
 
 impl NeedsReview {
@@ -1064,7 +1079,7 @@ impl NeedsReview {
 
 /// Every released attempt waiting for an operator, oldest first.
 pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::Error> {
-    sqlx::query_as(
+    let mut entries: Vec<NeedsReview> = sqlx::query_as(
         "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, \
          o.state AS order_state, \
          (o.paykit_invoice_id IS NOT DISTINCT FROM h.invoice_id \
@@ -1074,7 +1089,15 @@ pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::
          WHERE h.state = 'needs_review' ORDER BY h.closed_at, h.order_id, h.invoice_id",
     )
     .fetch_all(pool)
-    .await
+    .await?;
+    for entry in &mut entries {
+        entry.version = entry_version(
+            &entry.review_reason,
+            entry.observation.as_ref(),
+            entry.closed_at,
+        );
+    }
+    Ok(entries)
 }
 
 /// How an operator closed a `needs_review` attempt.
@@ -1112,14 +1135,23 @@ impl ReviewOutcome {
     }
 }
 
+/// The `needs_review` entry an operator answers, as the listing showed it.
+#[derive(Debug, Clone)]
+pub struct ListedEntry {
+    pub order_id: Uuid,
+    pub invoice_id: Uuid,
+    /// [`NeedsReview::version`].
+    pub version: String,
+}
+
 /// Records an operator's outcome for one `needs_review` attempt. Returns
 /// false when the attempt is not waiting for review (unknown, or already
-/// resolved). The note (refund reference or reason) and the operator are
+/// resolved). An entry that changed since it was listed is
+/// refused. The note (refund reference or reason) and the operator are
 /// required, and `Dismissed` is refused unless no money was confirmed.
 pub async fn resolve_needs_review(
     pool: &PgPool,
-    order_id: Uuid,
-    invoice_id: Uuid,
+    entry: ListedEntry,
     outcome: ReviewOutcome,
     note: &str,
     operator: &str,
@@ -1133,6 +1165,11 @@ pub async fn resolve_needs_review(
     if operator.is_empty() || operator.chars().count() > 128 {
         anyhow::bail!("the operator must be 1 to 128 characters");
     }
+    let ListedEntry {
+        order_id,
+        invoice_id,
+        version,
+    } = entry;
     let mut tx = pool.begin().await?;
     // An order that comes back to the request holds the same locks, so it either
     // sees this refund or is seen here.
@@ -1140,8 +1177,8 @@ pub async fn resolve_needs_review(
     let order = fetch_order_for_update(&mut tx, order_id).await?;
     // Check the observation's full `held_before` chain so retrying a refund
     // reference recorded for an earlier payment cannot close a reopened entry.
-    let entry: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT review_reason, observation \
+    let entry: Option<(String, Option<serde_json::Value>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT review_reason, observation, closed_at \
          FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
     )
@@ -1149,10 +1186,17 @@ pub async fn resolve_needs_review(
     .bind(invoice_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((reason, observation)) = entry else {
+    let Some((reason, observation, closed_at)) = entry else {
         tx.rollback().await?;
         return Ok(false);
     };
+    if version.trim() != entry_version(&reason, observation.as_ref(), closed_at) {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "the entry is not the one this version names: list again, check what waits now \
+             and answer with its version"
+        );
+    }
     if outcome == ReviewOutcome::Dismissed
         && !matches!(
             reason.as_str(),
