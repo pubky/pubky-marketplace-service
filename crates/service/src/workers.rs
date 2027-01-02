@@ -4157,7 +4157,16 @@ async fn apply_shared_manual_observation(
         );
         return Ok(true);
     }
-    refresh_seller_confirmation_facts(&mut tx, row, &observation_doc, observation, now).await?;
+    // The order already waits for its seller, maybe on another transfer.
+    let another = usdt.is_some_and(|usdt| {
+        order.payment_asset.as_deref() == Some("USDT")
+            && !refund_destination::is_transfer_of(&order, usdt)
+    });
+    if another {
+        hold_for_operator(&mut tx, &order, observation, now).await?;
+    } else {
+        refresh_seller_confirmation_facts(&mut tx, row, &observation_doc, observation, now).await?;
+    }
     tx.commit().await?;
     Ok(false)
 }
@@ -4330,8 +4339,11 @@ async fn refresh_inside_seller_window(
 /// on its USDT transfer refreshes the transfer's facts, the address it came
 /// from and its finality, under the canonical payment-then-order lock; a
 /// transfer the report no longer shows in a block is marked `disappeared` and
-/// its finality `reverted`. Nothing advances the order. An order that entered
-/// on Bitcoin gets `None`: its caller applies the report's Bitcoin leg instead.
+/// its finality `reverted`. Nothing advances the order. Another transfer of the
+/// request says nothing about the one the seller decides on and never replaces
+/// it: once in a block it is held for an operator, as during a review
+/// ([`apply_settled_status`]). An order that entered on Bitcoin gets `None`: its
+/// caller applies the report's Bitcoin leg instead.
 /// The order only notes that Paykit saw USDT beside it, also if its seller has
 /// decided meanwhile or it was cancelled. That survives every later report, and
 /// once paid or abandoned the order is polled for 14 days after the deadline
@@ -4380,6 +4392,23 @@ async fn refresh_usdt_inside_seller_window(
         return Ok(None);
     }
     let observation = usdt.as_observation();
+    if !refund_destination::is_transfer_of(&order, usdt) {
+        let held = usdt.included()
+            && !refund_destination::transfer_counts_elsewhere(
+                &mut tx,
+                row.id,
+                row.paykit_invoice_id,
+                usdt,
+            )
+            .await?
+            && hold_for_operator(&mut tx, &order, &observation, now).await?;
+        if held {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        return Ok(Some(held));
+    }
     let observation_doc = crate::bitcoin_review::observation_json(
         "confirmed",
         usdt.amount_matched,

@@ -9508,6 +9508,81 @@ async fn short_bitcoin_does_not_replace_a_usdt_transfer_that_disappeared(pool: P
     assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
 }
 
+/// The seller decides about the transfer they were shown. Another one of the
+/// request doesn't take its place, and an operator gets it once.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn another_transfer_does_not_replace_the_one_the_seller_decides_about(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    let report_first = |finalized| {
+        let mut leg = usdt_leg(2, true, true, finalized);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg),
+        );
+    };
+    report_first(false);
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+
+    report_second_transfer(&f, &active);
+    for poll in [2, 3] {
+        poll_now(&f.app, at(poll)).await;
+        assert_eq!(
+            stored_observation(&pool, order_id).await["txid"],
+            json!(transfer_for(&active))
+        );
+        assert_eq!(
+            facts(&pool, order_id).await.payment_finality.as_deref(),
+            Some("pending"),
+            "the second one's finality is not the first one's"
+        );
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [second_transfer_for(&active)]
+        );
+    }
+
+    report_first(true);
+    poll_now(&f.app, at(4)).await;
+    let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["confirmation"]["confirmed_txid"],
+        json!(transfer_for(&active))
+    );
+    let paid = facts(&pool, order_id).await;
+    assert_eq!(paid.payment_finality.as_deref(), Some("final"));
+}
+
+/// The same for a report read before the order began to wait for its seller.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_report_of_another_transfer_does_not_replace_the_first_one(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    report_second_transfer(&f, &active);
+    poll_slowly(&f, active.invoice, at(1), async {
+        let mut leg = usdt_leg(1, true, true, false);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, leg),
+        );
+        assert_eq!(poll_now(&f.app, at(2)).await, 1);
+    })
+    .await;
+    assert_eq!(
+        stored_observation(&pool, order_id).await["txid"],
+        json!(transfer_for(&active))
+    );
+    assert_eq!(
+        with_operator(&pool, order_id).await,
+        [second_transfer_for(&active)]
+    );
+}
+
 /// Bitcoin that Paykit saw only while the transfer was gone still reaches an
 /// operator when its block comes days after the seller confirmed the USDT.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
