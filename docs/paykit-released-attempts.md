@@ -41,6 +41,8 @@ Paykit names one Bitcoin payment of a request at a time, and one that it doesn't
 - a review with USDT as its payment: the same while it is open. Closed as `paid` or `refunded` it is polled like a paid order, and closed as `abandoned` only until a refund is recorded;
 - a review of both payments without a named first one, a review without a recorded payment asset, and an order bound through the older `bitcoin` method: no second Bitcoin payment is looked for.
 
+Bitcoin seen beside a USDT payment that the seller still decides about is kept in a step of its own after the report is applied. If the seller decides or the service stops between the two, it is missed until Paykit names it again.
+
 A request has one row. A payment that comes after another one was held there, resolved or not, takes its place and moves the row to `needs_review` again. `observation.held_before` then has the earlier payment, with its `review_reason` and its resolution, if any.
 
 Use a distinct refund reference for each payment, including payments under `held_before`, but the seller and operator can record the same refund hash in either order for the order's own transfer (`detected_unconfirmed` with an `observation.status` starting with `usdt_finality_`).

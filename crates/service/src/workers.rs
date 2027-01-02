@@ -4982,7 +4982,7 @@ async fn apply_paykit_status_outcome<'a>(
 /// Applies a report that was read before the order began to wait for its
 /// seller. The order keeps what it waits with, as for any report while it
 /// waits. One that shows no payment on the order's rail is older than that
-/// payment and says nothing about it.
+/// payment and says nothing about it. USDT beside Bitcoin is still noted.
 async fn apply_report_to_waiting_order(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -5009,6 +5009,11 @@ async fn apply_report_to_waiting_order(
         matches!(bitcoin, PaykitStatusOutcome::Detected { .. }) || bitcoin_money(bitcoin).is_some()
     };
     if !shows_payment {
+        if let Some(usdt) = usdt.filter(|usdt| usdt.included()) {
+            let mut db = pool.acquire().await?;
+            let seen = usdt.as_observation();
+            note_other_rail(&mut db, row, AcceptedAsset::Btc, Some(&seen), true).await?;
+        }
         return Ok(false);
     }
     apply_report_inside_seller_window(pool, row, outcome, now).await
@@ -6198,6 +6203,13 @@ async fn apply_settled_status(
         None => None,
     };
     changed |= own_bitcoin == Some(true);
+    let noted = noted_payments(&order);
+    let transfers = noted
+        .iter()
+        .filter(|noted| noted.asset == Some(AcceptedAsset::Usdt))
+        .filter_map(|noted| noted.txid.as_deref())
+        .chain(usdt.map(|usdt| usdt.tx_hash.as_str()));
+    refund_destination::lock_transfers(&mut tx, transfers).await?;
     let other_rail = match (paid_on, usdt, bitcoin) {
         (Some("USDT"), _, bitcoin) => bitcoin
             .filter(|_| own_bitcoin.is_none())
@@ -6220,7 +6232,7 @@ async fn apply_settled_status(
     } else if paid_on == Some("USDT") && names_transfer && another.is_none() {
         changed |= keep_transfer_amount(&mut tx, row.id, usdt).await?;
     }
-    for noted in noted_payments(&order) {
+    for noted in noted {
         if !refund_destination::observed_transfer_counts_elsewhere(&mut tx, &order, &noted).await? {
             changed |= flag_second_rail(&mut tx, &order, &noted, now).await?;
         }

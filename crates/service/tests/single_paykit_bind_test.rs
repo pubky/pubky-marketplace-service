@@ -11234,6 +11234,99 @@ async fn bitcoin_seen_without_its_block_still_counts_as_mined(pool: PgPool) {
     }
 }
 
+/// A report of USDT alone read before the order began to wait on Bitcoin. Paykit
+/// doesn't name the transfer again, and an operator still gets it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn usdt_in_a_slow_report_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    report_paid_by_the_transfer_for(&f, &active, &active);
+    poll_slowly(&f, active.invoice, at(1), async {
+        let bitcoin = bitcoin_beside(&active, None, "BTC");
+        f.paykit.set_marketplace_status(active.invoice, bitcoin);
+        assert_eq!(poll_now(&f.app, at(2)).await, 1);
+    })
+    .await;
+    assert_eq!(
+        stored_observation(&pool, order_id).await["txid"],
+        json!(BTC_TXID)
+    );
+
+    let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    poll_now(&f.app, at(3)).await;
+    assert_eq!(
+        with_operator(&pool, order_id).await,
+        [transfer_for(&active)]
+    );
+}
+
+/// A poll that waits for the first of an order's two transfers holds no lock on
+/// the second, whichever Paykit named first. Another order with both could
+/// otherwise wait for this one for ever.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn transfers_beside_bitcoin_are_locked_in_one_order(pool: PgPool) {
+    const LOCK: &str = "pg_advisory_xact_lock(hashtextextended('usdt-transfer|' || $1, 0))";
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    let mut transfers = [transfer_for(&active), second_transfer_for(&active)];
+    transfers.sort();
+    let [first, second] = transfers;
+    let bitcoin = |leg| bitcoin_beside(&active, leg, "BTC");
+    f.paykit
+        .set_marketplace_status(active.invoice, bitcoin(None));
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    for (poll, transfer) in [(2, &second), (3, &first)] {
+        let mut leg = usdt_leg(1, true, true, true);
+        leg["tx_hash"] = json!(transfer);
+        f.paykit
+            .set_marketplace_status(active.invoice, bitcoin(Some(leg)));
+        poll_now(&f.app, at(poll)).await;
+    }
+    f.paykit
+        .set_marketplace_status(active.invoice, bitcoin(None));
+    let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut other = pool.begin().await.expect("transaction");
+    sqlx::query(&format!("SELECT {LOCK}"))
+        .bind(&first)
+        .execute(&mut *other)
+        .await
+        .expect("the first transfer's lock");
+    let meanwhile = async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND database = \
+                     (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .fetch_one(&mut *other)
+            .await
+            .expect("locks");
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let free: bool = sqlx::query_scalar(&format!("SELECT pg_try_{}", &LOCK[3..]))
+            .bind(&second)
+            .fetch_one(&mut *other)
+            .await
+            .expect("the second transfer's lock");
+        other.rollback().await.expect("rollback");
+        free
+    };
+    let (_, free) = in_time(Box::pin(async {
+        tokio::join!(poll_now(&f.app, at(4)), meanwhile)
+    }))
+    .await;
+    assert!(free, "the poll holds the second transfer already");
+    assert_eq!(with_operator(&pool, order_id).await, [first, second]);
+}
+
 /// A report of both payments read before the order began to wait for its seller
 /// leaves it with the transfer it waits with. An operator gets the others.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
