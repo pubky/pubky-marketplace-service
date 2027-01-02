@@ -589,13 +589,13 @@ fn migration_catalog_is_gapless_through_0061_then_0070_to_0103() {
         .chain([
             62, 63, 64, 65, 66, 67, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
             86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 117, 118,
-            119, 120,
+            119, 120, 121,
         ])
         .collect::<Vec<_>>();
     assert_eq!(
         sorted_migration_catalog(numbers),
         expected,
-        "the raw catalog is 0001..=0061, gapless, then 0062..=0067 and 0070..=0103"
+        "the raw catalog is 0001..=0061, gapless, then 0062..=0067, 0070..=0103 and 0117..=0121"
     );
 }
 

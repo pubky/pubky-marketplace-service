@@ -11,6 +11,8 @@ In the first two cases the order stays payable: once the attempt is recorded, it
 
 A released invoice can still receive money, for example when an activation committed at Paykit but its response was lost. Every released attempt is recorded in `paykit_superseded_attempts` (migration 0042) and polled by its own reference until it closes.
 
+Starting with migration 0121, each new attempt records the buyer's original method in `bound_method`. If the paid invoice returns to the order, that method returns with it. For older attempts without a method, a USD request or USDT in the paid invoice's validated offer identifies a Paykit bind. Otherwise the order retains the legacy Bitcoin presentation. A later invoice's method never identifies an earlier one. A Paykit bind may offer only Bitcoin. Restoring a Bitcoin payment does not offer another way to pay.
+
 ## States
 
 | State | Meaning | Who acts |
@@ -32,6 +34,8 @@ A released invoice can still receive money, for example when an activation commi
 - `upstream_inconsistent`: upstream reported a recovery-required or invalid lifecycle instead of a Bitcoin observation. No settlement is inferred; the order and payment are left untouched. Nothing is held if the order has come back to the request by then. Bitcoin confirmed on an attempt that offered only USDT is held here too, with the payment in `observation`: the order can't take it, doesn't come back to that request, and the payment goes back.
 
 A request has one row. A payment that comes after another one was held there, resolved or not, takes its place and moves the row to `needs_review` again. `observation.held_before` then has the earlier payment, with its `review_reason` and its resolution, if any.
+
+Use a distinct refund reference for each payment, including payments under `held_before`, but the seller and operator can record the same refund hash in either order for the order's own transfer (`detected_unconfirmed` with an `observation.status` starting with `usdt_finality_`).
 
 A USDT transfer held as `payment_settled` or `other_rail` counts for that request, also under `held_before` and after its refund. It pays no other order and no other request of the same order, it isn't held for a second one, and a review of it on another order ends. A transfer of the same transaction with another amount is another one. With the same amount it is another one if Paykit has credited both, or if it has credited neither and names an address (`payment_address`) for both.
 
