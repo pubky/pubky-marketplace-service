@@ -11197,6 +11197,16 @@ async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_back_in_no_block_when_its_review_ends_reaches_an_operator(pool: PgPool) {
+    bitcoin_without_its_block_when_its_review_ends(pool, Some("detected"), true).await;
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn short_bitcoin_back_in_no_block_when_its_review_ends_reaches_an_operator(pool: PgPool) {
+    bitcoin_without_its_block_when_its_review_ends(pool, Some("undetected"), true).await;
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn bitcoin_beside_another_that_paid_the_order_can_be_refunded(pool: PgPool) {
     bitcoin_without_its_block_when_its_review_ends(pool, None, false).await;
 }

@@ -6016,11 +6016,13 @@ async fn end_review_without_payment(
     if on_its_way && now >= row.latest_deadline + chrono::Duration::days(13) {
         return Ok(false);
     }
-    // The Bitcoin that Paykit names now counts for the order. The order forgets
+    // The Bitcoin that Paykit names in a block counts for the order. The order forgets
     // the others here, so an operator looks for them. One of them can still come
     // back and pay the order, which is why it isn't held as money it can't take.
     if !for_operator {
-        let reported = reported_bitcoin(bitcoin).map(|(txid, _)| txid);
+        // One that Paykit names in no block has lost the block it had.
+        let reported =
+            reported_bitcoin(bitcoin).and_then(|(txid, in_block)| in_block.map(|_| txid));
         for missing in &noted {
             let named = reported
                 .zip(missing.txid.as_deref())
