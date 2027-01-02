@@ -10919,7 +10919,7 @@ async fn short_bitcoin_does_not_replace_a_payment_the_seller_decides_about(pool:
 }
 
 /// The seller can't confirm a payment that is gone while Paykit reported another
-/// in its place, and trying changes nothing.
+/// in its place, or one that has paid for something else. Trying changes nothing.
 async fn assert_gone_cannot_be_confirmed(f: &Fixture, order_id: &str) {
     let (status, body) = confirm(f, &f.seller.token, order_id).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -11080,6 +11080,33 @@ async fn a_payment_that_only_vanished_can_be_confirmed(pool: PgPool) {
             "{paid_on}"
         );
     }
+}
+
+/// Paykit says that the transfer an order waits with has paid for something that
+/// this service doesn't know. The seller can't confirm it until Paykit credits it
+/// to the order again.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_transfer_used_elsewhere_cannot_be_confirmed(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    report_paid_by_the_transfer_for(&f, &active, &active);
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+
+    let mut leg = not_credited_leg("used_elsewhere", false);
+    leg["tx_hash"] = json!(transfer_for(&active));
+    let used = mismatched_usdt_status(&active, leg);
+    let nothing = nothing_observed(active.invoice, active.deadline);
+    for (poll, status) in [(2, used), (3, nothing)] {
+        f.paykit.set_marketplace_status(active.invoice, status);
+        poll_now(&f.app, at(poll)).await;
+        assert_gone_cannot_be_confirmed(&f, order_id).await;
+    }
+
+    report_paid_by_the_transfer_for(&f, &active, &active);
+    poll_now(&f.app, at(4)).await;
+    let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// The transfer seen beside the Bitcoin that the seller decides about has paid

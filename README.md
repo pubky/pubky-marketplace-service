@@ -829,7 +829,8 @@ paykit-server issues it itself once the order is paid:
   sees that and can still confirm the payment, Bitcoin included. Only if Paykit
   reported Bitcoin in place of it, and the order kept the first payment, they
   can't until Paykit reports that one again (409,
-  `confirmation_observation_mismatch`). Another
+  `confirmation_observation_mismatch`). The same if Paykit says that the
+  transfer has paid for something else. Another
   transfer of the same request doesn't take its place either: an operator
   gets it ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)). If
   Paykit reports that one instead of the first, the first isn't marked

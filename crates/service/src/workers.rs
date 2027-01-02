@@ -4903,6 +4903,7 @@ async fn apply_paykit_status_outcome<'a>(
     let (outcome, used_elsewhere) = outcome.without_used_transfer();
     if let Some(usdt) = used_elsewhere {
         forget_noted_transfer(&state.pool, row, &usdt).await?;
+        mark_used_transfer(&state.pool, row, &usdt).await?;
     }
     let outcome = with_seller_confirmation(outcome, row);
     let recovered_deadline = match &outcome {
@@ -5063,6 +5064,31 @@ async fn note_other_rail(
     .execute(db)
     .await?;
     Ok(noted.rows_affected() == 1)
+}
+
+/// Marks the transfer that an order waits with as one that Paykit says has paid
+/// for something else, here or in another shop. Its seller can't confirm it until
+/// Paykit credits it to the order again.
+async fn mark_used_transfer(
+    pool: &PgPool,
+    row: &ClaimedPaykitOrder,
+    usdt: &PaykitUsdtObservation,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE orders SET paykit_observation = \
+             paykit_observation || '{\"used_elsewhere\": true}' \
+         WHERE id = $1 AND paykit_invoice_id = $2 AND payment_asset = 'USDT' \
+         AND paykit_request_state = 'awaiting_seller_confirmation' \
+         AND lower(paykit_observation->>'txid') = lower($3) \
+         AND COALESCE((paykit_observation->>'observed_units')::numeric = $4::text::numeric, TRUE)",
+    )
+    .bind(row.id)
+    .bind(row.paykit_invoice_id)
+    .bind(&usdt.tx_hash)
+    .bind(usdt.observed_units.map(|units| units.to_string()))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Drops the note ([`note_other_rail`]) on a transfer that Paykit says has paid
