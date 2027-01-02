@@ -6092,6 +6092,63 @@ async fn a_released_request_leaves_the_order_at_its_listing_price(pool: PgPool) 
     }
 }
 
+/// The notice for a released request says that the payment expired. A buyer
+/// whose sent request was rejected or canceled gets none; one whose request
+/// expired before it was sent does.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn only_a_request_that_was_never_sent_is_reported_as_expired(pool: PgPool) {
+    for asset in [&["BTC"], &["USDT"]] {
+        let setup = || Setup {
+            receivable: asset,
+            ..Setup::both()
+        };
+        for request_state in ["rejected", "canceled"] {
+            let case = format!("{asset:?} {request_state}");
+            let f = fixture(pool.clone(), setup()).await;
+            let active = active_order(&f).await;
+            let order_id = &active.order.order_id;
+            let view = read_order(&f, &f.buyer.token, order_id).await;
+            assert_eq!(view["accepted_assets"], json!(asset), "{case}");
+            let mut status = nothing_observed(active.invoice, active.deadline);
+            status["request_state"] = json!(request_state);
+            f.paykit.set_marketplace_status(active.invoice, status);
+            assert_eq!(poll_now(&f.app, at(1)).await, 1, "{case}");
+            let stored = facts(&pool, order_id).await;
+            assert_eq!(stored.payment_method, None, "{case}: released");
+            assert_eq!(release_records(&pool, order_id).await, (1, 0), "{case}");
+        }
+
+        let case = format!("{asset:?} expired before it was sent");
+        let f = fixture(pool.clone(), setup()).await;
+        let order = checkout_usd(&f).await;
+        let (status, body) = bind(&f, &order.order_id, "paykit").await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        f.paykit.fail_commands_with(409, "prepare_expired");
+        drain(&f).await;
+        let stored = facts(&pool, &order.order_id).await;
+        assert_eq!(stored.payment_method, None, "{case}: released");
+        assert_eq!(
+            release_records(&pool, &order.order_id).await,
+            (1, 1),
+            "{case}"
+        );
+    }
+}
+
+/// How many release events the order has, and how many release notices.
+async fn release_records(pool: &PgPool, order_id: &str) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM events WHERE aggregate_id = $1 \
+                 AND kind = 'payment.bitcoin_prepare_voided'), \
+                (SELECT COUNT(*) FROM outbox WHERE payload->>'aggregate_id' = $1 \
+                 AND kind = 'notification.bitcoin_prepare_voided')",
+    )
+    .bind(format!("order:{}", uuid(order_id)))
+    .fetch_one(pool)
+    .await
+    .expect("release records")
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn locks_accepts_an_order_whose_request_was_refused(pool: PgPool) {
     let mut f = fixture(

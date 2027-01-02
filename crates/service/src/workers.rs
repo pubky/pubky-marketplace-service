@@ -998,7 +998,18 @@ async fn void_prepare_effects(
     .bind(now)
     .fetch_one(&mut *tx)
     .await?;
-    reopen_payment_choice(&mut tx, &order, revision, now).await?;
+    let event_id = reopen_payment_choice(&mut tx, &order, revision, now).await?;
+    insert_notification_intent(
+        &mut tx,
+        event_id,
+        "bitcoin_prepare_voided",
+        &order.buyer_pubky,
+        SYSTEM_ACTOR,
+        &ids::order_aggregate_id(order_id),
+        None,
+        now,
+    )
+    .await?;
     sqlx::query("UPDATE outbox SET delivered_at = $2 WHERE id = $1")
         .bind(row_id)
         .bind(now)
@@ -1010,14 +1021,14 @@ async fn void_prepare_effects(
 }
 
 /// The payment half of releasing an unpaid bind: the payment has no rail
-/// again and the buyer is told to choose. The caller has released the attempt
-/// and cleared the order's payment method at `revision`.
+/// again, and the release is recorded as the returned event. The caller has
+/// released the attempt and cleared the order's payment method at `revision`.
 async fn reopen_payment_choice(
     tx: &mut Transaction<'_, Postgres>,
     order: &crate::model::OrderRow,
     revision: i64,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Uuid> {
     sqlx::query(
         "UPDATE payments SET revision = revision + 1, adapter = 'sandbox', \
          updated_at = $2 WHERE id = $1",
@@ -1036,25 +1047,15 @@ async fn reopen_payment_choice(
         now,
     )
     .await?;
-    insert_notification_intent(
-        tx,
-        event_id,
-        "bitcoin_prepare_voided",
-        &order.buyer_pubky,
-        SYSTEM_ACTOR,
-        &ids::order_aggregate_id(order.id),
-        None,
-        now,
-    )
-    .await?;
-    Ok(())
+    Ok(event_id)
 }
 
 /// A request that was rejected or canceled before anything was paid: the order stays
 /// open, and the buyer can choose how to pay again. It keeps its item until
 /// the end of the hold it has, and an order whose hold is over is left to the
 /// window sweep. The released request stays watched, so a payment that still
-/// arrives reaches the late-payment paths.
+/// arrives reaches the late-payment paths. The buyer gets no notice: the only
+/// one for a released request says that the payment expired.
 async fn release_refused_request(
     db: &mut PgConnection,
     row: &ClaimedPaykitOrder,
