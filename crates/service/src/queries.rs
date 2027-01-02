@@ -71,6 +71,7 @@ pub const ORDER_COLUMNS: &str =
      paykit_operation_id, paykit_payment_window_seconds, paykit_asset, \
      paykit_stack_id, paykit_stack_endpoint, \
      paykit_total_sats, paykit_expires_at, paykit_prepare_expires_at, paykit_allocation_mode, \
+     paykit_bind_hold_expires_at, paykit_bind_hold_invoice_id, \
      bitcoin_quote_rate, bitcoin_quote_source, bitcoin_quote_fetched_at, bitcoin_quoted_sats, \
      bitcoin_quote_expires_at, bitcoin_quote_currency, bitcoin_quote_exponent, \
      bitcoin_quote_spread_bps, paykit_observed_sats, \

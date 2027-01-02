@@ -2233,6 +2233,91 @@ async fn an_auction_winners_uncredited_usdt_is_reviewed_while_the_item_is_held(p
     assert_eq!(held, expected);
 }
 
+/// A review that ends without a payment gives an auction winner's reservation
+/// its own end again, also while a transfer is in no block. A transfer in a
+/// block keeps it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn an_auction_review_without_a_payment_gives_the_reservation_its_own_end(pool: PgPool) {
+    for included in [false, true] {
+        let case = format!("transfer in a block: {included}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let other = active_order(&f).await;
+        let auction = active_auction_order(&f, 1 + u64::from(included)).await;
+        let order_id = auction.order.order_id.clone();
+        let reservation = || async {
+            sqlx::query_as::<_, (String, DateTime<Utc>)>(
+                "SELECT r.status, r.expires_at FROM orders o JOIN reservations r \
+                 ON r.listing_aggregate_id = o.auction_aggregate_id \
+                 AND r.buyer_pubky = o.buyer_pubky WHERE o.id = $1",
+            )
+            .bind(uuid(&order_id))
+            .fetch_one(&pool)
+            .await
+            .expect("the winner's reservation")
+        };
+        let (_, own_end) = reservation().await;
+        report_late_transfer(&f, &auction, Some(PAYMENT_ADDRESS));
+        poll_now(&f.app, at(1)).await;
+        assert_eq!(
+            payment_and_reason(&pool, &order_id).await.0,
+            "manual_review",
+            "{case}"
+        );
+        // As if a payment seen earlier had moved it past its own end.
+        sqlx::query(
+            "UPDATE reservations r SET expires_at = $2 FROM orders o \
+             WHERE o.id = $1 AND r.listing_aggregate_id = o.auction_aggregate_id \
+             AND r.buyer_pubky = o.buyer_pubky",
+        )
+        .bind(uuid(&order_id))
+        .bind(own_end + Duration::days(1))
+        .execute(&pool)
+        .await
+        .expect("moved");
+        not_polled_before(&f, &auction, 5).await;
+        report_paid_by_the_transfer_for(&f, &auction, &other);
+        poll_now(&f.app, at(4)).await;
+        assert_eq!(facts(&pool, &other.order.order_id).await.state, "paid");
+
+        let second = second_transfer_for(&auction);
+        let status = if included {
+            let mut leg = not_credited_leg("late", false);
+            leg["tx_hash"] = json!(second);
+            mismatched_usdt_status(&auction, leg)
+        } else {
+            let mut leg = usdt_leg(0, true, true, false);
+            leg["tx_hash"] = json!(second);
+            let mut status = mismatched_usdt_status(&auction, leg);
+            status["payment_state"] = json!("detected");
+            status
+        };
+        f.paykit.set_marketplace_status(auction.invoice, status);
+        sqlx::query("UPDATE orders SET paykit_last_checked_at = NULL WHERE id = $1")
+            .bind(uuid(&order_id))
+            .execute(&pool)
+            .await
+            .expect("due");
+        let end = own_end + Duration::seconds(60);
+        poll_now(&f.app, end).await;
+        expire_due_reservations(&pool, end).await.expect("sweep");
+        expire_due_payment_windows(&f.app.state, end)
+            .await
+            .expect("expiry runs");
+
+        let (status, expires_at) = reservation().await;
+        let state = facts(&pool, &order_id).await.state;
+        if included {
+            assert_eq!(status, "active", "{case}");
+            assert!(expires_at > own_end, "{case}: {expires_at}");
+            assert_eq!(state, "pending_payment", "{case}");
+        } else {
+            assert_eq!(expires_at, own_end, "{case}");
+            assert_eq!(status, "expired", "{case}");
+            assert_eq!(state, "cancelled", "{case}");
+        }
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn usdt_for_a_request_that_ended_waits_for_the_seller(pool: PgPool) {
     for over in [false, true] {
@@ -3339,6 +3424,68 @@ async fn another_transfer_at_the_end_of_a_review_counts_as_usual(pool: PgPool) {
             assert_expires_unpaid(&f, &first, &case).await;
         }
         assert_unpaid(&f, &first, "expired", &case).await;
+    }
+
+    // On a request chosen after a refusal, a review that ends without a payment
+    // keeps the item no longer than that request does, also while a transfer is
+    // in no block.
+    for (pending, left, passed) in [(true, 3600, false), (true, 600, true), (false, 600, true)] {
+        let case = format!("after a refusal, pending {pending}, limit passed {passed}");
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = active_order(&f).await;
+        let order_id = first.order.order_id.clone();
+        assert_eq!(refuse(&f, &first, at(1)).await, 1, "{case}");
+        let kept = shorten_hold(&f, &order_id, left).await;
+        let retry = bind_again(&f, first.order).await;
+        let limit = kept.min(full_bind_hold(&pool, &order_id).await);
+        report_late_transfer(&f, &retry, Some(PAYMENT_ADDRESS));
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(
+            payment_and_reason(&pool, &order_id).await.0,
+            "manual_review",
+            "{case}"
+        );
+        not_polled_before(&f, &retry, 5).await;
+        let other = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &retry, &other);
+        poll_now(&f.app, at(4)).await;
+        assert_eq!(facts(&pool, &other.order.order_id).await.state, "paid");
+
+        let status = if pending {
+            let mut leg = usdt_leg(0, true, true, false);
+            leg["tx_hash"] = json!(second_transfer_for(&retry));
+            let mut status = mismatched_usdt_status(&retry, leg);
+            status["payment_state"] = json!("detected");
+            status
+        } else {
+            nothing_observed(retry.invoice, retry.deadline)
+        };
+        f.paykit.set_marketplace_status(retry.invoice, status);
+        // As if a payment seen earlier had kept the item past the limit.
+        sqlx::query(
+            "UPDATE orders SET hold_expires_at = $2, paykit_last_checked_at = NULL WHERE id = $1",
+        )
+        .bind(uuid(&order_id))
+        .bind(limit + Duration::days(1))
+        .execute(&pool)
+        .await
+        .expect("due");
+        let end = limit + Duration::seconds(if passed { 60 } else { -60 });
+        poll_now(&f.app, end).await;
+        expire_due_payment_windows(&f.app.state, end)
+            .await
+            .expect("expiry runs");
+        let state = facts(&pool, &order_id).await.state;
+        if passed {
+            assert_eq!(state, "cancelled", "{case}");
+        } else {
+            assert_eq!(state, "pending_payment", "{case}");
+            assert_eq!(
+                hold_expires_at(&pool, &order_id).await,
+                Some(limit),
+                "{case}"
+            );
+        }
     }
 }
 
@@ -6098,6 +6245,195 @@ async fn choosing_again_never_holds_the_item_past_the_first_deadline(pool: PgPoo
     let left = shorten_hold(&f, &order_id, 600).await;
     bind_paypal_method(&f.app, &f.seller, &f.buyer, &order_id).await;
     assert_eq!(hold_expires_at(&pool, &order_id).await, Some(left));
+}
+
+/// A report of money on its way that neither pays the order nor keeps its item
+/// past the hold of its request, and what Paykit says once it is gone.
+#[derive(Debug, Clone, Copy)]
+enum OnItsWay {
+    ShortBitcoin,
+    PendingUsdt,
+    FullBitcoinThenGone,
+    FullBitcoinThenShort,
+}
+
+const ON_ITS_WAY: [OnItsWay; 4] = [
+    OnItsWay::ShortBitcoin,
+    OnItsWay::PendingUsdt,
+    OnItsWay::FullBitcoinThenGone,
+    OnItsWay::FullBitcoinThenShort,
+];
+
+/// Reports the money and polls. Returns the order's hold afterwards. While the
+/// full Bitcoin amount is seen, the item is kept for a day past the deadline.
+async fn report_on_its_way(
+    f: &Fixture,
+    active: &Active,
+    money: OnItsWay,
+    first_poll: i64,
+) -> Option<DateTime<Utc>> {
+    let report = |bitcoin: Option<Value>, usdt: Option<Value>| {
+        let spec = StatusSpec {
+            payment_state: "detected",
+            bitcoin,
+            usdt,
+            paid_asset: None,
+        };
+        let body = status_body(active.invoice, active.deadline, spec);
+        f.paykit.set_marketplace_status(active.invoice, body);
+    };
+    let mut short = bitcoin_leg(0, false);
+    short["observed_sats"] = json!(quoted_sats() - 1);
+    // Paykit never calls a short payment paid on time.
+    short["paid_on_time"] = json!(false);
+    let mut polls = first_poll;
+    match money {
+        OnItsWay::ShortBitcoin => report(Some(short), None),
+        OnItsWay::PendingUsdt => report(None, Some(usdt_leg(0, true, true, false))),
+        OnItsWay::FullBitcoinThenGone | OnItsWay::FullBitcoinThenShort => {
+            report(Some(bitcoin_leg(0, true)), None);
+            poll_now(&f.app, at(polls)).await;
+            assert_eq!(
+                hold_expires_at(&f.app.pool, &active.order.order_id).await,
+                Some(active.deadline + Duration::hours(24)),
+                "{money:?} while seen"
+            );
+            polls += 1;
+            if matches!(money, OnItsWay::FullBitcoinThenShort) {
+                report(Some(short), None);
+            } else {
+                f.paykit.set_marketplace_status(
+                    active.invoice,
+                    nothing_observed(active.invoice, active.deadline),
+                );
+            }
+        }
+    }
+    poll_now(&f.app, at(polls)).await;
+    hold_expires_at(&f.app.pool, &active.order.order_id).await
+}
+
+/// Latest prepare expiry, payment window and skew margin of the order's request.
+async fn full_bind_hold(pool: &PgPool, order_id: &str) -> DateTime<Utc> {
+    sqlx::query_scalar(
+        "SELECT paykit_prepare_expires_at \
+         + make_interval(secs => paykit_payment_window_seconds + 60) FROM orders WHERE id = $1",
+    )
+    .bind(uuid(order_id))
+    .fetch_one(pool)
+    .await
+    .expect("order row")
+}
+
+/// Money seen on a request chosen after a refusal doesn't keep the item past
+/// the hold the order had when it was chosen.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_after_a_refusal_keeps_the_first_hold_limit(pool: PgPool) {
+    for money in ON_ITS_WAY {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = active_order(&f).await;
+        let order_id = first.order.order_id.clone();
+        assert_eq!(refuse(&f, &first, at(1)).await, 1);
+        let limit = shorten_hold(&f, &order_id, 600).await;
+        let second = bind_again(&f, first.order).await;
+        assert!(full_bind_hold(&pool, &order_id).await > limit);
+
+        let hold = report_on_its_way(&f, &second, money, 2)
+            .await
+            .expect("a hold");
+        assert!(hold <= limit, "{money:?}: {hold} past {limit}");
+        assert!(hold >= second.deadline, "{money:?}: {hold}");
+    }
+}
+
+/// The same after two refusals: the limit is the hold kept from the second.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_after_two_refusals_keeps_the_latest_hold_limit(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = active_order(&f).await;
+    let order_id = first.order.order_id.clone();
+    assert_eq!(refuse(&f, &first, at(1)).await, 1);
+    let second = bind_again(&f, first.order).await;
+    assert_eq!(refuse(&f, &second, at(2)).await, 1);
+    let limit = hold_expires_at(&pool, &order_id).await.expect("a hold");
+    let third = bind_again(&f, second.order).await;
+
+    let hold = report_on_its_way(&f, &third, OnItsWay::ShortBitcoin, 3).await;
+    let hold = hold.expect("a hold");
+    assert!(hold <= limit, "{hold} past {limit}");
+    assert!(hold >= third.deadline, "{hold}");
+}
+
+/// A first request keeps the item until its latest possible deadline.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_on_a_first_request_keeps_its_bind_hold(pool: PgPool) {
+    for money in ON_ITS_WAY {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let expected = full_bind_hold(&pool, &active.order.order_id).await;
+        let hold = report_on_its_way(&f, &active, money, 1).await;
+        assert_eq!(hold, Some(expected), "{money:?}");
+    }
+}
+
+/// A hold that an older service left from another request isn't this one's,
+/// whether it ends earlier or later, and one from before the hold was kept
+/// has none.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_ignores_the_hold_of_another_request(pool: PgPool) {
+    for (minutes, money) in [Some(-25), Some(25), None]
+        .into_iter()
+        .flat_map(|minutes| ON_ITS_WAY.map(|money| (minutes, money)))
+    {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = active.order.order_id.clone();
+        let expected = full_bind_hold(&pool, &order_id).await;
+        let changed = sqlx::query(
+            "UPDATE orders SET paykit_bind_hold_expires_at = $2, \
+             paykit_bind_hold_invoice_id = $3 WHERE id = $1 AND paykit_bind_hold_invoice_id = $4",
+        )
+        .bind(uuid(&order_id))
+        .bind(minutes.map(|minutes| expected + Duration::minutes(minutes)))
+        .bind(minutes.map(|_| Uuid::new_v4()))
+        .bind(active.invoice)
+        .execute(&pool)
+        .await
+        .expect("another request's hold");
+        assert_eq!(changed.rows_affected(), 1);
+
+        let hold = report_on_its_way(&f, &active, money, 1).await;
+        assert_eq!(hold, Some(expected), "{money:?}, {minutes:?} minutes");
+    }
+}
+
+/// An auction winner's hold and reservation end where they did before.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_on_an_auction_order_leaves_its_reservation(pool: PgPool) {
+    let reservation_end = |order_id: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, DateTime<Utc>>(
+                "SELECT r.expires_at FROM orders o JOIN reservations r \
+                 ON r.listing_aggregate_id = o.auction_aggregate_id \
+                 AND r.buyer_pubky = o.buyer_pubky WHERE o.id = $1",
+            )
+            .bind(uuid(&order_id))
+            .fetch_one(&pool)
+            .await
+            .expect("reservation")
+        }
+    };
+    for (n, money) in ON_ITS_WAY.into_iter().enumerate() {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_auction_order(&f, n as u64 + 1).await;
+        let order_id = active.order.order_id.clone();
+        let hold = hold_expires_at(&pool, &order_id).await;
+        let end = reservation_end(order_id.clone()).await;
+        let after = report_on_its_way(&f, &active, money, 1).await;
+        assert_eq!(after, hold, "{money:?}");
+        assert_eq!(reservation_end(order_id).await, end, "{money:?}");
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

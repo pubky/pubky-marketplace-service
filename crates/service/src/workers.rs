@@ -3743,8 +3743,9 @@ async fn hold_detected_item(
     };
     let skew = chrono::Duration::seconds(crate::payment_methods::UPSTREAM_HOLD_CLOCK_SKEW_SECONDS);
     let seen_hold = deadline + chrono::Duration::seconds(SEEN_PAYMENT_HOLD_SECONDS);
-    let mut bind_hold =
-        prepare_expires_at + chrono::Duration::seconds(i64::from(window_seconds)) + skew;
+    let mut bind_hold = order.paykit_bind_hold().unwrap_or(
+        prepare_expires_at + chrono::Duration::seconds(i64::from(window_seconds)) + skew,
+    );
     let seen = seen.is_some_and(|observation| !observed_differs_from_offer(&order, observation));
 
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
@@ -5357,6 +5358,79 @@ async fn keep_reviewed_item(
     Ok(())
 }
 
+/// When the hold of the order's current Paykit request ends, as SQL over
+/// `orders`: what was stored when the request was bound, and for a request
+/// without that the latest prepare expiry plus payment window plus skew margin
+/// (as `OrderRow::paykit_bind_hold` and its fallback).
+macro_rules! bind_hold_sql {
+    () => {
+        "COALESCE( \
+             CASE WHEN paykit_bind_hold_invoice_id = paykit_invoice_id \
+                 THEN paykit_bind_hold_expires_at END, \
+             paykit_prepare_expires_at \
+                 + make_interval(secs => paykit_payment_window_seconds + 60))"
+    };
+}
+
+/// Limits an order's hold to that of its request when a review ends and the
+/// request waits for a payment again. Only the review may have kept the item
+/// longer. The sweep frees it at once if that time has passed. An auction's
+/// reservation goes back to its own end, if it was moved past it.
+async fn limit_to_request_hold(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    order: &crate::model::OrderRow,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    if order.state != "pending_payment" {
+        return Ok(());
+    }
+    sqlx::query(concat!(
+        "UPDATE orders SET hold_expires_at = LEAST(hold_expires_at, ",
+        bind_hold_sql!(),
+        ") WHERE id = $1 AND stock_held AND auction_aggregate_id IS NULL"
+    ))
+    .bind(order.id)
+    .execute(&mut **tx)
+    .await?;
+    if order.auction_aggregate_id.is_none() {
+        return Ok(());
+    }
+    // A later payment may take the seller lock, which comes before reservations.
+    let fence = state.confirm_keys().fence;
+    crate::region_fence::lock_seller_for_payment(tx, fence, &order.seller_pubky).await?;
+    let Some(reservation_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id).await?
+    else {
+        return Ok(());
+    };
+    let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT created_at FROM reservations WHERE id = $1 AND status = 'active' FOR UPDATE",
+    )
+    .bind(reservation_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(created_at) = created_at else {
+        return Ok(());
+    };
+    let own_end =
+        created_at + chrono::Duration::seconds(crate::handlers::auction::AUCTION_HOLD_SECONDS);
+    let skew = chrono::Duration::seconds(crate::payment_methods::UPSTREAM_HOLD_CLOCK_SKEW_SECONDS);
+    sqlx::query(
+        "UPDATE reservations SET expires_at = LEAST(expires_at, $2), updated_at = $3 WHERE id = $1",
+    )
+    .bind(reservation_id)
+    .bind(own_end)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE orders SET hold_expires_at = LEAST(hold_expires_at, $2) WHERE id = $1")
+        .bind(order.id)
+        .bind(own_end - skew)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Ends the review of a USDT transfer that counts for another order. Nothing
 /// paid this one, so there is nothing to decide and nobody is told: the order
 /// waits for a payment again, or is expired if it has ended, and shows no
@@ -5499,7 +5573,12 @@ async fn end_review_without_payment(
     if for_operator {
         return Ok(true);
     }
-    if on_its_way || money.is_some() || transfer.is_some() {
+    // Without Bitcoin or a transfer in a block nothing here can be paid yet,
+    // also while a transfer is on its way, so the request's own hold decides.
+    // Seen or confirmed Bitcoin and a transfer in a block may still count.
+    if request_state == "pending" && transfer.is_none() {
+        limit_to_request_hold(state, tx, order, now).await?;
+    } else {
         keep_reviewed_item(state, tx, row, order, now).await?;
     }
     let row = ClaimedPaykitOrder {
@@ -6200,20 +6279,23 @@ const UPSTREAM_ACTIVATED_HOLD: &str = "CASE WHEN auction_aggregate_id IS NULL \
 
 /// Marks a pending Paykit order `detected`; `$1` is the order, `$2` now, `$3`
 /// whether the payment has the right amount but is late. Unless it is, a held
-/// upstream order gets its bind hold back (latest prepare expiry + payment
-/// window + skew margin): Bitcoin is on time by first sighting, so a payment
-/// seen before the request's deadline may still confirm after it.
+/// upstream order gets its bind hold back (`bind_hold_sql`): Bitcoin is on time
+/// by first sighting, so a payment seen before the request's deadline may still
+/// confirm after it.
 /// [`hold_detected_item`] keeps the item longer while such a payment is seen.
-const MARK_PAYKIT_DETECTED: &str = "UPDATE orders SET paykit_request_state = 'detected', \
+const MARK_PAYKIT_DETECTED: &str = concat!(
+    "UPDATE orders SET paykit_request_state = 'detected', \
      hold_expires_at = CASE WHEN paykit_api = 'upstream' AND auction_aggregate_id IS NULL \
          AND state = 'pending_payment' AND stock_held AND NOT $3 \
          AND EXISTS (SELECT 1 FROM payments p WHERE p.id = orders.payment_id \
              AND p.state = 'awaiting_entitlement') \
-         THEN GREATEST(hold_expires_at, paykit_prepare_expires_at \
-             + make_interval(secs => paykit_payment_window_seconds + 60)) \
+         THEN GREATEST(hold_expires_at, ",
+    bind_hold_sql!(),
+    ") \
          ELSE hold_expires_at END, \
      updated_at = $2 \
-     WHERE id = $1 AND paykit_request_state = 'pending'";
+     WHERE id = $1 AND paykit_request_state = 'pending'"
+);
 
 /// The payment half of the window sweeps: a payment the window may still
 /// expire, or a Locks payment parked by [`park_unverified_completion`]. A

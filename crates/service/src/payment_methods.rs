@@ -2486,6 +2486,7 @@ async fn bind_payment_method_inner(
          paykit_request_state = CASE WHEN $4::text IS NULL THEN NULL ELSE 'preparing' END, \
          paykit_delivery_state = NULL, paykit_api = NULL, paykit_payment_reference = NULL, \
          paykit_operation_id = NULL, paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
+         paykit_bind_hold_expires_at = NULL, paykit_bind_hold_invoice_id = NULL, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
          paykit_payment_amounts = NULL, payment_finality = NULL, payment_finality_at = NULL, \
          payment_address = NULL, \
@@ -3041,6 +3042,8 @@ async fn bind_payment_method_inner(
                  bitcoin_quote_expires_at = $18, bitcoin_quote_currency = $15, \
                  bitcoin_quote_exponent = $16, bitcoin_quote_spread_bps = $17, \
                  hold_expires_at = COALESCE($20, hold_expires_at), \
+                 paykit_bind_hold_expires_at = $20, \
+                 paykit_bind_hold_invoice_id = CASE WHEN $20::TIMESTAMPTZ IS NOT NULL THEN $2::UUID END, \
                  paykit_payment_reference = $21, paykit_operation_id = $22, \
                  paykit_payment_window_seconds = $23, paykit_asset = $24, \
                  paykit_amount_minor = $25, paykit_accepted_assets = $26, \

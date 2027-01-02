@@ -115,6 +115,7 @@ pub(crate) async fn release_attempt(
          paykit_stack_id = NULL, paykit_stack_endpoint = NULL, \
          paykit_payment_reference = NULL, paykit_operation_id = NULL, \
          paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
+         paykit_bind_hold_expires_at = NULL, paykit_bind_hold_invoice_id = NULL, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
          paykit_payment_amounts = NULL, paykit_total_sats = NULL, \
          paykit_expires_at = NULL, paykit_prepare_expires_at = NULL, \
@@ -783,7 +784,8 @@ async fn route_released_settlement(
          paykit_observed_sats = $20, paykit_payment_reference = $23, \
          paykit_operation_id = $24, paykit_payment_window_seconds = $25, paykit_asset = $26, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
-         paykit_payment_amounts = NULL, usd_conversion_pair = NULL, \
+         paykit_payment_amounts = NULL, paykit_bind_hold_expires_at = NULL, \
+         paykit_bind_hold_invoice_id = NULL, usd_conversion_pair = NULL, \
          usd_conversion_source = NULL, usd_conversion_usd_rate = NULL, \
          usd_conversion_currency_rate = NULL, usd_conversion_fetched_at = NULL, \
          usd_conversion_cents = NULL, \

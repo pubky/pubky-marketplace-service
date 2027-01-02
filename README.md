@@ -1328,9 +1328,12 @@ working unchanged (Bitcoin only, its projection unchanged).
   `not_in_manual_review`), and a seller can't confirm an order that waits with
   it (`confirmation_observation_mismatch`). Any other payment that is there
   when the review ends, Bitcoin or another transfer, counts in the same
-  transaction, and while it waits for a block the item stays reserved for
-  another day. Once the seller has closed the review, or an operator has a
-  payment of the request, such a payment goes to an operator instead
+  transaction. While Bitcoin waits for a block the item stays reserved for
+  another day. A transfer in no block keeps it only as long as its request
+  does. From 13 days after the payment deadline, a review doesn't end this way
+  while a payment still waits for a block. Once the seller has closed the
+  review, or an operator has a payment of the request, such a payment goes to
+  an operator instead
   ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)), and
   the review ends a day after the payment deadline at the earliest, because the
   order isn't polled after it. A transfer that Paykit only stops
