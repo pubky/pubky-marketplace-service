@@ -1380,10 +1380,15 @@ working unchanged (Bitcoin only, its projection unchanged).
   Money on the other rail after the order settled, or while a USDT payment
   waits for its seller or its refund, is held for an operator as
   `needs_review` (`payment_settled`) like money on a released attempt. Each
-  payment in a block is held once. So is a second Bitcoin payment of an order
-  whose first one went to review, open or closed: the seller's decision and the
-  first payment stay as they are. Bitcoin that takes the place of a payment no
-  block has, as with a higher fee, is no second payment. USDT on a released
+  payment that Paykit reports in a block is held once. So is another Bitcoin
+  payment than the one that went to review, open or closed, or that the seller
+  still decides about. If no block has the order's own payment, the other may
+  have replaced it, as with a higher fee. Paykit doesn't say so, and the entry
+  names both for the operator to check. Only an order paid without a review
+  takes one of the same amount as a replacement, unless Paykit reports the first
+  one in a block later.
+  [docs/paykit-released-attempts.md](docs/paykit-released-attempts.md) says what
+  isn't reported or polled. USDT on a released
   attempt is held for an operator
   (`other_rail`) and never restored automatically. If Paykit saw USDT while the
   order waited for its seller on Bitcoin, the poller looks for it until 14 days

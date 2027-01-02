@@ -3046,18 +3046,22 @@ fn reported_bitcoin(
 }
 
 /// Compares a reported Bitcoin payment with the one the order names, and holds
-/// it for an operator if it is a second one. `payment` has its facts if a block
-/// has it. Returns whether it was held now, or `None` if the order names no
+/// it for an operator if it is another one. `payment` has its facts if a block
+/// has it. Returns whether one was held now, or `None` if the order names no
 /// Bitcoin payment to compare with.
 ///
 /// Paykit names one Bitcoin payment of a request, and a later one can take its
-/// place. A replaced payment never gets into a block, so two payments in a block
-/// are two. One that no block has, or that lost its block, may have been
-/// replaced by the next one that gets into a block. That one is then the
-/// payment to compare with, which `bitcoin_in_block` in the observation keeps:
-/// its transaction, or `false` if no block has it. Without the key the payment
-/// that the order names is as it was last stored. What the order shows of that
-/// payment never changes here. The caller holds the order row.
+/// place. If no block has the order's own payment, or its block was undone, the
+/// next one in a block may be the same money with a higher fee, or a second
+/// payment. Paykit doesn't say which, so an operator gets it with the payment
+/// it may replace ([`hold_possible_replacement`]). Only on an order that was
+/// paid without a review nobody is told, if the amount is the same, until the
+/// own payment gets into a block as well.
+///
+/// `bitcoin_in_block` in the observation keeps the payment that a block has as
+/// last reported, or `false` if none. Without the key it is the payment that
+/// the order names, as last stored. What the order shows of that payment never
+/// changes here. The caller holds the payment and order rows.
 async fn follow_own_bitcoin(
     tx: &mut Transaction<'_, Postgres>,
     order: &crate::model::OrderRow,
@@ -3079,22 +3083,16 @@ async fn follow_own_bitcoin(
     let Some(own) = own else {
         return Ok(None);
     };
-    let in_block = match shown.get("bitcoin_in_block") {
-        Some(known) => known.as_str(),
-        None => {
-            let confirmed = match shown["confirmations"].as_u64() {
-                Some(count) => count > 0,
-                None => shown["state"] == "confirmed",
-            };
-            (beside_usdt || confirmed && shown["disappeared"] != true).then_some(own)
-        }
+    let last = shown.get("bitcoin_in_block");
+    let in_block = match last {
+        Some(last) => last["txid"].as_str(),
+        None => (beside_usdt || bitcoin_is_in_block(shown)).then_some(own),
     };
     let is_known = in_block.is_some_and(|known| known.eq_ignore_ascii_case(txid));
+    let is_own = own.eq_ignore_ascii_case(txid);
     let now_in_block = match payment {
         None if is_known => serde_json::json!(false),
-        Some(_) if !is_known && (in_block.is_none() || own.eq_ignore_ascii_case(txid)) => {
-            serde_json::json!(txid)
-        }
+        Some(payment) if !is_known && (in_block.is_none() || is_own) => serde_json::json!(payment),
         Some(payment) if !is_known => {
             return Ok(Some(hold_for_operator(tx, order, payment, now).await?));
         }
@@ -3108,7 +3106,51 @@ async fn follow_own_bitcoin(
     .bind(now_in_block)
     .execute(&mut **tx)
     .await?;
-    Ok(Some(false))
+    let Some(payment) = payment else {
+        return Ok(Some(false));
+    };
+    if is_own {
+        // The one that seemed to take its place didn't.
+        return match last.and_then(stored_bitcoin) {
+            Some(other) => Ok(Some(hold_for_operator(tx, order, &other, now).await?)),
+            None => Ok(Some(false)),
+        };
+    }
+    let paid_without_review: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payments \
+         WHERE order_id = $1 AND state = 'confirmed' AND resolution_outcome IS NULL)",
+    )
+    .bind(order.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if paid_without_review && shown["observed_sats"].as_u64() == payment.observed_sats {
+        return Ok(Some(false));
+    }
+    Ok(Some(
+        hold_possible_replacement(tx, order, payment, Some(own), now).await?,
+    ))
+}
+
+/// Whether a block had the Bitcoin payment of this observation when it was
+/// stored.
+fn bitcoin_is_in_block(observation: &Value) -> bool {
+    let confirmed = match observation["confirmations"].as_u64() {
+        Some(count) => count > 0,
+        None => observation["state"] == "confirmed",
+    };
+    confirmed && observation["disappeared"] != true
+}
+
+/// The Bitcoin payment of a stored observation.
+fn stored_bitcoin(observation: &Value) -> Option<crate::payments::PaykitObservation> {
+    Some(crate::payments::PaykitObservation {
+        txid: Some(observation["txid"].as_str()?.to_owned()),
+        observed_sats: observation["observed_sats"].as_u64(),
+        confirmations: observation["confirmations"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok()),
+        ..Default::default()
+    })
 }
 
 /// Applies one confirmed paykit payment: `awaiting_entitlement → confirmed`
@@ -4284,7 +4326,9 @@ async fn apply_shared_manual_observation(
 /// advancing the order and without touching the observation frozen at
 /// entry (A1). Money on the other rail than the order entered on is not its
 /// payment and never replaces it. A note on Bitcoin beside the payment stays
-/// ([`remember_bitcoin_beside`]). The caller holds the payment row lock.
+/// ([`remember_bitcoin_beside`]). Another Bitcoin payment than the stored one
+/// takes its place only as [`keep_stored_bitcoin`] says. The caller holds the
+/// payment row lock.
 /// Returns whether the order was still inside, on the observation's rail.
 async fn refresh_seller_confirmation_facts(
     tx: &mut Transaction<'_, Postgres>,
@@ -4293,6 +4337,9 @@ async fn refresh_seller_confirmation_facts(
     observation: &crate::payments::PaykitObservation,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
+    if keep_stored_bitcoin(tx, row, observation_doc, observation, now).await? {
+        return Ok(true);
+    }
     let refreshed = sqlx::query(
         "UPDATE orders SET updated_at = $3, \
          paykit_observation = $2 || jsonb_strip_nulls(jsonb_build_object(\
@@ -4310,6 +4357,75 @@ async fn refresh_seller_confirmation_facts(
         return Ok(false);
     }
     record_confirmations(tx, row.payment_id, observation, now).await?;
+    Ok(true)
+}
+
+/// Whether an order waiting for its seller keeps its Bitcoin payment although
+/// the report names another one. Paykit names one Bitcoin payment of a request,
+/// so a payment in a block that leaves the report may be known to nobody else:
+///
+/// - one that an operator has never becomes the order's;
+/// - if the stored payment is in a block, a report of the right amount takes its
+///   place, and an operator gets the stored one;
+/// - otherwise the stored one stays, and an operator gets the other once a block
+///   has it.
+///
+/// Paykit leaves a payment of the right amount only when its block is undone, so
+/// one that stays is then marked as gone.
+async fn keep_stored_bitcoin(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &ClaimedPaykitOrder,
+    observation_doc: &Value,
+    observation: &crate::payments::PaykitObservation,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let Some(order) = fetch_order_for_update(tx, row.id).await? else {
+        return Ok(false);
+    };
+    let waits_on_bitcoin = order.payment_method.as_deref() == Some("paykit")
+        && order.payment_asset.as_deref() == Some("BTC")
+        && order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation")
+        && observation.asset != Some(AcceptedAsset::Usdt);
+    let shown = order
+        .paykit_observation
+        .as_ref()
+        .filter(|_| waits_on_bitcoin);
+    let Some((shown, stored)) = shown.and_then(|shown| Some((shown, stored_bitcoin(shown)?)))
+    else {
+        return Ok(false);
+    };
+    let (Some(own), Some(reported)) = (stored.txid.as_deref(), observation.txid.as_deref()) else {
+        return Ok(false);
+    };
+    if own.eq_ignore_ascii_case(reported) {
+        return Ok(false);
+    }
+    let in_block = bitcoin_is_in_block(shown);
+    let with_operator = held_entry(tx, &order)
+        .await?
+        .is_some_and(|held| on_record(&held, observation));
+    if !with_operator {
+        if !in_block {
+            return Ok(false);
+        }
+        if observation_doc["amount_matched"] == true {
+            hold_possible_replacement(tx, &order, &stored, Some(reported), now).await?;
+            return Ok(false);
+        }
+        if bitcoin_is_in_block(observation_doc) {
+            hold_possible_replacement(tx, &order, observation, Some(own), now).await?;
+        }
+    }
+    if in_block && shown["amount_matched"] == true {
+        sqlx::query(
+            "UPDATE orders SET updated_at = $2, paykit_observation = \
+                 jsonb_set(paykit_observation, '{disappeared}', 'true') WHERE id = $1",
+        )
+        .bind(order.id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(true)
 }
 
@@ -6025,8 +6141,16 @@ async fn hold_for_operator(
     observation: &crate::payments::PaykitObservation,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    crate::paykit_attempts::record_released_attempt(tx, order.id, now).await?;
-    let held: Option<Value> = sqlx::query_scalar(
+    hold_possible_replacement(tx, order, observation, None, now).await
+}
+
+/// What an operator has for the order's own request, waiting or resolved, in
+/// the form that [`on_record`] reads. The caller holds the order row.
+async fn held_entry(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &crate::model::OrderRow,
+) -> Result<Option<Value>, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT jsonb_strip_nulls(jsonb_build_object('review_reason', review_reason, \
              'observation', observation, 'resolution_outcome', resolution_outcome, \
              'resolution_note', resolution_note, 'resolved_by', resolved_by, \
@@ -6038,13 +6162,31 @@ async fn hold_for_operator(
     .bind(order.id)
     .bind(order.paykit_invoice_id)
     .fetch_optional(&mut **tx)
-    .await?;
+    .await
+}
+
+/// [`hold_for_operator`] for a payment that may be the same money as another
+/// Bitcoin payment of the request: one may have replaced the other.
+/// `may_replace` names that other one, so that an operator checks both before
+/// anything goes back.
+async fn hold_possible_replacement(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &crate::model::OrderRow,
+    observation: &crate::payments::PaykitObservation,
+    may_replace: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    crate::paykit_attempts::record_released_attempt(tx, order.id, now).await?;
+    let held = held_entry(tx, order).await?;
     let mut details = serde_json::json!({
         "status": "second_rail",
         "paid_asset": order.payment_asset,
         "observed_at": now,
         "observation": observation,
     });
+    if let Some(txid) = may_replace {
+        details["may_replace"] = serde_json::json!(txid);
+    }
     if let Some(held) = held {
         if on_record(&held, observation) {
             return Ok(false);
