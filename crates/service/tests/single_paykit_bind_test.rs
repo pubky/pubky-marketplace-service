@@ -10959,13 +10959,18 @@ async fn unconfirmed_bitcoin_does_not_replace_a_payment_the_seller_decides_about
         poll_now(&f.app, at(3)).await;
         assert_gone_cannot_be_confirmed(&f, order_id).await;
 
+        // Seen again, but in no block yet.
+        report_nth_bitcoin(&f, &active, 1, 0, true);
+        poll_now(&f.app, at(4)).await;
+        assert_gone_cannot_be_confirmed(&f, order_id).await;
+
         let (kept, held) = if comes_back {
             (1, vec![])
         } else {
             (2, vec![bitcoin_txid(1)])
         };
         report_nth_bitcoin(&f, &active, kept, 1, true);
-        poll_now(&f.app, at(4)).await;
+        poll_now(&f.app, at(5)).await;
         assert_eq!(with_operator(&pool, order_id).await, held, "{comes_back}");
         let (status, body) = confirm(&f, &f.seller.token, order_id).await;
         assert_eq!(status, StatusCode::OK, "{comes_back}: {body}");
@@ -11017,10 +11022,18 @@ async fn every_payment_beside_the_one_the_seller_decides_about_reaches_an_operat
                 assert_gone_cannot_be_confirmed(&f, order_id).await;
             }
         }
+        if paid_on == "USDT" {
+            leg["confirmations"] = json!(0);
+            leg["finalized"] = json!(false);
+            let no_block = usdt_status(active.invoice, active.deadline, leg.clone());
+            f.paykit.set_marketplace_status(active.invoice, no_block);
+            poll_now(&f.app, at(6)).await;
+            assert_gone_cannot_be_confirmed(&f, order_id).await;
+        }
         f.paykit.set_marketplace_status(active.invoice, own);
-        poll_now(&f.app, at(6)).await;
+        poll_now(&f.app, at(7)).await;
         assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
-        let mut after = at(7);
+        let mut after = at(8);
         if in_review {
             after = at(1) + Duration::hours(25);
             let routed =
@@ -11097,14 +11110,24 @@ async fn a_transfer_used_elsewhere_cannot_be_confirmed(pool: PgPool) {
     leg["tx_hash"] = json!(transfer_for(&active));
     let used = mismatched_usdt_status(&active, leg);
     let nothing = nothing_observed(active.invoice, active.deadline);
-    for (poll, status) in [(2, used), (3, nothing)] {
+    let mut leg = usdt_leg(0, true, true, false);
+    leg["tx_hash"] = json!(transfer_for(&active));
+    let no_block = usdt_status(active.invoice, active.deadline, leg);
+    let mut leg = not_credited_leg("late", false);
+    leg["tx_hash"] = json!(transfer_for(&active));
+    let late = mismatched_usdt_status(&active, leg);
+    for (poll, status) in [(2, used), (3, nothing), (4, no_block), (5, late)] {
         f.paykit.set_marketplace_status(active.invoice, status);
         poll_now(&f.app, at(poll)).await;
         assert_gone_cannot_be_confirmed(&f, order_id).await;
     }
+    assert_eq!(
+        stored_observation(&pool, order_id).await["used_elsewhere"],
+        json!(true)
+    );
 
     report_paid_by_the_transfer_for(&f, &active, &active);
-    poll_now(&f.app, at(4)).await;
+    poll_now(&f.app, at(6)).await;
     let (status, body) = confirm(&f, &f.seller.token, order_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }

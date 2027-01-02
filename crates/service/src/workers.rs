@@ -3166,8 +3166,9 @@ fn bitcoin_ever_had_block(observation: &Value) -> bool {
 }
 
 /// What marks a stored payment as gone. With `other_reported` the order keeps it
-/// although Paykit reports another one. That lasts until Paykit reports the
-/// stored one again, and its seller can't confirm it until then.
+/// although Paykit reports another one. That lasts until Paykit credits the
+/// stored one, or a block has it, again, and its seller can't confirm it until
+/// then.
 fn gone(other_reported: bool) -> Value {
     if other_reported {
         serde_json::json!({ "disappeared": true, "other_reported": true })
@@ -4366,24 +4367,36 @@ async fn refresh_seller_confirmation_facts(
     if keep_stored_bitcoin(tx, row, observation_doc, observation, now).await? {
         return Ok(true);
     }
-    // A payment whose block was undone keeps that it had one.
-    let refreshed = sqlx::query(
+    // A payment whose block was undone keeps that it had one. What keeps its
+    // seller from confirming it ([`gone`], [`mark_used_transfer`]) ends only once
+    // Paykit credits the transfer, or a block has the Bitcoin.
+    const SAME_PAYMENT: &str = "lower(paykit_observation->>'txid') = lower($2::jsonb->>'txid')";
+    let received = if observation.asset == Some(AcceptedAsset::Usdt) {
+        observation.credited == Some(true)
+    } else {
+        bitcoin_is_in_block(observation_doc)
+    };
+    let refreshed = sqlx::query(&format!(
         "UPDATE orders SET updated_at = $3, \
          paykit_observation = $2 || jsonb_strip_nulls(jsonb_build_object(\
              'other_rail_detected', paykit_observation->'other_rail_detected', \
              'other_rail_seen', paykit_observation->'other_rail_seen', \
-             'had_block', CASE WHEN NOT $4 \
-                 AND lower(paykit_observation->>'txid') = lower($2::jsonb->>'txid') \
+             'other_reported', CASE WHEN NOT $5 AND {SAME_PAYMENT} \
+                 THEN paykit_observation->'other_reported' END, \
+             'used_elsewhere', CASE WHEN NOT $5 AND {SAME_PAYMENT} \
+                 THEN paykit_observation->'used_elsewhere' END, \
+             'had_block', CASE WHEN NOT $4 AND {SAME_PAYMENT} \
                  AND (paykit_observation->'had_block' = 'true' \
                       OR COALESCE((paykit_observation->>'confirmations')::bigint > 0, \
                                   paykit_observation->>'state' = 'confirmed')) \
                  THEN TRUE END)) \
          WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation'",
-    )
+    ))
     .bind(row.id)
     .bind(observation_doc)
     .bind(now)
     .bind(bitcoin_had_block(observation_doc))
+    .bind(received)
     .execute(&mut **tx)
     .await?;
     if refreshed.rows_affected() != 1 {
