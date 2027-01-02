@@ -9452,6 +9452,142 @@ async fn a_seller_confirmed_usdt_transfer_that_disappears_is_marked_and_reverted
     assert_eq!(stored.state, "pending_payment");
 }
 
+async fn stored_observation(pool: &PgPool, order_id: &str) -> Value {
+    sqlx::query_scalar("SELECT paykit_observation FROM orders WHERE id = $1")
+        .bind(uuid(order_id))
+        .fetch_one(pool)
+        .await
+        .expect("observation")
+}
+
+/// Short Bitcoin never takes the place of a transfer that is gone while the
+/// seller decides. The transfer still becomes final once it is back, and an
+/// operator gets the Bitcoin only.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn short_bitcoin_does_not_replace_a_usdt_transfer_that_disappeared(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let transfer = usdt_leg(2, true, true, false);
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(active.invoice, active.deadline, transfer),
+    );
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+
+    let mut report = short_bitcoin_mined_late(&active);
+    f.paykit
+        .set_marketplace_status(active.invoice, report.clone());
+    poll_now(&f.app, active.deadline + Duration::minutes(5)).await;
+    let stored = facts(&pool, &order_id).await;
+    assert_eq!(
+        stored.paykit_request_state.as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+    assert_eq!(stored.payment_asset.as_deref(), Some("USDT"));
+    assert_eq!(stored.payment_finality.as_deref(), Some("reverted"));
+    let observation = stored_observation(&pool, &order_id).await;
+    assert_eq!(observation["txid"], json!(TX_HASH));
+    assert_eq!(observation["disappeared"], json!(true));
+
+    let over = active.deadline + Duration::hours(25);
+    let routed = marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+        &f.app.state,
+        over,
+    )
+    .await
+    .expect("window reaper runs");
+    assert_eq!(routed, 1);
+    report["usdt_arbitrum"] = usdt_leg(9, true, true, true);
+    f.paykit.set_marketplace_status(active.invoice, report);
+    poll_now(&f.app, over + Duration::hours(1)).await;
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("final")
+    );
+    assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
+}
+
+/// Bitcoin that Paykit saw only while the transfer was gone still reaches an
+/// operator when its block comes days after the seller confirmed the USDT.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_seen_while_the_usdt_was_gone_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    let report = |bitcoin, usdt| {
+        status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: if usdt { "confirmed" } else { "detected" },
+                bitcoin,
+                usdt: usdt.then(|| usdt_leg(9, true, true, true)),
+                paid_asset: usdt.then_some("USDT"),
+            },
+        )
+    };
+    let unfinal = usdt_leg(1, true, true, false);
+    for (n, status) in [
+        usdt_status(active.invoice, active.deadline, unfinal),
+        report(Some(bitcoin_leg(0, true)), false),
+        report(None, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.paykit.set_marketplace_status(active.invoice, status);
+        poll_now(&f.app, at(1 + n as i64)).await;
+    }
+    let (status, body) = confirm(&f, &f.seller.token, &order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paid = facts(&pool, &order_id).await;
+    assert_eq!(paid.payment_asset.as_deref(), Some("USDT"));
+    assert_eq!(paid.payment_finality.as_deref(), Some("final"));
+
+    f.paykit
+        .set_marketplace_status(active.invoice, report(Some(bitcoin_leg(1, true)), true));
+    poll_now(&f.app, active.deadline + Duration::days(3)).await;
+    assert_eq!(with_operator(&pool, &order_id).await, [BTC_TXID]);
+}
+
+/// A report of Bitcoin read before the order began to wait for its seller on
+/// USDT, but applied after it, leaves the transfer in place.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_bitcoin_report_does_not_replace_the_usdt_the_seller_decides_about(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: "confirmed",
+                bitcoin: Some(bitcoin_leg(3, true)),
+                usdt: None,
+                paid_asset: Some("BTC"),
+            },
+        ),
+    );
+    poll_slowly(&f, active.invoice, at(1), async {
+        let transfer = usdt_leg(1, true, true, false);
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            usdt_status(active.invoice, active.deadline, transfer),
+        );
+        assert_eq!(poll_now(&f.app, at(2)).await, 1);
+    })
+    .await;
+    let stored = facts(&pool, order_id).await;
+    assert_eq!(stored.payment_asset.as_deref(), Some("USDT"));
+    assert_eq!(
+        stored_observation(&pool, order_id).await["txid"],
+        json!(TX_HASH)
+    );
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn seller_confirmed_late_or_short_usdt_keeps_its_review_route(pool: PgPool) {
     for (matched, on_time) in [(false, true), (true, false)] {
@@ -10163,6 +10299,50 @@ async fn short_bitcoin_on_a_released_request_after_an_abandoned_review_goes_to_a
 
     assert_eq!(with_operator(&pool, &order_id).await, ["9".repeat(64)]);
     assert_eq!(payment_and_reason(&pool, &order_id).await, closed);
+    assert_eq!(review_notices(&f).await, notices);
+}
+
+/// The seller's decision also holds once the transfer it was about has paid
+/// another order and the review has ended: Bitcoin seen on the earlier request
+/// before that, and mined after it, goes to an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn short_bitcoin_on_a_released_request_after_a_closed_review_ended_goes_to_an_operator(
+    pool: PgPool,
+) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = active_order(&f).await;
+    let order_id = first.order.order_id.clone();
+    let released = first.invoice;
+    let mut mined = short_bitcoin_mined_late(&first);
+    mined["request_state"] = json!("rejected");
+    mined["bitcoin"]["txid"] = json!("9".repeat(64));
+    let mut seen = mined.clone();
+    seen["payment_state"] = json!("detected");
+    seen["bitcoin"]["confirmations"] = json!(0);
+    assert_eq!(refuse(&f, &first, at(1)).await, 1);
+    let second = bind_again(&f, first.order).await;
+
+    f.paykit.set_marketplace_status(released, seen);
+    report_late_transfer(&f, &second, Some(PAYMENT_ADDRESS));
+    poll_now(&f.app, at(20)).await;
+    resolve_review(&f, &order_id, "abandoned").await;
+    let other = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &second, &other);
+    f.paykit.set_marketplace_status(
+        second.invoice,
+        nothing_observed(second.invoice, second.deadline),
+    );
+    poll_now(&f.app, at(21)).await;
+    assert_eq!(facts(&pool, &other.order.order_id).await.state, "paid");
+    poll_now(&f.app, second.deadline + Duration::hours(24)).await;
+    assert_unpaid(&f, &second, "expired", "the review has ended").await;
+    let notices = review_notices(&f).await;
+
+    f.paykit.set_marketplace_status(released, mined);
+    poll_now(&f.app, second.deadline + Duration::days(2)).await;
+
+    assert_eq!(with_operator(&pool, &order_id).await, ["9".repeat(64)]);
+    assert_unpaid(&f, &second, "expired", "the Bitcoin was mined").await;
     assert_eq!(review_notices(&f).await, notices);
 }
 

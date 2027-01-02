@@ -25,7 +25,7 @@ Starting with migration 0121, each new attempt records the buyer's original meth
 
 `review_reason` values:
 
-- `payment_settled`: money confirmed on a released attempt after the order's payment was already confirmed, resolved, or under review. The buyer paid twice. Also money on the order's own request that the order can't take:
+- `payment_settled`: money confirmed on a released attempt after the order's payment was already confirmed, resolved, or under review. A review that the seller closed counts as resolved also after it has ended. The buyer paid twice. Also money on the order's own request that the order can't take:
   - on the rail that did not pay it;
   - another USDT transfer than the one its seller still decides about or has closed as `abandoned`;
   - once the USDT transfer in review counts for another order, every payment that comes after the seller has closed that review as `abandoned`, or after an operator got another payment of the request.

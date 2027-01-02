@@ -824,8 +824,9 @@ paykit-server issues it itself once the order is paid:
   amount enters the same `awaiting_seller_confirmation` window instead of
   paying. The paid rail and the transfer's finality are recorded at entry and
   finality keeps being polled while the seller decides; a transfer that is no
-  longer reported is marked `disappeared` and its finality `reverted`. The
-  seller confirms with the same `POST /v0/orders/{id}/confirm-bitcoin-payment`
+  longer reported is marked `disappeared` and its finality `reverted`, also
+  while the request shows Bitcoin, which never takes its place. The seller
+  confirms with the same `POST /v0/orders/{id}/confirm-bitcoin-payment`
   (`usdt_payment_seen` tells them it arrived). Physical fulfilment still waits
   for a final transfer after the order is paid.
 - **PayPal:** a postback-verified `Completed` notification that matches the

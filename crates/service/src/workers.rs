@@ -4108,9 +4108,10 @@ async fn apply_shared_manual_observation(
 /// `awaiting_seller_confirmation`: refreshes the live facts (confirmations
 /// progress, a refreshed observation after a disappearance) without ever
 /// advancing the order and without touching the observation frozen at
-/// entry (A1). A note on Bitcoin beside the payment stays
+/// entry (A1). Money on the other rail than the order entered on is not its
+/// payment and never replaces it. A note on Bitcoin beside the payment stays
 /// ([`remember_bitcoin_beside`]). The caller holds the payment row lock.
-/// Returns whether the order was still inside.
+/// Returns whether the order was still inside, on the observation's rail.
 async fn refresh_seller_confirmation_facts(
     tx: &mut Transaction<'_, Postgres>,
     row: &ClaimedPaykitOrder,
@@ -4122,11 +4123,13 @@ async fn refresh_seller_confirmation_facts(
         "UPDATE orders SET updated_at = $3, \
          paykit_observation = $2 || jsonb_strip_nulls(jsonb_build_object(\
              'other_rail_detected', paykit_observation->'other_rail_detected')) \
-         WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation'",
+         WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation' \
+         AND COALESCE(payment_asset, 'BTC') = $4",
     )
     .bind(row.id)
     .bind(observation_doc)
     .bind(now)
+    .bind(observation.asset.unwrap_or(AcceptedAsset::Btc).as_str())
     .execute(&mut **tx)
     .await?;
     if refreshed.rows_affected() != 1 {
@@ -4152,7 +4155,8 @@ type SellerWindowReport<'a> =
 /// the next poll reads the order afresh.
 ///
 /// Returns whether the order changed. A USDT report for an order that entered
-/// on Bitcoin is judged, and applied, by its Bitcoin leg.
+/// on Bitcoin is judged, and applied, by its Bitcoin leg. A report of Bitcoin
+/// alone for an order that entered on USDT says that its transfer is gone.
 fn apply_report_inside_seller_window<'a>(
     pool: &'a PgPool,
     row: &'a ClaimedPaykitOrder,
@@ -4207,9 +4211,11 @@ fn apply_report_inside_seller_window<'a>(
     })
 }
 
-/// Refreshes an order waiting for its seller from one report, under the
-/// canonical payment-then-order lock. Returns false, having changed
-/// nothing, when the payment or the order is no longer waiting.
+/// Refreshes an order waiting for its seller from one report of Bitcoin alone,
+/// under the canonical payment-then-order lock. An order that entered on USDT
+/// keeps its transfer, marked as gone ([`mark_shared_manual_disappeared`]).
+/// Returns false, having changed nothing, when the payment or the order is no
+/// longer waiting.
 async fn refresh_inside_seller_window(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -4231,6 +4237,16 @@ async fn refresh_inside_seller_window(
     if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
         tx.rollback().await?;
         return Ok(false);
+    }
+    let payment_asset: Option<String> =
+        sqlx::query_scalar("SELECT payment_asset FROM orders WHERE id = $1")
+            .bind(row.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if payment_asset.as_deref() == Some("USDT") {
+        mark_shared_manual_disappeared(&mut tx, row, now).await?;
+        tx.commit().await?;
+        return Ok(true);
     }
     let observation_doc = crate::bitcoin_review::observation_json(
         observed_state,
@@ -4582,14 +4598,14 @@ async fn apply_paykit_status_outcome<'a>(
         record_paykit_delivery(&state.pool, row, delivery).await?;
     }
     // An operator gets Bitcoin beside USDT once a block has it and the order is
-    // paid. Until then it is only noted.
-    let bitcoin_beside = matches!(
-        &outcome,
-        PaykitStatusOutcome::UsdtObserved { bitcoin, .. }
-            if matches!(**bitcoin, PaykitStatusOutcome::Detected { .. })
-                || row.paykit_request_state == "awaiting_seller_confirmation"
-                    && bitcoin_money(bitcoin).is_some()
-    );
+    // paid. Until then it is only noted, also while the transfer is gone.
+    let bitcoin = match &outcome {
+        PaykitStatusOutcome::UsdtObserved { bitcoin, .. } => bitcoin.as_ref(),
+        bitcoin => bitcoin,
+    };
+    let bitcoin_beside = matches!(bitcoin, PaykitStatusOutcome::Detected { .. })
+        || row.paykit_request_state == "awaiting_seller_confirmation"
+            && bitcoin_money(bitcoin).is_some();
     let changed = match row.paykit_request_state.as_str() {
         "confirmed" => apply_settled_status(state, row, &outcome, now).await?,
         "awaiting_seller_confirmation" => {
