@@ -83,6 +83,7 @@
           },
           "next_actor": null,
           "paykit_activation_state": "active",
+          "paykit_approval_expires_at": null,
           "paykit_delivery_state": null,
           "paykit_expires_at": "<timestamp:1>",
           "paykit_observation": {
@@ -458,6 +459,7 @@
           },
           "next_actor": "seller",
           "paykit_activation_state": "active",
+          "paykit_approval_expires_at": null,
           "paykit_delivery_state": null,
           "paykit_expires_at": "<timestamp:1>",
           "paykit_observation": {
@@ -638,6 +640,7 @@
           },
           "next_actor": null,
           "paykit_activation_state": "active",
+          "paykit_approval_expires_at": null,
           "paykit_delivery_state": null,
           "paykit_expires_at": "<timestamp:1>",
           "paykit_observation": {
@@ -788,6 +791,7 @@
           },
           "next_actor": "seller",
           "paykit_activation_state": "active",
+          "paykit_approval_expires_at": null,
           "paykit_delivery_state": null,
           "paykit_expires_at": "<timestamp:1>",
           "paykit_observation": {

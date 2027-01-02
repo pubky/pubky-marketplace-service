@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use marketplace_domain::Money;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -753,6 +753,10 @@ pub struct OrderRow {
     pub paykit_payment_reference: Option<Uuid>,
     pub paykit_operation_id: Option<String>,
     pub paykit_payment_window_seconds: Option<i32>,
+    /// When the hold a request was bound with ends, and that request's invoice.
+    /// Read through [`OrderRow::paykit_bind_hold`].
+    pub paykit_bind_hold_expires_at: Option<DateTime<Utc>>,
+    pub paykit_bind_hold_invoice_id: Option<Uuid>,
     pub paykit_asset: Option<String>,
     /// The issuing stack's identity, from the phase-1 response body (never
     /// configuration); every later message on this invoice is checked
@@ -844,6 +848,8 @@ pub struct OrderRow {
     /// it last changed; NULL for every order not paid in USDT.
     pub payment_finality: Option<String>,
     pub payment_finality_at: Option<DateTime<Utc>>,
+    /// The Arbitrum address a USDT payment came from, when Paykit names it.
+    pub payment_address: Option<String>,
     /// When money was first seen on the rail that did not pay the order.
     /// Never serialized.
     pub paykit_second_rail_at: Option<DateTime<Utc>>,
@@ -916,6 +922,14 @@ impl std::fmt::Debug for OrderRow {
             .field(
                 "paykit_payment_window_seconds",
                 &self.paykit_payment_window_seconds,
+            )
+            .field(
+                "paykit_bind_hold_expires_at",
+                &self.paykit_bind_hold_expires_at,
+            )
+            .field(
+                "paykit_bind_hold_invoice_id",
+                &self.paykit_bind_hold_invoice_id,
             )
             .field("paykit_asset", &self.paykit_asset)
             .field("paykit_stack_id", &self.paykit_stack_id)
@@ -1040,6 +1054,8 @@ impl OrderRow {
             paykit_payment_reference: None,
             paykit_operation_id: None,
             paykit_payment_window_seconds: None,
+            paykit_bind_hold_expires_at: None,
+            paykit_bind_hold_invoice_id: None,
             paykit_asset: None,
             paykit_stack_id: None,
             paykit_stack_endpoint: None,
@@ -1084,6 +1100,7 @@ impl OrderRow {
             usd_conversion_cents: None,
             payment_finality: None,
             payment_finality_at: None,
+            payment_address: None,
             paykit_second_rail_at: None,
             payment_confirmation: None,
             gateway_payment_seen_at: None,
@@ -1257,6 +1274,44 @@ impl OrderRow {
         }
     }
 
+    /// When Bitkit stops taking the approval of the order's active request.
+    /// paykit-server asks for it a minute before the payment deadline, or half
+    /// the payment window before it when that is less, so that it still sees a
+    /// payment made then in time. The window is the one the request was
+    /// prepared with.
+    fn paykit_approval_expires_at(&self) -> Option<DateTime<Utc>> {
+        if self.paykit_api.as_deref() != Some("upstream") {
+            return None;
+        }
+        let window = Duration::seconds(i64::from(self.paykit_payment_window_seconds?));
+        Some(self.paykit_expires_at? - Duration::minutes(1).min(window / 2))
+    }
+
+    /// When the hold of the order's current Paykit request ends, as set when the
+    /// request was bound. None where that isn't known, also when what is stored
+    /// is another request's.
+    pub(crate) fn paykit_bind_hold(&self) -> Option<DateTime<Utc>> {
+        let invoice_id = self.paykit_invoice_id?;
+        self.paykit_bind_hold_expires_at
+            .filter(|_| self.paykit_bind_hold_invoice_id == Some(invoice_id))
+    }
+
+    /// Whether the order still has what the seller's decision about a payment
+    /// in review is sent to paykit-server with.
+    pub fn has_resolution_pins(&self) -> bool {
+        self.paykit_request_reference.is_some()
+            && self.paykit_invoice_id.is_some()
+            && match self.paykit_api.as_deref() {
+                Some("fork") => {
+                    self.paykit_stack_id.is_some() && self.paykit_stack_endpoint.is_some()
+                }
+                Some("upstream") => {
+                    self.paykit_stack_id.is_none() && self.paykit_stack_endpoint.is_none()
+                }
+                _ => false,
+            }
+    }
+
     /// Whether only the seller marks this upstream Paykit order paid. A
     /// retired fork order keeps its creator's allocation mode instead.
     pub fn seller_confirms_paykit_payment(&self) -> bool {
@@ -1360,6 +1415,9 @@ impl OrderRow {
             "paykit_activation_state": self.paykit_activation_state,
             "paykit_total_sats": self.paykit_total_sats,
             "paykit_expires_at": self.paykit_expires_at.map(format_timestamp),
+            "paykit_approval_expires_at": self
+                .paykit_approval_expires_at()
+                .map(format_timestamp),
             "bitcoin_quote": self.bitcoin_quote_view(),
             "fulfillment": self.fulfillment,
             "first_revealed_at": self.first_revealed_at.map(format_timestamp),
@@ -1429,6 +1487,9 @@ impl OrderRow {
         // Only a USDT payment has finality (S3).
         if let Some(finality) = &self.payment_finality {
             view["payment_finality"] = json!(finality);
+        }
+        if let Some(address) = &self.payment_address {
+            view["payment_address"] = json!(address);
         }
         if let Some(conversion) = self.usd_conversion_view() {
             view["fx_conversion"] = conversion;
@@ -2159,9 +2220,10 @@ pub struct PaymentRow {
     /// The validated external refund reference. Never serialized on the
     /// payment projection (the order's `external_refund` carries it).
     pub refund_reference: Option<String>,
-    /// Why a late or mismatched settlement sits in `manual_review`
-    /// (`late_settlement` | `refund_required` | `amount_mismatch` |
-    /// `unpinned_legacy`). Projected to both actors.
+    /// Why a payment sits in `manual_review` (`late_settlement` |
+    /// `refund_required` | `amount_mismatch` | `upstream_inconsistent`).
+    /// Migration 0119 also allows `used_elsewhere` and `unpinned_legacy`,
+    /// which nothing writes. Projected to both actors.
     pub review_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -2285,8 +2347,8 @@ pub struct NotificationRow {
     /// the recipient is party to; NULL otherwise. Lets a client word
     /// `order_delivered` for a download rather than a parcel.
     pub order_fulfillment: Option<String>,
-    /// Why a `bitcoin_manual_review` notification was sent (migration
-    /// 0048); NULL on every other type.
+    /// Why a `bitcoin_manual_review` notification was sent (migration 0048,
+    /// values since 0119); NULL on every other type.
     pub review_reason: Option<String>,
 }
 

@@ -14,9 +14,8 @@
 //!   any idempotency lookup — attests the payment. The audit facts
 //!   (`confirmed_txid`, `confirmed_amount_sats`, the frozen observation)
 //!   derive from the stored Paykit observation, never the body;
-//!   `confirmation_basis` is `seller_attestation` for a tap and
-//!   `seller_wallet_receipt` when the seller's wallet Receipt confirmed
-//!   (`workers.rs`), never a body field.
+//!   `confirmation_basis` is always `seller_attestation`, never a body
+//!   field.
 //! - **The 24-hour seller-window reaper**: CAS `awaiting_seller_confirmation
 //!   -> confirmed` on the order plus `manual_review` on the payment, hold
 //!   PRESERVED, starting the two-business-day SLA and the seven-day clock.
@@ -130,11 +129,12 @@ pub fn observation_json(
         "observed_at": format_timestamp(now),
         "disappeared": disappeared,
     });
-    // Only a USDT leg names its rail and amount, so every Bitcoin
-    // observation document stays byte for byte what it was.
+    // Only a USDT leg names its rail and amount, and whether Paykit credited
+    // it, so every Bitcoin observation document stays byte for byte what it was.
     if let Some(asset) = observation.asset {
         document["asset"] = json!(asset);
         document["observed_units"] = json!(observation.observed_units);
+        document["credited"] = json!(observation.credited);
     }
     document
 }
@@ -335,54 +335,19 @@ async fn confirm_bitcoin_payment_inner(
         return replay;
     }
 
-    // Legacy-field equality: a supplied txid/amount must equal the stored
-    // observation exactly, otherwise the client believes it recorded
-    // something it did not. No state change, no audit row (F14).
     let observation = order
         .paykit_observation
         .clone()
         .unwrap_or_else(|| json!({}));
-    if let Some(supplied) = &body.txid {
-        let observed = observation["txid"].as_str();
-        if Some(supplied.as_str()) != observed {
-            tracing::info!(
-                order_id = %order_id,
-                "rejected a confirmation whose supplied txid disagrees with the observation"
-            );
-            return review_error(
-                ErrorCode::InvalidCommand,
-                review_reason(ReviewReason::ConfirmationObservationMismatch),
-                "The supplied transaction details do not match the observed payment.",
-            );
-        }
-    }
-    if let Some(supplied) = body.confirmed_amount_sats {
-        let observed = observation["observed_sats"].as_i64();
-        if Some(supplied) != observed {
-            tracing::info!(
-                order_id = %order_id,
-                "rejected a confirmation whose supplied amount disagrees with the observation"
-            );
-            return review_error(
-                ErrorCode::InvalidCommand,
-                review_reason(ReviewReason::ConfirmationObservationMismatch),
-                "The supplied transaction details do not match the observed payment.",
-            );
-        }
-    }
-
-    // An observation that says the amount did not match is not a payment the
-    // seller can attest as received: it stays with review, where the amount
-    // mismatch is resolved.
-    if observation["amount_matched"] == json!(false) {
+    if let Some((code, message)) = refused_observation(&observation, &body) {
         tracing::info!(
             order_id = %order_id,
-            "rejected a confirmation of an observation whose amount did not match the order"
+            "rejected a confirmation that disagrees with the observed payment"
         );
         return review_error(
-            ErrorCode::InvalidState,
+            code,
             review_reason(ReviewReason::ConfirmationObservationMismatch),
-            "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+            message,
         );
     }
 
@@ -396,14 +361,12 @@ async fn confirm_bitcoin_payment_inner(
         txid: confirmed_txid,
         amount_sats: confirmed_amount_sats,
         confirmed_at,
+        observation: confirmed_observation,
     } = match Box::pin(confirm_awaiting_payment(
         &mut tx,
         &actor.0,
         order_id,
-        order.clone(),
-        &observation,
-        body.reason.as_deref(),
-        None,
+        &body,
         state.confirm_keys(),
         now,
     ))
@@ -412,8 +375,8 @@ async fn confirm_bitcoin_payment_inner(
         Ok(confirmed) => confirmed,
         Err(failure) => {
             let _ = tx.rollback().await;
-            // Another confirmation (the seller's wallet Receipt, or a second
-            // tap) may have committed since the lookup above: replay it.
+            // A second tap may have committed since the lookup above: replay
+            // it.
             if matches!(failure, SellerConfirmFailure::NotAwaiting) {
                 if let Some(replay) =
                     replay_confirmation(&state, &actor.0, order_id, release_digital).await
@@ -458,7 +421,7 @@ async fn confirm_bitcoin_payment_inner(
                     "confirmed_reason": body.reason,
                     "confirmation_source": "seller",
                     "confirmation_basis": "seller_attestation",
-                    "paykit_observation": seller_observation(Some(&observation)),
+                    "paykit_observation": seller_observation(Some(&confirmed_observation)),
                 },
             })),
         )
@@ -469,10 +432,10 @@ async fn confirm_bitcoin_payment_inner(
 
 /// The recorded confirmation of an order, if one exists, as the reply to a
 /// repeated confirmation: the record is returned unchanged. When the seller
-/// asks for the release of instant lines still held for them (the wallet
-/// Receipt paid the order without one), the release happens here, in its own
-/// transaction; lines already released stay as they are. That reply carries
-/// the order projection, as the first confirmation's does.
+/// asks for the release of instant lines their first confirmation left held,
+/// the release happens here, in its own transaction; lines already released
+/// stay as they are. That reply carries the order projection, as the first
+/// confirmation's does.
 async fn replay_confirmation(
     state: &AppState,
     actor: &str,
@@ -542,18 +505,53 @@ async fn replay_confirmation(
 }
 
 /// What a seller confirmation recorded.
-pub(crate) struct ConfirmedPayment {
-    pub order: OrderRow,
-    pub txid: Option<String>,
-    pub amount_sats: Option<i64>,
-    pub confirmed_at: DateTime<Utc>,
+struct ConfirmedPayment {
+    order: OrderRow,
+    txid: Option<String>,
+    amount_sats: Option<i64>,
+    confirmed_at: DateTime<Utc>,
+    observation: Value,
+}
+
+/// Why the seller cannot confirm the observed payment with this request.
+fn refused_observation(
+    observation: &Value,
+    body: &ConfirmBitcoinPaymentBody,
+) -> Option<(ErrorCode, &'static str)> {
+    // Legacy-field equality: a supplied txid/amount must equal the stored
+    // observation exactly, otherwise the client believes it recorded
+    // something it did not. No state change, no audit row (F14).
+    if body
+        .txid
+        .as_deref()
+        .is_some_and(|supplied| Some(supplied) != observation["txid"].as_str())
+        || body
+            .confirmed_amount_sats
+            .is_some_and(|supplied| Some(supplied) != observation["observed_sats"].as_i64())
+    {
+        return Some((
+            ErrorCode::InvalidCommand,
+            "The supplied transaction details do not match the observed payment.",
+        ));
+    }
+    // An observation that says the amount did not match is not a payment the
+    // seller can attest as received: it stays with review, where the amount
+    // mismatch is resolved.
+    (observation["amount_matched"] == json!(false)).then_some((
+        ErrorCode::InvalidState,
+        "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+    ))
 }
 
 /// Why a seller confirmation changed nothing.
-pub(crate) enum SellerConfirmFailure {
+enum SellerConfirmFailure {
     /// The order is not inside `awaiting_seller_confirmation` (never was, or
     /// the reaper or another confirmation won).
     NotAwaiting,
+    /// The USDT transfer the order waits with counts for another order.
+    UsedElsewhere,
+    /// The observed payment is not one the request can confirm.
+    Observation(ErrorCode, &'static str),
     /// The fulfilment effects refused the payment.
     Effects(crate::result::CommandFailure),
     /// The order has no bind-time pin to resolve against.
@@ -566,12 +564,23 @@ impl SellerConfirmFailure {
         Self::Internal(context.to_string(), error.to_string())
     }
 
-    pub(crate) fn into_response(self) -> Response {
+    fn into_response(self) -> Response {
         match self {
             Self::NotAwaiting => review_error(
                 ErrorCode::InvalidState,
                 review_reason(ReviewReason::OrderNotAwaitingConfirmation),
                 "This order is not awaiting seller confirmation.",
+            ),
+            Self::UsedElsewhere => review_error(
+                ErrorCode::InvalidState,
+                review_reason(ReviewReason::ConfirmationObservationMismatch),
+                "The buyer's transfer already counts for another order, so it can't be confirmed \
+                 as paid.",
+            ),
+            Self::Observation(code, message) => review_error(
+                code,
+                review_reason(ReviewReason::ConfirmationObservationMismatch),
+                message,
             ),
             Self::Effects(failure) => review_error(
                 failure.code(),
@@ -591,19 +600,14 @@ impl SellerConfirmFailure {
 /// The seller's confirmation of an order inside
 /// `awaiting_seller_confirmation`, inside the caller's transaction: the
 /// conditional UPDATE out of the state, the fulfilment effects, the audit
-/// record and the pinned `paykit.resolve` outbox row. `wallet_receipt` is
-/// the Receipt the seller's wallet issued when the wallet, not the seller's
-/// tap, confirms; it is recorded on the audit row. On `Err` the caller rolls
-/// back. No network call happens here.
+/// record and the pinned `paykit.resolve` outbox row. On `Err` the caller
+/// rolls back. No network call happens here.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn confirm_awaiting_payment(
+async fn confirm_awaiting_payment(
     tx: &mut Transaction<'_, Postgres>,
     seller_pubky: &str,
     order_id: Uuid,
-    order: OrderRow,
-    observation: &Value,
-    reason: Option<&str>,
-    wallet_receipt: Option<&Value>,
+    body: &ConfirmBitcoinPaymentBody,
     keys: crate::ConfirmKeys<'_>,
     now: DateTime<Utc>,
 ) -> Result<ConfirmedPayment, SellerConfirmFailure> {
@@ -649,6 +653,25 @@ pub(crate) async fn confirm_awaiting_payment(
             "payment confirmation",
             &"payment left awaiting_entitlement mid-confirm",
         ));
+    }
+    // What the caller read came before the locks, and a report may have come
+    // since: everything from here is judged on the order as locked.
+    let order = fetch_order_for_update(tx, order_id)
+        .await
+        .map_err(|error| Failure::internal("order re-read", &error))?
+        .ok_or_else(|| Failure::internal("order re-read", &"order row missing"))?;
+    if refund_destination::stored_transfer_counts_elsewhere(tx, &order)
+        .await
+        .map_err(|error| Failure::internal("transfer check", &error))?
+    {
+        return Err(Failure::UsedElsewhere);
+    }
+    let observation = &order
+        .paykit_observation
+        .clone()
+        .unwrap_or_else(|| json!({}));
+    if let Some((code, message)) = refused_observation(observation, body) {
+        return Err(Failure::Observation(code, message));
     }
     sqlx::query(
         "UPDATE orders SET paykit_observed_sats = COALESCE(\
@@ -756,21 +779,16 @@ pub(crate) async fn confirm_awaiting_payment(
     .await
     .map_err(|error| Failure::internal("confirmation notification", &error))?;
     // The audit row: observation-derived facts, the basis, the frozen
-    // observation and any wallet Receipt. Inserted in the SAME transaction,
-    // so an unauthorised or losing call leaves no audit row behind.
+    // observation. Inserted in the SAME transaction, so an unauthorised or
+    // losing call leaves no audit row behind.
     let txid = observation["txid"].as_str().map(str::to_owned);
     let amount_sats = observation["observed_sats"].as_i64();
-    let basis = if wallet_receipt.is_some() {
-        "seller_wallet_receipt"
-    } else {
-        "seller_attestation"
-    };
     sqlx::query(
         "INSERT INTO paykit_seller_confirmations (order_id, payment_id, confirmed_by_pubky, \
          confirmed_at, confirmed_txid, confirmed_amount_sats, confirmed_reason, \
          confirmation_source, confirmation_basis, paykit_observation, event_id, \
-         wallet_receipt, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'seller', $8, $9, $10, $11, $4)",
+         created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'seller', 'seller_attestation', $8, $9, $4)",
     )
     .bind(order_id)
     .bind(payment.id)
@@ -778,11 +796,9 @@ pub(crate) async fn confirm_awaiting_payment(
     .bind(confirm_now)
     .bind(&txid)
     .bind(amount_sats)
-    .bind(reason)
-    .bind(basis)
+    .bind(body.reason.as_deref())
     .bind(observation)
     .bind(receipt_event_id)
-    .bind(wallet_receipt)
     .execute(&mut **tx)
     .await
     .map_err(|error| Failure::internal("confirmation audit", &error))?;
@@ -807,6 +823,7 @@ pub(crate) async fn confirm_awaiting_payment(
         txid,
         amount_sats,
         confirmed_at: confirm_now,
+        observation: observation.clone(),
     })
 }
 
@@ -1069,18 +1086,7 @@ async fn resolve_bitcoin_payment_inner(
             "Bitcoin resolution applies only to bitcoin-bound orders.",
         );
     }
-    let pins_present = order.paykit_request_reference.is_some()
-        && order.paykit_invoice_id.is_some()
-        && match order.paykit_api.as_deref() {
-            Some("fork") => {
-                order.paykit_stack_id.is_some() && order.paykit_stack_endpoint.is_some()
-            }
-            Some("upstream") => {
-                order.paykit_stack_id.is_none() && order.paykit_stack_endpoint.is_none()
-            }
-            _ => false,
-        };
-    if !pins_present {
+    if !order.has_resolution_pins() {
         return audited_resolve_refusal(
             &state,
             &actor.0,
@@ -1092,12 +1098,13 @@ async fn resolve_bitcoin_payment_inner(
     }
     // A reference is a 64-character Bitcoin reference, or on a USDT order
     // the Arbitrum transaction hash of the seller's refund, which also needs
-    // the address the buyer confirmed.
+    // the address the buyer confirmed. Without a recorded payment there is no
+    // rail to judge it by, and the refund itself is refused below.
     if let Some(reference) = body.external_refund_reference.as_deref() {
         let fits_the_order = if usdt_order {
             is_transaction_hash(reference)
         } else {
-            valid_refund_reference(reference)
+            valid_refund_reference(reference) || order.paykit_observed_sats.is_none()
         };
         if !fits_the_order {
             return audited_resolve_refusal(
@@ -1250,6 +1257,24 @@ async fn resolve_bitcoin_payment_inner(
             ReviewReason::RefundRequired,
             REFUND_REQUIRED_PAID_MESSAGE,
         ),
+        Err(ResolutionFailure::RefundAlreadyRecorded) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidCommand,
+            ReviewReason::InvalidRefundReference,
+            "This reference already records a refund of another payment on this request.",
+        ),
+        Err(ResolutionFailure::RefundPaymentUnknown) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidState,
+            ReviewReason::RefundPaymentUnknown,
+            "The payment server recorded no amount for this order, so a refund cannot be recorded \
+             here. Return a payment you received from your own wallet and resolve this order as \
+             abandoned.",
+        ),
         Err(ResolutionFailure::StockUnavailable) => audited_resolve_refusal(
             &state,
             &actor.0,
@@ -1288,14 +1313,18 @@ pub(crate) enum ResolutionFailure {
     /// The CAS affected zero rows because a resolution already committed.
     AlreadyResolved,
     /// The payment is not an unresolved `manual_review` row (and no
-    /// resolution exists): the precondition failure, distinct from the
-    /// race loss above.
+    /// resolution exists), or its USDT transfer counts for another order: the
+    /// precondition failure, distinct from the race loss above.
     NotInManualReview,
     /// The `paid` branch could not hold or reacquire the inventory
     /// (sold-out / drop / auction late cases): named 409, nothing changed.
     StockUnavailable,
     /// `review_reason=refund_required`: Paid is disabled.
     RefundRequired,
+    /// No amount received was recorded, so a refund has none to follow.
+    RefundPaymentUnknown,
+    /// An operator used this reference for a different payment on the same request.
+    RefundAlreadyRecorded,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
     Internal(String, String),
@@ -1351,6 +1380,16 @@ pub(crate) async fn apply_manual_review_resolution(
     if input.outcome == "paid" && payment.review_reason.as_deref() == Some("refund_required") {
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::RefundRequired);
+    }
+    // A transfer that counts for another order is no payment of this one, and
+    // the next poll ends the review.
+    if matches!(input.outcome, "paid" | "refunded")
+        && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("transfer check".into(), e.to_string()))?
+    {
+        let _ = tx.rollback().await;
+        return Err(ResolutionFailure::NotInManualReview);
     }
     let exit_state = match input.outcome {
         "paid" | "refunded" => "confirmed",
@@ -1919,7 +1958,8 @@ pub(crate) enum LateMoneyOutcome {
     SellerReview {
         processed_at: DateTime<Utc>,
     },
-    AmountMismatch {
+    /// Money that never completes the order, such as the wrong amount.
+    NotCredited {
         processed_at: DateTime<Utc>,
     },
 }
@@ -1933,7 +1973,7 @@ impl LateMoneyOutcome {
             | Self::RefundRequired { processed_at }
             | Self::HeldLateSettlement { processed_at }
             | Self::SellerReview { processed_at }
-            | Self::AmountMismatch { processed_at } => processed_at,
+            | Self::NotCredited { processed_at } => processed_at,
         }
     }
 }
@@ -2052,25 +2092,27 @@ pub(crate) async fn materialize_lapsed_auction_hold(
 }
 
 /// Late money observed after the hold window: one transaction, listing
-/// `FOR UPDATE` via [`reacquire_hold`]. Money whose amount does not match
-/// what the order asked for (`amount_mismatch`) waits in `manual_review`
-/// with `review_reason=amount_mismatch`, exactly as on-time money does, and
-/// is decided before any stock, limit or delivery check: it never completes
-/// the order and never re-takes the unit. Of the rest, stock free completes
+/// `FOR UPDATE` via [`reacquire_hold`]. Money that does not count for the
+/// order (`not_credited`, for example the wrong amount) waits in
+/// `manual_review` with that reason, exactly as on-time money does, and is
+/// decided before any stock, limit or delivery check: it never completes the
+/// order and never re-takes the unit. Of the rest, stock free completes
 /// the order (`late_completion`), unless `seller_decides`: money a
 /// seller-confirmed order's seller has not attested waits in `manual_review`
 /// with `review_reason=late_settlement` instead, and the seller's `paid`
 /// resolution completes it. Stock gone stamps `refund_required` and never
 /// pays. A still-held pending order keeps the existing `manual_review` path
-/// with `review_reason=late_settlement` and does not reacquire.
+/// with `review_reason=late_settlement` and does not reacquire. Money that came
+/// `on_time` on a request that such an order has left completes the order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_late_money(
     tx: &mut Transaction<'_, Postgres>,
     keys: crate::ConfirmKeys<'_>,
     payment: &PaymentRow,
     order: &OrderRow,
-    amount_mismatch: bool,
+    not_credited: Option<BitcoinReviewNotice>,
     seller_decides: bool,
+    on_time: bool,
     command_id: Uuid,
     event_actor: &str,
     now: DateTime<Utc>,
@@ -2096,32 +2138,9 @@ pub(crate) async fn apply_late_money(
     ))
     .await?;
     let now = post_lock_now();
-    if amount_mismatch {
-        let event_id = stamp_review_reason(
-            tx,
-            payment,
-            "amount_mismatch",
-            "manual_review",
-            command_id,
-            event_actor,
-            now,
-        )
-        .await?;
-        if payment.adapter == "paykit" {
-            insert_bitcoin_manual_review_intent(
-                tx,
-                event_id,
-                &order.seller_pubky,
-                order.id,
-                BitcoinReviewNotice::AmountMismatch,
-                now,
-            )
-            .await
-            .map_err(|e| {
-                ResolutionFailure::Internal("review notification".into(), e.to_string())
-            })?;
-        }
-        return Ok(LateMoneyOutcome::AmountMismatch { processed_at: now });
+    if let Some(reason) = not_credited {
+        hold_for_seller(tx, payment, order, reason, command_id, event_actor, now).await?;
+        return Ok(LateMoneyOutcome::NotCredited { processed_at: now });
     }
     // A digital order the seller can no longer deliver takes the stock-gone
     // shape (digital delivery design §6 D3) before any other late-money
@@ -2145,9 +2164,29 @@ pub(crate) async fn apply_late_money(
             processed_at: refunded_at,
         });
     }
-    let still_held = order.state == "pending_payment" && order.stock_held;
-    if still_held {
-        hold_late_settlement(tx, payment, order, command_id, event_actor, now).await?;
+    // An auction winner's item is held by the reservation, not by
+    // `stock_held`. Orders on the fork API keep the route they have.
+    let held = if order.paykit_api.as_deref() == Some("upstream") {
+        Box::pin(hold_present(tx, order)).await?
+    } else {
+        order.stock_held
+    };
+    if order.state == "pending_payment" && held {
+        if on_time {
+            return Box::pin(complete_late_order(
+                tx,
+                keys,
+                payment,
+                order,
+                command_id,
+                event_actor,
+                now,
+            ))
+            .await
+            .map(|processed_at| LateMoneyOutcome::CompletedOrder { processed_at });
+        }
+        let reason = BitcoinReviewNotice::LateSettlement;
+        hold_for_seller(tx, payment, order, reason, command_id, event_actor, now).await?;
         return Ok(LateMoneyOutcome::HeldLateSettlement { processed_at: now });
     }
 
@@ -2203,7 +2242,17 @@ pub(crate) async fn apply_late_money(
     match reacquired {
         Ok(()) if seller_decides => {
             let review_at = post_lock_now();
-            hold_late_settlement(tx, payment, order, command_id, event_actor, review_at).await?;
+            let reason = BitcoinReviewNotice::LateSettlement;
+            hold_for_seller(
+                tx,
+                payment,
+                order,
+                reason,
+                command_id,
+                event_actor,
+                review_at,
+            )
+            .await?;
             Ok(LateMoneyOutcome::SellerReview {
                 processed_at: review_at,
             })
@@ -2239,11 +2288,12 @@ pub(crate) async fn apply_late_money(
 }
 
 /// Late money that waits for the seller: payment `manual_review` with
-/// `review_reason = late_settlement`, and a Paykit seller told to resolve it.
-async fn hold_late_settlement(
+/// `reason`, and a Paykit seller told to resolve it.
+async fn hold_for_seller(
     tx: &mut Transaction<'_, Postgres>,
     payment: &PaymentRow,
     order: &OrderRow,
+    reason: BitcoinReviewNotice,
     command_id: Uuid,
     event_actor: &str,
     now: DateTime<Utc>,
@@ -2251,7 +2301,7 @@ async fn hold_late_settlement(
     let event_id = stamp_review_reason(
         tx,
         payment,
-        "late_settlement",
+        reason.as_str(),
         "manual_review",
         command_id,
         event_actor,
@@ -2264,7 +2314,7 @@ async fn hold_late_settlement(
             event_id,
             &order.seller_pubky,
             order.id,
-            BitcoinReviewNotice::LateSettlement,
+            reason,
             now,
         )
         .await
@@ -2714,6 +2764,16 @@ async fn apply_refunded_effects(
     input: &ResolutionInput<'_>,
     sample_now: impl FnOnce() -> DateTime<Utc>,
 ) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
+    if let Some(reference) = input.refund_reference {
+        if crate::paykit_attempts::operator_recorded_refund(tx, order, reference)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("operator refund lookup".into(), e.to_string())
+            })?
+        {
+            return Err(ResolutionFailure::RefundAlreadyRecorded);
+        }
+    }
     let (current, now) = if order.state == "pending_payment" {
         cancel_held_order(
             tx,
@@ -2750,20 +2810,17 @@ async fn apply_refunded_effects(
         None
     };
     let amount_minor = if usdt_destination.is_some() {
-        refund_destination::recordable_refund_amount_minor(order)
-    } else {
-        order.paykit_observed_sats
-    };
-    let Some(amount_minor) = amount_minor else {
-        return Err(ResolutionFailure::Internal(
-            "refund requires manual confirmation".into(),
-            if usdt_destination.is_some() {
+        refund_destination::recordable_refund_amount_minor(order).ok_or_else(|| {
+            ResolutionFailure::Internal(
+                "refund requires manual confirmation".into(),
                 "the order's USDT amount does not convert to a positive amount in order units"
-                    .into()
-            } else {
-                "the Paykit observed amount has not been frozen".into()
-            },
-        ));
+                    .into(),
+            )
+        })?
+    } else {
+        order
+            .paykit_observed_sats
+            .ok_or(ResolutionFailure::RefundPaymentUnknown)?
     };
     let unit = match &usdt_destination {
         Some(_) if order.currency != "USD" => RefundUnit::Usdt0,

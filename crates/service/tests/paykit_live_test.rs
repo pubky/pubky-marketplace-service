@@ -14,7 +14,8 @@ use axum::http::StatusCode;
 use common::*;
 use marketplace_service::{
     clock::Clock,
-    payments::PaykitPrepared,
+    payment_attempt::{AcceptedAsset, PaymentAsset},
+    payments::MarketplaceRequestTerms,
     workers::{drain_outbox, verify_due_paykit_payments},
 };
 use serde_json::{json, Value};
@@ -206,21 +207,21 @@ async fn upstream_live_commit_activate_replay_and_rollback_void(pool: PgPool) {
     // Emulate a lost prepare response: exact signed retry must replay one invoice
     // without allocating another address or creating publication work.
     let replay = live_client(&app)
-        .create_payment_request(
+        .prepare_marketplace_request(
             &seller.pubky,
             &buyer.pubky,
             committed_order,
             1,
-            u64::try_from(committed.paykit_total_sats.unwrap()).unwrap(),
-            app.clock.now() + chrono::Duration::hours(1),
+            &MarketplaceRequestTerms {
+                denomination: PaymentAsset::Btc,
+                amount_minor: u64::try_from(committed.paykit_total_sats.unwrap()).unwrap(),
+                only: Some(vec![AcceptedAsset::Btc]),
+            },
             app.state.config.bitcoin_payment_window_seconds,
         )
         .await
         .expect("exact prepare replay succeeds");
-    assert!(matches!(
-        replay,
-        PaykitPrepared::Upstream { invoice_id, .. } if invoice_id == committed_invoice
-    ));
+    assert_eq!(replay.invoice_id, committed_invoice);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM marketplace_payment_preparations")
             .fetch_one(&paykit_pool)
@@ -260,7 +261,7 @@ async fn upstream_live_commit_activate_replay_and_rollback_void(pool: PgPool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let row: (i64, i64, i64) = sqlx::query_as(
-            "SELECT count(*), count(DISTINCT sdk_event_id), count(DISTINCT sdk_payment_request_id) \
+            "SELECT count(*), count(DISTINCT message_id), count(DISTINCT request_hash) \
              FROM outbox WHERE intent_kind = 'payment_request_proposal' AND status = 'delivered'",
         )
         .fetch_one(&paykit_pool)
@@ -271,7 +272,7 @@ async fn upstream_live_commit_activate_replay_and_rollback_void(pool: PgPool) {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "expected one delivered SDK proposal/outbox identity, got {row:?}"
+            "expected one delivered payment request, got {row:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

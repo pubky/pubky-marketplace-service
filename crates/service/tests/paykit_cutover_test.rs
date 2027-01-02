@@ -154,6 +154,17 @@ async fn the_gate_query_counts_every_fork_request_still_in_flight(pool: PgPool) 
         (0, 0),
         "late window closed"
     );
+
+    // One whose payment was seen blocks it until Bitcoin nodes drop that.
+    sqlx::query("UPDATE orders SET paykit_request_state = 'detected' WHERE id = $1::uuid")
+        .bind(&order_id)
+        .execute(&pool)
+        .await
+        .expect("a seen payment");
+    for (hours, in_flight) in [(-1, 1), (1, 0)] {
+        let at = expires_at + Duration::days(14) + Duration::hours(hours);
+        assert_eq!(run_at(&pool, GATE, at).await, (in_flight, 0), "{hours} h");
+    }
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

@@ -415,7 +415,8 @@ pub async fn insert_notification_intent(
 }
 
 /// Why a Bitcoin payment waits for the seller's decision (the
-/// `notifications_review_reason_check` vocabulary, migration 0048).
+/// `notifications_review_reason_check` vocabulary, migration 0119, which also
+/// allows `used_elsewhere`; the service doesn't write it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitcoinReviewNotice {
     LateSettlement,

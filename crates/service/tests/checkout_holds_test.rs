@@ -656,7 +656,8 @@ async fn bitcoin_refund_required_when_second_buyer_holds(pool: PgPool) {
 /// Unheld `pending_payment` (the bound-zombie class the sweep skips) with
 /// stock gone: late-cancel must bump `orders.revision` so
 /// `refund.record_external` can write the next event instead of colliding
-/// on `events_one_per_aggregate_revision`.
+/// on `events_one_per_aggregate_revision`. While the payment is in review the
+/// seller's decision there records the refund, so the command waits for it.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn late_cancel_then_record_external_keeps_revision_monotonic(pool: PgPool) {
     let (app, paykit) = test_app_with_payments(pool.clone()).await;
@@ -713,21 +714,37 @@ async fn late_cancel_then_record_external_keeps_revision_monotonic(pool: PgPool)
     assert_eq!(reason.as_deref(), Some("refund_required"));
     assert_order_event_revisions_match(&pool, &order_id, order_revision).await;
 
-    let (status, body) = execute(
+    let record_refund = async |command_number| {
+        execute(
+            &app,
+            &seller.token,
+            &order_command(
+                "refund.record_external",
+                &order_id,
+                order_revision,
+                json!({
+                    "amount_minor": total_minor,
+                    "transaction_id": "bitcoin-tx-evidence-123",
+                }),
+                command_number,
+            ),
+        )
+        .await
+    };
+    let (status, body) = record_refund(1_501).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], json!("INVALID_STATE"), "{body}");
+    let (status, body) = resolve_call(
         &app,
         &seller.token,
-        &order_command(
-            "refund.record_external",
-            &order_id,
-            order_revision,
-            json!({
-                "amount_minor": total_minor,
-                "transaction_id": "bitcoin-tx-evidence-123",
-            }),
-            1_501,
-        ),
+        &order_id,
+        Some(Uuid::new_v4()),
+        &json!({ "outcome": "abandoned", "reason": "returning it from my wallet" }),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = record_refund(1_502).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["order"]["state"], json!("refunded_external"));
 

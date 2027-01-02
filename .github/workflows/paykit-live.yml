@@ -13,7 +13,7 @@ on:
     - cron: '17 5 * * *'
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, feat/paykit-v02]
     paths:
       - 'crates/service/src/payment_methods.rs'
       - 'crates/service/src/payments.rs'
@@ -32,8 +32,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # pubky/paykit-server commit carrying marketplace_live_harness.
-  PAYKIT_SERVER_REF: 5a7c195a3999d1bbd0933561c907266ac7be62aa
+  # pubky/paykit-server commit on Paykit v0.2 carrying marketplace_live_harness.
+  PAYKIT_SERVER_REF: 4b37f998bbf951dbf5fe2cf9365f5068a742f1e5
   # tests/common TEST_PAYKIT_SIGNING_SEED: the key the harness trusts.
   PAYKIT_HARNESS_TRUSTED_SEED: '6666666666666666666666666666666666666666666666666666666666666666'
 

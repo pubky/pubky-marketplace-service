@@ -1754,6 +1754,63 @@ fn conversion_warnings(seller: &str) -> usize {
         .count()
 }
 
+/// Whether this machine can run the operator scripts. CI has to.
+fn psql_is_installed() -> bool {
+    let installed = std::process::Command::new("psql")
+        .arg("--version")
+        .output()
+        .is_ok();
+    assert!(
+        installed || std::env::var_os("CI").is_none(),
+        "CI runs the operator scripts, which need psql"
+    );
+    installed
+}
+
+/// The operator script prints the seller's blocked listing, exits 2 while one
+/// is blocked, and with --sync-many prints the body that retries it.
+async fn assert_the_sweep_script_lists(app: &TestApp, seller: &TestActor) {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let base = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let url = format!(
+        "{}/{database}",
+        base.rsplit_once('/').expect("a database URL").0
+    );
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/variant-conversion-sweep.sh"
+    );
+    let listed = std::process::Command::new("bash")
+        .arg(script)
+        .env("DATABASE_URL", &url)
+        .output()
+        .expect("the sweep runs");
+    assert_eq!(listed.status.code(), Some(2), "{listed:?}");
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        listed.starts_with(&format!(
+            "{}\t{}\tboots_01\topen_holds\t2\t1\t0\t2\t",
+            listing_aggregate(&seller.pubky),
+            seller.pubky
+        )),
+        "{listed}"
+    );
+    let body = std::process::Command::new("bash")
+        .arg(script)
+        .arg("--sync-many")
+        .env("DATABASE_URL", &url)
+        .output()
+        .expect("the sweep runs");
+    let body: Value = serde_json::from_slice(&body.stdout).expect("a sync-many body");
+    assert_eq!(
+        body,
+        json!({ "listings": [{ "seller_pubky": seller.pubky, "listing_id": "boots_01" }] })
+    );
+}
+
 /// Open holds block conversion. The listing is marked, the warn is logged once,
 /// `sync-many` retries it and reports the state, and once the hold lapses the
 /// next `sync-many` converts it and clears the marker.
@@ -1838,47 +1895,11 @@ async fn a_listing_blocked_by_open_holds_is_marked_retried_and_cleared(pool: PgP
         )]
     );
 
-    // The operator script prints the same listing, exits 2 while one is
-    // blocked, and with --sync-many prints the body that retries it.
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&app.pool)
-        .await
-        .unwrap();
-    let base = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let url = format!(
-        "{}/{database}",
-        base.rsplit_once('/').expect("a database URL").0
-    );
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/variant-conversion-sweep.sh"
-    );
-    let listed = std::process::Command::new("bash")
-        .arg(script)
-        .env("DATABASE_URL", &url)
-        .output()
-        .expect("the sweep runs");
-    assert_eq!(listed.status.code(), Some(2), "{listed:?}");
-    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    assert!(
-        listed.starts_with(&format!(
-            "{}\t{}\tboots_01\topen_holds\t2\t1\t0\t2\t",
-            listing_aggregate(&seller.pubky),
-            seller.pubky
-        )),
-        "{listed}"
-    );
-    let body = std::process::Command::new("bash")
-        .arg(script)
-        .arg("--sync-many")
-        .env("DATABASE_URL", &url)
-        .output()
-        .expect("the sweep runs");
-    let body: Value = serde_json::from_slice(&body.stdout).expect("a sync-many body");
-    assert_eq!(
-        body,
-        json!({ "listings": [{ "seller_pubky": seller.pubky, "listing_id": "boots_01" }] })
-    );
+    if psql_is_installed() {
+        assert_the_sweep_script_lists(&app, &seller).await;
+    } else {
+        eprintln!("skipped scripts/variant-conversion-sweep.sh: psql is not installed");
+    }
 
     app.clock.advance_seconds(601);
     assert_eq!(

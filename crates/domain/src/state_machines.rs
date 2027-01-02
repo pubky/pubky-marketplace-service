@@ -624,7 +624,9 @@ pub fn payment_machine() -> AggregateMachine {
             // abandoned branch) resolves a `manual_review` payment exactly
             // once — `confirmed` for the paid/refunded outcomes, `expired`
             // for abandoned. `resolution_outcome` distinguishes a resolved
-            // payment from a naturally confirmed/expired one.
+            // payment from a naturally confirmed/expired one. A review also
+            // ends without a payment, when its USDT transfer counts for
+            // another order.
             t(
                 "manual_review",
                 "confirmed",
@@ -633,7 +635,15 @@ pub fn payment_machine() -> AggregateMachine {
             t(
                 "manual_review",
                 "expired",
-                vec![Server("paykit_resolution")],
+                vec![
+                    Server("paykit_resolution"),
+                    Server("transfer_counts_elsewhere"),
+                ],
+            ),
+            t(
+                "manual_review",
+                "awaiting_entitlement",
+                vec![Server("transfer_counts_elsewhere")],
             ),
         ],
         commands: vec![
@@ -850,13 +860,19 @@ mod tests {
     #[test]
     fn paykit_resolution_edges_are_server_only_and_one_way() {
         let payments = payment_machine();
-        for target in ["confirmed", "expired"] {
+        let resolved = Server("paykit_resolution");
+        let ended = Server("transfer_counts_elsewhere");
+        for (target, via) in [
+            ("confirmed", vec![resolved]),
+            ("expired", vec![resolved, ended]),
+            ("awaiting_entitlement", vec![ended]),
+        ] {
             let transition = payments
                 .transitions
                 .iter()
                 .find(|t| t.from == "manual_review" && t.to == target)
                 .unwrap_or_else(|| panic!("manual_review -> {target} exists"));
-            assert_eq!(transition.via, vec![Server("paykit_resolution")]);
+            assert_eq!(transition.via, via);
         }
         // `confirmed` is terminal: no edge out of it at all (no un-pay).
         for target in [

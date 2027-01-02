@@ -139,8 +139,11 @@ struct Writer {
 
 async fn writer(pool: &PgPool) -> Writer {
     let login = common::claim_refusal_audit_writer_login(pool).await;
+    // The writer gives a transaction 250 ms and never retries a commit that
+    // takes longer. These tests count every refusal, so its commits do not
+    // wait for the disk.
     let writer_pool = common::pool_with_limit(
-        &login.url,
+        &format!("{}?options[synchronous_commit]=off", login.url),
         marketplace_service::refusal_audit::WRITER_POOL_MAX_CONNECTIONS,
     )
     .await;

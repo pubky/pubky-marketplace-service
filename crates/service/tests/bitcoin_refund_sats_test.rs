@@ -190,6 +190,47 @@ async fn a_usd_priced_bitcoin_order_refunds_in_the_sats_it_was_paid(pool: PgPool
     assert_capped_at(&app, legacy, USD_PAYABLE_SATS).await;
 }
 
+/// The seller decides a Paykit payment's review with the review's own form,
+/// which other payments and a Paykit order without its request's pins don't
+/// have: their refund is recorded here also while the payment is in review.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_review_without_a_form_leaves_the_refund_to_the_command(pool: PgPool) {
+    let app = test_app(pool).await;
+    for adapter in ["paypal", "paykit"] {
+        let seller = new_actor(&app).await;
+        let buyer = new_actor(&app).await;
+        let order_id = cancelled_bitcoin_order(&app, &seller, &buyer, SAT_PRICED).await;
+        sqlx::query(
+            "UPDATE payments SET adapter = $2, state = 'manual_review', \
+             review_reason = 'refund_required', manual_review_entered_at = now() \
+             WHERE order_id = $1::uuid",
+        )
+        .bind(&order_id)
+        .bind(adapter)
+        .execute(&app.pool)
+        .await
+        .expect("a payment in review");
+        if adapter == "paypal" {
+            // The buyer had started to pay with Paykit before.
+            sqlx::query(
+                "UPDATE orders SET paykit_api = 'upstream', \
+                 paykit_invoice_id = gen_random_uuid(), paykit_request_reference = 'request', \
+                 paykit_payment_reference = gen_random_uuid(), paykit_operation_id = 'upstream-op', \
+                 paykit_payment_window_seconds = 1800, paykit_asset = 'BTC' WHERE id = $1::uuid",
+            )
+            .bind(&order_id)
+            .execute(&app.pool)
+            .await
+            .expect("a request's pins");
+        }
+        assert_eq!(
+            record(&app, &seller, &order_id, SAT_PAYABLE_SATS, Some("sat")).await,
+            Ok(()),
+            "{adapter}"
+        );
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_partial_refund_of_a_usd_priced_bitcoin_order_is_in_sats_too(pool: PgPool) {
     let app = test_app(pool).await;

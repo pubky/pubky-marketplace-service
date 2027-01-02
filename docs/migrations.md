@@ -267,7 +267,9 @@ paykit-server, so a later `setup_required` for that seller is told to
 reconnect, the only flow paykit-server accepts for a Creator it holds. It
 builds no index on an existing table and sets `lock_timeout` like 0050. A
 binary from before 0078 never reads or writes it. Additive, so an image from
-before it runs on the migrated database.
+before it runs on the migrated database. The service no longer writes it:
+paykit-server now says itself which sellers have to reconnect. The table and
+its rows stay, and the single-seller checks still count them.
 
 0072 (grant sessions) creates `grant_session_challenges` with its primary key,
 two CHECKs, and plain indexes on `expires_at` and on `pubky` for unused rows
@@ -507,6 +509,9 @@ DELETE FROM _sqlx_migrations WHERE version = 91;
 `wallet_receipt` JSONB column, set exactly when the basis is
 `seller_wallet_receipt` (`paykit_seller_confirmations_wallet_receipt_basis`),
 with `lock_timeout` like 0091.
+
+The service no longer reads that Receipt and writes only `seller_attestation`
+rows. The basis and the column stay for the orders a Receipt has confirmed.
 
 **Deploy mode: rolling.** A binary from before 0098 writes only
 `seller_attestation` rows with no Receipt, which both constraints accept, and
@@ -993,6 +998,12 @@ assume it is free:
 | 0101 | `0101_single_seller_refusals.sql` | the `seller_not_served` refusal kind and the `seller_route` surface and command kind (single-seller mode), stacked on 0100 |
 | 0102 | `0102_store_seller_binding.sql` | permanent one-row seller binding, release triggers and first-boot claim |
 | 0103 | `0103_fx_remove_static_rate_ceilings.sql` | replace static FX rate bands with finite positive checks, drop the 1.0 BTC fiat-quote cap, and admit built-in single-seller FX feed providers |
+| 0117 | `0117_paykit_waiting_for_buyer.sql` | `orders.paykit_delivery_state` takes `waiting_for_buyer` (0104 to 0116 are claimed by other pull requests) |
+| 0118 | `0118_usdt_payment_address.sql` | `orders.payment_address`, the Arbitrum address a USDT payment came from |
+| 0119 | `0119_usdt_used_elsewhere_review.sql` | allows the `used_elsewhere` review reason on payments and notifications; the service doesn't write it |
+| 0120 | `0120_orders_usdt_transfer_idx.sql` | the index on the transfer hash of orders paid in USDT through Paykit |
+| 0121 | `0121_paykit_released_method.sql` | `paykit_superseded_attempts.bound_method`, the buyer’s choice when a request is released |
+| 0122 | `0122_paykit_bind_hold.sql` | `orders.paykit_bind_hold_expires_at` and `paykit_bind_hold_invoice_id`, the end of the hold a Paykit request was bound with and that request; an older service leaves both, so they count only while the order is on that request |
 
 This table describes unmerged work and goes stale as pull requests land; trust
 `crates/service/migrations/` on `main` over it. sqlx does not reject two files

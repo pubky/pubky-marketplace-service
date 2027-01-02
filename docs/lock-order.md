@@ -27,6 +27,32 @@ one seller therefore serialize at the lock: `eu_fence_test` pays eight open
 orders at the last slot concurrently, and `annual_cap_at_payment_test` polls two
 settled Bitcoin payments at once.
 
+## A USDT transfer after its order
+
+A buyer can report one USDT transfer for several orders. Every transaction that
+settles such an order or puts it in review, and every one that accepts or
+refunds it, locks the payment and order rows (`refund.record_external` only the
+order row), then takes `pg_advisory_xact_lock(hashtextextended('usdt-transfer|'
+|| hash, 0))` with the hash in lower case, and only then checks whether the
+transfer counts for another order or an operator has it for another request
+(`refund_destination::counts_elsewhere`). A
+poll asks the same once before, in a transaction of its own that locks nothing
+else. The lock comes before the refund hash, the seller lock and every
+reservation, drop, listing and variant row. Two orders with one transfer hold
+different rows and serialize at this lock; the second sees what the first
+decided. Nothing waits for another order's row while holding it. A poll that
+ends a review applies the rest of its report in the same transaction, so it can
+hold the lock of the review's transfer and then take that of a newer one. So
+does a poll that finds another transfer beside the one in review. A transfer on
+a request its order has left is held for an operator under the same locks, and
+the row of that request is written after them. So is a request whose status says
+nothing about its money, and every decision an operator records about a request,
+both without the lock of a transfer. A cancelled order that goes back to such a
+request locks the payment and order rows too. Whichever comes second sees the
+first, so a transfer never is both an operator's and the order's.
+`single_paykit_bind_test` runs two refunds, and a refund and a settlement, over
+one transfer at once.
+
 ## A refund hash after its order
 
 `refund.record_external` on a USDT order locks the order row, then takes

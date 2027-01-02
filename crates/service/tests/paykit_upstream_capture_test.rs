@@ -144,7 +144,7 @@ async fn captured_producer_lifecycle_responses_replay_through_the_consumer() {
     assert_eq!(activated.total_sats, 50_000);
 
     let (status, delivery) = client
-        .marketplace_payment_status(SELLER, invoice_id, Some(activated.payment_deadline))
+        .marketplace_payment_status(SELLER, invoice_id, Some(activated.payment_deadline), false)
         .await;
     assert!(matches!(
         status,

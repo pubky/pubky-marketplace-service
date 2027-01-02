@@ -352,7 +352,7 @@ async fn status(
         .and_then(|value| value.parse().ok());
     let client = replaying(http_status, &format!("status/{name}")).await;
     client
-        .marketplace_payment_status(SELLER, INVOICE.parse().expect("invoice"), deadline)
+        .marketplace_payment_status(SELLER, INVOICE.parse().expect("invoice"), deadline, false)
         .await
 }
 
@@ -364,11 +364,13 @@ fn usdt(
 ) -> PaykitUsdtObservation {
     PaykitUsdtObservation {
         tx_hash: TX_HASH.to_string(),
+        payment_address: None,
         observed_units: Some(observed_units),
         confirmations: 2,
         amount_matched: matched,
         paid_on_time: on_time,
         finalized,
+        not_credited: None,
     }
 }
 

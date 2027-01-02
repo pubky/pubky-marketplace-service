@@ -1191,36 +1191,46 @@ fn a_homeserver_that_republishes_its_direct_port_is_reached_at_the_new_one() {
         let ttl = Duration::from_secs(3);
         let client = pkarr_client(&testnet, ttl);
         let resolved_at = Instant::now();
-        let title = |outcome: HomeserverFetchOutcome| match outcome {
-            HomeserverFetchOutcome::Found(record) => record["title"].as_str().map(str::to_owned),
-            _ => None,
+        // The HTTP client hands a connection back a moment after the answer was
+        // read, so without the pause the next read can open another one. The
+        // first read asks for `/info` too, and can open two.
+        let read = async || {
+            let title = match client.fetch_listing(&pubky, LISTING_ID).await {
+                HomeserverFetchOutcome::Found(record) => {
+                    record["title"].as_str().map(str::to_owned)
+                }
+                _ => None,
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            title
         };
-        for _ in 0..4 {
-            assert_eq!(
-                title(client.fetch_listing(&pubky, LISTING_ID).await).as_deref(),
-                Some("at the old port")
-            );
+        assert_eq!(read().await.as_deref(), Some("at the old port"));
+        let opened_at_old = old_connections.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(read().await.as_deref(), Some("at the old port"));
         }
         assert_eq!(
             old_connections.load(Ordering::SeqCst),
-            1,
-            "sequential direct reads to an unchanged endpoint reuse one keep-alive connection"
+            opened_at_old,
+            "sequential direct reads to an unchanged endpoint reuse a keep-alive connection"
         );
         assert_eq!(new_connections.load(Ordering::SeqCst), 0);
 
         publish_endpoints(&testnet, &homeserver, direct(new_port)).await;
         tokio::time::sleep_until((resolved_at + ttl + Duration::from_secs(1)).into()).await;
-        for _ in 0..3 {
-            assert_eq!(
-                title(client.fetch_listing(&pubky, LISTING_ID).await).as_deref(),
-                Some("at the new port"),
-                "a connection made before the republish is not reused for the new record's endpoint"
-            );
+        assert_eq!(
+            read().await.as_deref(),
+            Some("at the new port"),
+            "a connection made before the republish is not reused for the new record's endpoint"
+        );
+        let opened_at_new = new_connections.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(read().await.as_deref(), Some("at the new port"));
         }
-        assert_eq!(old_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(old_connections.load(Ordering::SeqCst), opened_at_old);
         assert_eq!(
             new_connections.load(Ordering::SeqCst),
-            1,
+            opened_at_new,
             "subsequent reads to the republished endpoint reuse its pooled connection"
         );
     });

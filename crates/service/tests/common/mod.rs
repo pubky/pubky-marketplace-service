@@ -41,6 +41,7 @@ use marketplace_service::http::build_router;
 use marketplace_service::locks::{
     LocksClientBinding, LocksKeys, LocksLifecycleClient, LocksLookupOutcome, LocksRuntime,
 };
+use marketplace_service::payment_attempt::MarketplaceContract;
 use marketplace_service::payments::{
     paykit_signature_preimage, PaykitApi, PaykitClient, PaykitStatusOutcome, PaykitStatusSource,
     PaymentsRuntime, PaypalIpnVerifier, SellerSecretCipher,
@@ -2684,6 +2685,10 @@ struct FakePaykitState {
     /// Error (status, code) returned for EVERY activate/void call, when
     /// forced (the "paykit is down" knob, ahead of any script).
     command_failure: Option<(u16, String)>,
+    /// The answer to every cancel of a sent request, when set.
+    cancel_failure: Option<(u16, String)>,
+    /// The body of a `200` to every cancel, when set.
+    cancel_answer: Option<Value>,
     create_shape: FakePaykitCreateShape,
     /// Upstream preparation lifetime returned by the fake producer.
     upstream_prepare_ttl_seconds: i64,
@@ -2709,9 +2714,7 @@ struct FakePaykitState {
     status_bodies: HashMap<String, Value>,
     /// Exact Marketplace status bodies by server-issued invoice id.
     marketplace_status_bodies: HashMap<uuid::Uuid, Value>,
-    /// Seller Receipts by invoice for `/marketplace/payment-requests/receipt`;
-    /// `None` is a paykit-server without the route (every call `404`).
-    marketplace_receipts: Option<HashMap<uuid::Uuid, Value>>,
+    /// The HTTP status and the raw body.
     marketplace_status_failure: Option<(u16, String)>,
     /// Holds the Marketplace status answers for one invoice at a barrier:
     /// the answers are released together once `parties` requests arrived.
@@ -2825,7 +2828,9 @@ impl FakePaykit {
     }
 
     /// Scripts the `/setup/status` answer (`ready`, `setup_required`,
-    /// `unavailable`, or any other string) for one seller (bare z32).
+    /// `reconnect_required`, `unavailable`, or any other string) for one
+    /// seller (bare z32). As on paykit-server, `reconnect_required` reads
+    /// `setup_required` when the question names an asset.
     pub fn set_setup_status(&self, seller_pubky: &str, status: &str) {
         self.state
             .lock()
@@ -2921,6 +2926,17 @@ impl FakePaykit {
 
     pub fn clear_command_failure(&self) {
         self.state.lock().expect("fake paykit lock").command_failure = None;
+    }
+
+    /// Makes every cancel of a sent request answer this error, or accepts it.
+    pub fn set_cancel_failure(&self, failure: Option<(u16, &str)>) {
+        self.state.lock().expect("fake paykit lock").cancel_failure =
+            failure.map(|(status, code)| (status, code.to_string()));
+    }
+
+    /// Makes every cancel answer `200` with this body.
+    pub fn answer_cancels_with(&self, body: Value) {
+        self.state.lock().expect("fake paykit lock").cancel_answer = Some(body);
     }
 
     pub fn set_create_shape(&self, shape: FakePaykitCreateShape) {
@@ -3053,17 +3069,6 @@ impl FakePaykit {
             .insert(bundle_id.to_string(), body);
     }
 
-    /// Serves the seller Receipt route; `receipt` is the Receipt object the
-    /// route returns for `invoice_id`, or `Value::Null` for none yet.
-    pub fn set_marketplace_receipt(&self, invoice_id: uuid::Uuid, receipt: Value) {
-        self.state
-            .lock()
-            .expect("fake paykit lock")
-            .marketplace_receipts
-            .get_or_insert_with(HashMap::new)
-            .insert(invoice_id, receipt);
-    }
-
     pub fn set_marketplace_status(&self, invoice_id: uuid::Uuid, body: Value) {
         self.state
             .lock()
@@ -3120,7 +3125,15 @@ impl FakePaykit {
         self.state
             .lock()
             .expect("fake paykit lock")
-            .marketplace_status_failure = Some((status, code.to_string()));
+            .marketplace_status_failure = Some((status, paykit_status_error(code)));
+    }
+
+    /// An answer that need not be paykit-server's own.
+    pub fn fail_marketplace_status_with_body(&self, status: u16, body: &str) {
+        self.state
+            .lock()
+            .expect("fake paykit lock")
+            .marketplace_status_failure = Some((status, body.to_string()));
     }
 
     /// Force every transaction-status call to answer `status` (e.g. 503).
@@ -3215,6 +3228,7 @@ async fn serve_paykit_setup_status(
             .and_then(Value::as_str)
             .map(|value| format!("{field}:{value}"))
     });
+    let names_an_asset = question.is_some();
     if let Some((status, body)) = guard.setup_replays.get(&(seller.to_string(), question)) {
         return (
             StatusCode::from_u16(*status).expect("captured status"),
@@ -3234,6 +3248,11 @@ async fn serve_paykit_setup_status(
                 "setup_required".to_string()
             }
         });
+    let status = if names_an_asset && status == "reconnect_required" {
+        "setup_required".to_string()
+    } else {
+        status
+    };
     (StatusCode::OK, axum::Json(json!({ "status": status }))).into_response()
 }
 
@@ -3296,20 +3315,17 @@ fn paykit_error(status: StatusCode, code: &str) -> axum::response::Response {
     (status, axum::Json(json!({ "error": { "code": code } }))).into_response()
 }
 
-fn paykit_status_error(status: StatusCode, code: &str) -> axum::response::Response {
-    use axum::response::IntoResponse;
+/// The error body of paykit-server's status route.
+fn paykit_status_error(code: &str) -> String {
     let message = match code {
+        "not_found" => "requested resource was not found",
         "recovery_required" => "payment request requires recovery",
         "invalid_conflict" => "payment request lifecycle is inconsistent",
         "conflict" => "request conflicts with persisted payment state",
         "unavailable" => "payment request state is unavailable",
         _ => "fake paykit status error",
     };
-    (
-        status,
-        axum::Json(json!({ "error": { "code": code, "message": message } })),
-    )
-        .into_response()
+    json!({ "error": { "code": code, "message": message } }).to_string()
 }
 
 fn paykit_record_call(
@@ -3803,6 +3819,10 @@ async fn serve_upstream_command(
         )
             .into_response();
     }
+    if let (Some(answer), "cancel") = (&guard.cancel_answer, command) {
+        return (StatusCode::OK, axum::Json(answer.clone())).into_response();
+    }
+    let cancel_failure = guard.cancel_failure.clone();
     let Some(invoice) = guard.invoices.get_mut(&invoice_id) else {
         return paykit_error(StatusCode::NOT_FOUND, "not_found");
     };
@@ -3850,8 +3870,29 @@ async fn serve_upstream_command(
             )
                 .into_response()
         }
+        "cancel" => {
+            if let Some((status, code)) = cancel_failure {
+                return paykit_error(
+                    StatusCode::from_u16(status).expect("valid fake status"),
+                    &code,
+                );
+            }
+            match invoice.state.as_str() {
+                "active" | "canceled" => invoice.state = "canceled".into(),
+                "prepared" => return paykit_error(StatusCode::CONFLICT, "invoice_not_activated"),
+                _ => return paykit_error(StatusCode::CONFLICT, "lifecycle_terminal"),
+            }
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "invoice_id": invoice_id,
+                    "canceled_at": chrono::Utc::now().to_rfc3339(),
+                })),
+            )
+                .into_response()
+        }
         "void" => {
-            if invoice.state == "active" {
+            if matches!(invoice.state.as_str(), "active" | "canceled") {
                 return paykit_error(StatusCode::CONFLICT, "invoice_active");
             }
             invoice.state = "voided".into();
@@ -3873,7 +3914,28 @@ async fn serve_upstream_activate(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    serve_upstream_command(state, "activate", headers, body).await
+    let gate = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|parsed| parsed["invoice_id"].as_str()?.parse::<uuid::Uuid>().ok())
+        .and_then(|invoice_id| {
+            let mut guard = state.lock().expect("fake paykit lock");
+            guard.activate_gates.remove(&invoice_id)
+        });
+    let Some(gate) = gate else {
+        return serve_upstream_command(state, "activate", headers, body).await;
+    };
+    let hold = async {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    };
+    if gate.commit_first {
+        let response = serve_upstream_command(state, "activate", headers, body).await;
+        hold.await;
+        response
+    } else {
+        hold.await;
+        serve_upstream_command(state, "activate", headers, body).await
+    }
 }
 
 async fn serve_upstream_void(
@@ -3882,6 +3944,14 @@ async fn serve_upstream_void(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     serve_upstream_command(state, "void", headers, body).await
+}
+
+async fn serve_upstream_cancel(
+    axum::extract::State(state): axum::extract::State<Arc<Mutex<FakePaykitState>>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    serve_upstream_command(state, "cancel", headers, body).await
 }
 
 async fn serve_upstream_resolve(
@@ -4263,47 +4333,17 @@ async fn serve_paykit_status(
     }
 }
 
-/// paykit-server's seller Receipt route (pubky/paykit-server#139): signed
-/// `{creator, invoice_id}` in, `{invoice_id, receipt}` out; a server without
-/// the route, or an unknown invoice, answers `404`.
-async fn serve_marketplace_receipt(
+/// A path without a route above: recorded, so that a test can say it was
+/// never asked.
+async fn serve_paykit_unknown(
     axum::extract::State(state): axum::extract::State<Arc<Mutex<FakePaykitState>>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    const PATH: &str = "/marketplace/payment-requests/receipt";
+) -> StatusCode {
     let host = header_host(&headers);
-    if state
-        .lock()
-        .expect("fake paykit lock")
-        .marketplace_receipts
-        .is_none()
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let Some(parsed) = paykit_verify_signed(&state, "POST", PATH, &headers, &body) else {
-        return paykit_unauthorized();
-    };
-    let Some(invoice_id) = parsed["invoice_id"]
-        .as_str()
-        .and_then(|value| value.parse::<uuid::Uuid>().ok())
-    else {
-        return paykit_error(StatusCode::BAD_REQUEST, "invalid_request");
-    };
-    paykit_record_call(&state, "POST", PATH, &host, &parsed);
-    let receipt = state
-        .lock()
-        .expect("fake paykit lock")
-        .marketplace_receipts
-        .as_ref()
-        .and_then(|receipts| receipts.get(&invoice_id).cloned());
-    match receipt {
-        Some(receipt) => {
-            axum::Json(json!({ "invoice_id": invoice_id, "receipt": receipt })).into_response()
-        }
-        None => paykit_error(StatusCode::NOT_FOUND, "invoice_not_found"),
-    }
+    paykit_record_call(&state, method.as_str(), uri.path(), &host, &Value::Null);
+    StatusCode::NOT_FOUND
 }
 
 async fn serve_marketplace_status(
@@ -4332,8 +4372,8 @@ async fn serve_marketplace_status(
     paykit_record_call(&state, "POST", PATH, &host, &parsed);
     let response = {
         let guard = state.lock().expect("fake paykit lock");
-        if let Some((status, code)) = &guard.marketplace_status_failure {
-            return paykit_status_error(StatusCode::from_u16(*status).unwrap(), code);
+        if let Some((status, body)) = guard.marketplace_status_failure.clone() {
+            return (StatusCode::from_u16(status).unwrap(), body).into_response();
         }
         guard.marketplace_status_bodies.get(&invoice_id).cloned()
     };
@@ -4355,7 +4395,7 @@ async fn serve_marketplace_status(
     }
     match response {
         Some(response) => (StatusCode::OK, axum::Json(response)).into_response(),
-        None => paykit_error(StatusCode::NOT_FOUND, "not_found"),
+        None => (StatusCode::NOT_FOUND, paykit_status_error("not_found")).into_response(),
     }
 }
 
@@ -4366,6 +4406,8 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
         create_error: None,
         create_error_status: 409,
         command_failure: None,
+        cancel_failure: None,
+        cancel_answer: None,
         create_shape: FakePaykitCreateShape::Full,
         upstream_prepare_ttl_seconds: 15 * 60,
         nonce_sats: 437,
@@ -4382,7 +4424,6 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
         resolutions: HashMap::new(),
         status_bodies: HashMap::new(),
         marketplace_status_bodies: HashMap::new(),
-        marketplace_receipts: None,
         marketplace_status_failure: None,
         marketplace_status_rendezvous: None,
         marketplace_status_arrived: Arc::new(tokio::sync::Notify::new()),
@@ -4445,6 +4486,10 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
             axum::routing::post(serve_upstream_void),
         )
         .route(
+            "/marketplace/payment-requests/cancel",
+            axum::routing::post(serve_upstream_cancel),
+        )
+        .route(
             "/marketplace/payment-requests/resolve",
             axum::routing::post(serve_upstream_resolve),
         )
@@ -4453,13 +4498,10 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
             axum::routing::post(serve_marketplace_status),
         )
         .route(
-            "/marketplace/payment-requests/receipt",
-            axum::routing::post(serve_marketplace_receipt),
-        )
-        .route(
             "/transactions/status",
             axum::routing::post(serve_paykit_status),
         )
+        .fallback(serve_paykit_unknown)
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -4480,7 +4522,6 @@ pub async fn spawn_fake_paykit() -> FakePaykit {
 #[derive(Default)]
 pub struct FakePaykitStatus {
     outcomes: Mutex<HashMap<String, PaykitStatusOutcome>>,
-    receipts: Mutex<HashMap<uuid::Uuid, marketplace_service::payments::SellerReceiptOutcome>>,
 }
 
 /// The validated-facts bundle for a worker-test outcome on an
@@ -4492,6 +4533,7 @@ pub fn exclusive_facts() -> marketplace_service::payments::PaykitStatusFacts {
         payment_deadline: None,
         observation: Default::default(),
         amount_matched: None,
+        unanswered: false,
     }
 }
 
@@ -4502,39 +4544,9 @@ impl FakePaykitStatus {
             .expect("fake paykit status lock")
             .insert(reference.to_string(), outcome);
     }
-
-    /// What the seller Receipt route answers for `invoice_id`; unset reads as
-    /// a server without the route.
-    pub fn set_receipt(
-        &self,
-        invoice_id: uuid::Uuid,
-        outcome: marketplace_service::payments::SellerReceiptOutcome,
-    ) {
-        self.receipts
-            .lock()
-            .expect("fake paykit receipt lock")
-            .insert(invoice_id, outcome);
-    }
 }
 
 impl PaykitStatusSource for FakePaykitStatus {
-    fn seller_receipt<'a>(
-        &'a self,
-        _seller_pubky: &'a str,
-        invoice_id: uuid::Uuid,
-    ) -> Pin<
-        Box<dyn Future<Output = marketplace_service::payments::SellerReceiptOutcome> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            self.receipts
-                .lock()
-                .expect("fake paykit receipt lock")
-                .get(&invoice_id)
-                .cloned()
-                .unwrap_or(marketplace_service::payments::SellerReceiptOutcome::Unsupported)
-        })
-    }
-
     fn status<'a>(
         &'a self,
         _seller_pubky: &'a str,
@@ -4570,8 +4582,8 @@ pub async fn test_app_with_payments_full(pool: PgPool) -> (TestApp, FakePaykit, 
 }
 
 /// A payments-enabled app whose Paykit client dials a live paykit-server at
-/// `paykit_base_url`. The clock starts at the current second: paykit-server
-/// refuses a payment request whose `expires_at` is in its past.
+/// `paykit_base_url`. On Paykit v0.2 that server takes only the multi-asset
+/// request. The clock starts at the current second, like the server's own.
 pub async fn test_app_with_live_paykit(pool: PgPool, paykit_base_url: &str) -> TestApp {
     let ipn = spawn_fake_paypal_ipn().await;
     let runtime = Arc::new(PaymentsRuntime {
@@ -4586,7 +4598,9 @@ pub async fn test_app_with_live_paykit(pool: PgPool, paykit_base_url: &str) -> T
     });
     let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("current second");
     let clock = Arc::new(AdjustableClock::new(now));
-    let state = AppState::new(pool.clone(), clock.clone(), Config::for_tests())
+    let mut config = Config::for_tests();
+    config.paykit_marketplace_contract = MarketplaceContract::MultiAsset;
+    let state = AppState::new(pool.clone(), clock.clone(), config)
         .with_payments(Some(runtime))
         .with_homeserver(Some(Arc::new(CommandMirrorHomeserver)));
     TestApp {
@@ -4619,6 +4633,27 @@ pub async fn fail_activation_intent_inserts(pool: &PgPool) {
 
 pub async fn restore_activation_intent_inserts(pool: &PgPool) {
     sqlx::query("DROP TRIGGER fail_paykit_activate ON outbox")
+        .execute(pool)
+        .await
+        .expect("fault trigger dropped");
+}
+
+/// Makes every change of a `detected` order's hold fail.
+pub async fn fail_detected_hold_changes(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_detected_hold() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'the hold cannot move'; END $$; \
+         CREATE TRIGGER fail_detected_hold BEFORE UPDATE OF hold_expires_at ON orders \
+         FOR EACH ROW WHEN (OLD.paykit_request_state = 'detected') \
+         EXECUTE FUNCTION fail_detected_hold();",
+    )
+    .execute(pool)
+    .await
+    .expect("fault trigger");
+}
+
+pub async fn restore_detected_hold_changes(pool: &PgPool) {
+    sqlx::query("DROP TRIGGER fail_detected_hold ON orders")
         .execute(pool)
         .await
         .expect("fault trigger dropped");

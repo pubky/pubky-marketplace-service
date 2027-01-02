@@ -30,6 +30,7 @@ pub enum ReviewReason {
     RefundRequired,
     RefundDestinationRequired,
     RefundRailUnknown,
+    RefundPaymentUnknown,
     RefundAmountUnrecordable,
 }
 
@@ -54,6 +55,7 @@ impl ReviewReason {
             Self::RefundRequired => "refund_required",
             Self::RefundDestinationRequired => "refund_destination_required",
             Self::RefundRailUnknown => "refund_rail_unknown",
+            Self::RefundPaymentUnknown => "refund_payment_unknown",
             Self::RefundAmountUnrecordable => "refund_amount_unrecordable",
         }
     }
@@ -78,6 +80,7 @@ impl ReviewReason {
             Self::RefundRequired,
             Self::RefundDestinationRequired,
             Self::RefundRailUnknown,
+            Self::RefundPaymentUnknown,
             Self::RefundAmountUnrecordable,
         ]
     }
@@ -108,6 +111,7 @@ impl ReviewReason {
                 Self::RefundRequired,
                 Self::RefundDestinationRequired,
                 Self::RefundRailUnknown,
+                Self::RefundPaymentUnknown,
                 Self::RefundAmountUnrecordable,
             ],
             _ => &[],

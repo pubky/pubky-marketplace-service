@@ -1116,7 +1116,7 @@ async fn refunds_derive_from_the_frozen_observation_only(pool: PgPool) {
         facts.paykit_observed_sats, None,
         "nothing observed, nothing frozen"
     );
-    let (status, _body) = resolve_call(
+    let (status, body) = resolve_call(
         &fixture.app,
         &fixture.seller.token,
         &order.order_id,
@@ -1126,9 +1126,10 @@ async fn refunds_derive_from_the_frozen_observation_only(pool: PgPool) {
     .await;
     assert_eq!(
         status,
-        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::CONFLICT,
         "a NULL frozen observation blocks the automatic refund"
     );
+    assert_eq!(body["error"]["reason"], json!("refund_payment_unknown"));
     assert_eq!(
         payment_state(&pool, &order.order_id).await,
         "manual_review",

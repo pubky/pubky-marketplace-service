@@ -71,15 +71,40 @@ const CONFIG_COLUMNS: &str =
 /// upstream two-phase binds. See `docs/paykit-upstream-inventory-hold.md`.
 pub const UPSTREAM_HOLD_CLOCK_SKEW_SECONDS: i64 = 60;
 
-/// The shortest upstream payment window an auction winner is offered. A
-/// winner whose reservation leaves less is refused the bitcoin bind.
-pub const AUCTION_MIN_PAYMENT_WINDOW_SECONDS: i64 = 300;
+/// The shortest payment window offered on a hold that cannot move: an auction
+/// winner's reservation, or a hold kept from a refused request. With less left
+/// the bind is refused.
+pub const MIN_PAYMENT_WINDOW_SECONDS: i64 = 300;
 
-/// Time an auction winner's upstream activation has to land after the bind,
-/// taken off the capped payment window on top of the skew margins, so one
+/// Time an upstream activation has to land after a bind on such a hold, taken
+/// off the capped payment window on top of the skew margins, so one
 /// failed activate and its outbox lease retry still fit before the guard
 /// refuses (`UPSTREAM_HOLD_CLOCK_SKEW_SECONDS` covers clocks, not retries).
-pub const AUCTION_ACTIVATION_SLACK_SECONDS: i64 = 180;
+pub const ACTIVATION_SLACK_SECONDS: i64 = 180;
+
+/// The longest payment window an upstream bind may open at `now` for a hold
+/// that ends at `hold_deadline`: it ends one skew margin before the hold and
+/// leaves [`ACTIVATION_SLACK_SECONDS`] for the activation to land. `None` when
+/// less than [`MIN_PAYMENT_WINDOW_SECONDS`] is left.
+fn upstream_window_within(hold_deadline: DateTime<Utc>, now: DateTime<Utc>) -> Option<i64> {
+    let remaining = (hold_deadline - now).num_seconds()
+        - UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
+        - ACTIVATION_SLACK_SECONDS;
+    (remaining >= MIN_PAYMENT_WINDOW_SECONDS).then_some(remaining)
+}
+
+/// Whether an upstream payment window of `payment_window_seconds`, started at
+/// `activation_at`, still ends inside the hold with Paykit's activation clock
+/// allowed one skew margin ahead.
+pub(crate) fn upstream_window_fits(
+    hold_deadline: DateTime<Utc>,
+    activation_at: DateTime<Utc>,
+    payment_window_seconds: i64,
+) -> bool {
+    activation_at
+        + chrono::Duration::seconds(payment_window_seconds + UPSTREAM_HOLD_CLOCK_SKEW_SECONDS)
+        <= hold_deadline
+}
 
 /// Where an upstream auction bind may end inside the winner's reservation.
 /// This is the one place the arithmetic lives: the bind caps the payment
@@ -95,34 +120,33 @@ pub struct UpstreamAuctionWindow {
 /// The window an upstream bitcoin bind may open at `now` for a winner whose
 /// reservation ends at `reservation_expires_at`: the payment window ends one
 /// skew margin before the shown hold (itself one margin before the
-/// reservation), leaving [`AUCTION_ACTIVATION_SLACK_SECONDS`] for the
+/// reservation), leaving [`ACTIVATION_SLACK_SECONDS`] for the
 /// activation to land. `None` when less than
-/// [`AUCTION_MIN_PAYMENT_WINDOW_SECONDS`] is left.
+/// [`MIN_PAYMENT_WINDOW_SECONDS`] is left.
 pub fn upstream_auction_window(
     reservation_expires_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<UpstreamAuctionWindow> {
-    let remaining = (reservation_expires_at - now).num_seconds()
-        - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
-        - AUCTION_ACTIVATION_SLACK_SECONDS;
-    (remaining >= AUCTION_MIN_PAYMENT_WINDOW_SECONDS).then(|| UpstreamAuctionWindow {
+    let hold_deadline =
+        reservation_expires_at - chrono::Duration::seconds(UPSTREAM_HOLD_CLOCK_SKEW_SECONDS);
+    upstream_window_within(hold_deadline, now).map(|remaining| UpstreamAuctionWindow {
         max_payment_window_seconds: remaining,
-        hold_deadline: reservation_expires_at
-            - chrono::Duration::seconds(UPSTREAM_HOLD_CLOCK_SKEW_SECONDS),
+        hold_deadline,
     })
 }
 
-/// Whether an upstream payment window of `payment_window_seconds`, started at
-/// `activation_at`, still ends inside the shown hold with Paykit's activation
-/// clock allowed one skew margin ahead.
+/// [`upstream_window_fits`] for an auction order's shown hold, one margin
+/// before its reservation ends.
 pub fn upstream_auction_window_fits(
     reservation_expires_at: DateTime<Utc>,
     activation_at: DateTime<Utc>,
     payment_window_seconds: i64,
 ) -> bool {
-    activation_at
-        + chrono::Duration::seconds(payment_window_seconds + 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS)
-        <= reservation_expires_at
+    upstream_window_fits(
+        reservation_expires_at - chrono::Duration::seconds(UPSTREAM_HOLD_CLOCK_SKEW_SECONDS),
+        activation_at,
+        payment_window_seconds,
+    )
 }
 
 #[derive(Clone)]
@@ -370,16 +394,14 @@ impl UsdtSetup {
     }
 }
 
-/// `bitcoin_setup_action` and `usdt_setup_action`: which Paykit flow gets the
-/// seller set up.
+/// `bitcoin_setup_action` and `usdt_setup_action`: what the seller does in
+/// Bitkit to get set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupAction {
-    /// paykit-server does not hold the seller: `/setup` asks for the Bitcoin
-    /// account and the optional USDT address together.
+    /// paykit-server does not hold the seller.
     Setup,
-    /// paykit-server holds the seller: `/setup/reconnect` re-approves them,
-    /// adds a USDT address, or finishes a reconnect that stopped after the
-    /// credentials were stored. `/setup` refuses a held seller.
+    /// paykit-server holds the seller's account: they approve it again, or
+    /// add the asset it lacks.
     Reconnect,
 }
 
@@ -390,76 +412,17 @@ impl SetupAction {
             Self::Reconnect => "reconnect",
         }
     }
-}
 
-/// What paykit-server answered for the seller's USDT readiness: `usdt` is the
-/// status for `accepted_asset: "USDT"`; `authority` is the status without an
-/// asset, asked only when USDT is not ready.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UsdtStatuses {
-    usdt: Option<SetupStatus>,
-    authority: Option<SetupStatus>,
-}
-
-/// Maps the two signed `/setup/status` answers to what the seller must do.
-/// `holds` is whether paykit-server holds the seller (see
-/// [`paykit_holds_seller`]).
-///
-/// - USDT `ready`: ready, no action.
-/// - USDT `setup_required` and authority `ready`: the account exists and
-///   only lacks the USDT address, so `reconnect`.
-/// - USDT `setup_required` and authority `setup_required`: paykit-server
-///   holds no usable authority. `setup_required` is also what it says for a
-///   held seller whose reconnect stopped after the credentials were stored,
-///   and `/setup` refuses that seller, so `reconnect` when it holds the
-///   seller and `setup` when it does not.
-/// - Anything `unavailable` (or unanswered): `unavailable` with no action.
-///   rc10 says callers "must not convert `unavailable` into a new
-///   authorization flow".
-fn usdt_setup_from_statuses(
-    statuses: UsdtStatuses,
-    holds: bool,
-) -> (UsdtSetup, Option<SetupAction>) {
-    match (statuses.usdt, statuses.authority) {
-        (Some(SetupStatus::Ready), _) => (UsdtSetup::Ready, None),
-        (Some(SetupStatus::SetupRequired), Some(SetupStatus::SetupRequired)) => {
-            (UsdtSetup::SetupRequired, Some(setup_action_for(holds)))
+    /// From the `/setup/status` answer without an asset. `unavailable` and no
+    /// answer name no action: rc10 says callers "must not convert
+    /// `unavailable` into a new authorization flow".
+    fn from_authority(status: Option<SetupStatus>) -> Option<Self> {
+        match status? {
+            SetupStatus::SetupRequired => Some(Self::Setup),
+            SetupStatus::Ready | SetupStatus::ReconnectRequired => Some(Self::Reconnect),
+            SetupStatus::Unavailable => None,
         }
-        (Some(SetupStatus::SetupRequired), Some(SetupStatus::Ready)) => {
-            (UsdtSetup::SetupRequired, Some(SetupAction::Reconnect))
-        }
-        _ => (UsdtSetup::Unavailable, None),
     }
-}
-
-fn setup_action_for(holds: bool) -> SetupAction {
-    if holds {
-        SetupAction::Reconnect
-    } else {
-        SetupAction::Setup
-    }
-}
-
-/// Asks paykit-server, uncached, what USDT setup the seller needs. Only the
-/// upstream API answers per asset; the fork, or no Paykit at all, is
-/// unanswered. The authority lookup runs only when USDT is not ready.
-async fn lookup_usdt_statuses(paykit: Option<&PaykitClient>, seller_pubky: &str) -> UsdtStatuses {
-    let Some(paykit) = paykit.filter(|paykit| paykit.api() == PaykitApi::Upstream) else {
-        return UsdtStatuses {
-            usdt: None,
-            authority: None,
-        };
-    };
-    let usdt = paykit
-        .upstream_setup_status(seller_pubky, Some(SetupAsset::Usdt))
-        .await
-        .ok();
-    let authority = if usdt == Some(SetupStatus::SetupRequired) {
-        paykit.upstream_setup_status(seller_pubky, None).await.ok()
-    } else {
-        None
-    };
-    UsdtStatuses { usdt, authority }
 }
 
 async fn usdt_option_enabled<'e, E>(executor: E, seller_pubky: &str) -> Result<bool, sqlx::Error>
@@ -482,53 +445,61 @@ struct OwnPaykitView {
     bitcoin_setup: BitcoinSetup,
     /// `bitcoin_setup_action`: `None` leaves the key out (no upstream
     /// Paykit, so no reconnect flow), `Some(None)` is a `null` (nothing to
-    /// do), `Some(Some(_))` names the flow for a `setup_required` seller.
+    /// do, or `unavailable`), `Some(Some(_))` names the flow for a
+    /// `setup_required` seller.
     bitcoin_action: Option<Option<SetupAction>>,
     usdt: Option<UsdtOwnView>,
 }
 
-/// Reads both Paykit questions for the seller's own config and resolves the
-/// flow each card offers. `holds` is read only when a card needs it.
+/// Asks paykit-server, uncached, whether the seller can receive Bitcoin and,
+/// while the USDT flag is on, USDT. For a seller who has to set up one of them
+/// it asks once more without an asset, which tells a new seller from one it
+/// holds; without that answer the asset is `unavailable`. Only the upstream
+/// API answers per asset and without one.
 async fn own_paykit_view(
     state: &AppState,
     seller_pubky: &str,
 ) -> Result<OwnPaykitView, sqlx::Error> {
-    let usdt_flag = state.config.usdt_payments_enabled;
+    let upstream = own_paykit(state).filter(|paykit| paykit.api() == PaykitApi::Upstream);
     let (bitcoin_setup, usdt) = tokio::join!(lookup_bitcoin_setup(state, seller_pubky), async {
-        if usdt_flag {
-            let enabled = usdt_option_enabled(&state.pool, seller_pubky).await?;
-            let statuses = lookup_usdt_statuses(own_paykit(state), seller_pubky).await;
-            Ok::<_, sqlx::Error>(Some((enabled, statuses)))
-        } else {
-            Ok(None)
+        if !state.config.usdt_payments_enabled {
+            return Ok::<_, sqlx::Error>(None);
         }
+        let enabled = usdt_option_enabled(&state.pool, seller_pubky).await?;
+        let status = match upstream {
+            Some(paykit) => paykit
+                .upstream_setup_status(seller_pubky, Some(SetupAsset::Usdt))
+                .await
+                .ok(),
+            None => None,
+        };
+        Ok(Some((enabled, status)))
     });
     let usdt = usdt?;
-    let upstream = own_paykit(state).is_some_and(|paykit| paykit.api() == PaykitApi::Upstream);
-    let ready_seen = upstream
-        && (bitcoin_setup == BitcoinSetup::Ready
-            || usdt.is_some_and(|(_, statuses)| {
-                statuses.usdt == Some(SetupStatus::Ready)
-                    || statuses.authority == Some(SetupStatus::Ready)
-            }));
-    let needs_flow = upstream
-        && (bitcoin_setup == BitcoinSetup::SetupRequired
-            || usdt.is_some_and(|(_, statuses)| {
-                statuses.usdt == Some(SetupStatus::SetupRequired)
-                    && statuses.authority == Some(SetupStatus::SetupRequired)
-            }));
-    let holds = if ready_seen {
-        record_paykit_known_seller(&state.pool, seller_pubky, state.clock.now()).await?;
-        true
-    } else if needs_flow {
-        paykit_holds_seller(&state.pool, seller_pubky).await?
-    } else {
-        false
+    let needs_flow = bitcoin_setup == BitcoinSetup::SetupRequired
+        || usdt.is_some_and(|(_, status)| status == Some(SetupStatus::SetupRequired));
+    let action = match upstream {
+        Some(paykit) if needs_flow => {
+            SetupAction::from_authority(paykit.upstream_setup_status(seller_pubky, None).await.ok())
+        }
+        _ => None,
     };
-    let bitcoin_action = upstream
-        .then(|| (bitcoin_setup == BitcoinSetup::SetupRequired).then(|| setup_action_for(holds)));
-    let usdt = usdt.map(|(enabled, statuses)| {
-        let (setup, action) = usdt_setup_from_statuses(statuses, holds);
+    // Without a flow to name, Bitcoin is `unavailable` like USDT: the Shop
+    // offers a first setup for a plain `setup_required`.
+    let bitcoin_setup = match (bitcoin_setup, upstream, action) {
+        (BitcoinSetup::SetupRequired, Some(_), None) => BitcoinSetup::Unavailable,
+        (setup, _, _) => setup,
+    };
+    let bitcoin_action =
+        upstream.map(|_| action.filter(|_| bitcoin_setup == BitcoinSetup::SetupRequired));
+    let usdt = usdt.map(|(enabled, status)| {
+        let (setup, action) = match (status, action) {
+            (Some(SetupStatus::Ready), _) => (UsdtSetup::Ready, None),
+            (Some(SetupStatus::SetupRequired), Some(action)) => {
+                (UsdtSetup::SetupRequired, Some(action))
+            }
+            _ => (UsdtSetup::Unavailable, None),
+        };
         UsdtOwnView {
             enabled,
             setup,
@@ -540,37 +511,6 @@ async fn own_paykit_view(
         bitcoin_action,
         usdt,
     })
-}
-
-/// Remembers that paykit-server answered `ready` for the seller. Only the
-/// first answer is stored: the table says "paykit-server holds this seller",
-/// which stays true because paykit-server never deletes a Creator.
-async fn record_paykit_known_seller(
-    pool: &sqlx::PgPool,
-    seller_pubky: &str,
-    now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO paykit_known_sellers (seller_pubky, first_ready_at) VALUES ($1, $2) \
-         ON CONFLICT (seller_pubky) DO NOTHING",
-    )
-    .bind(seller_pubky)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Whether the service has ever read the seller as `ready`, so paykit-server
-/// holds them. A held seller can only be reconnected: paykit-server refuses
-/// its initial `/setup` for a Creator it holds, including one whose reconnect
-/// stopped after the credentials were stored, and `setup_required` does not
-/// tell that Creator from one it has never seen.
-async fn paykit_holds_seller(pool: &sqlx::PgPool, seller_pubky: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM paykit_known_sellers WHERE seller_pubky = $1)")
-        .bind(seller_pubky)
-        .fetch_one(pool)
-        .await
 }
 
 async fn upsert_config<'e, E>(
@@ -2248,6 +2188,7 @@ async fn bind_payment_method_inner(
             );
         }
     }
+    let kept_hold = crate::handlers::holds::kept_hold_deadline(&order);
     let order = match crate::handlers::holds::acquire_payment_hold(
         &mut tx,
         order,
@@ -2532,13 +2473,10 @@ async fn bind_payment_method_inner(
         None
     };
 
-    // Pins still on an unbound order belong to a released attempt; they are
-    // recorded (idempotently) before this bind overwrites them, so that
-    // attempt stays polled.
+    // A request still on an unbound order was released before releasing took
+    // it off the order.
     if order.paykit_invoice_id.is_some() {
-        if let Err(error) =
-            crate::paykit_attempts::record_released_attempt(&mut tx, order.id, now).await
-        {
+        if let Err(error) = crate::paykit_attempts::release_attempt(&mut tx, &order, now).await {
             return internal("released paykit attempt record", &error);
         }
     }
@@ -2548,8 +2486,10 @@ async fn bind_payment_method_inner(
          paykit_request_state = CASE WHEN $4::text IS NULL THEN NULL ELSE 'preparing' END, \
          paykit_delivery_state = NULL, paykit_api = NULL, paykit_payment_reference = NULL, \
          paykit_operation_id = NULL, paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
+         paykit_bind_hold_expires_at = NULL, paykit_bind_hold_invoice_id = NULL, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
          paykit_payment_amounts = NULL, payment_finality = NULL, payment_finality_at = NULL, \
+         payment_address = NULL, \
          paykit_second_rail_at = NULL, usd_conversion_pair = NULL, usd_conversion_source = NULL, \
          usd_conversion_usd_rate = NULL, usd_conversion_currency_rate = NULL, \
          usd_conversion_fetched_at = NULL, usd_conversion_cents = NULL, \
@@ -2626,13 +2566,14 @@ async fn bind_payment_method_inner(
         // request has no satoshi amount of its own to send.
         let amount_sats = bitcoin_quote.as_ref().map(|(_, sats)| *sats);
         // An auction order's hold is the winner's reservation, which never
-        // extends (the auction deadline). Upstream fixes the window at
-        // prepare and starts it at activation, so cap it to end one skew
-        // margin before the shown hold (itself one margin before the
-        // reservation), leaving `AUCTION_ACTIVATION_SLACK_SECONDS` for the
-        // activation to land; the activation guard enforces the same bound.
+        // extends (the auction deadline), and neither does a hold kept from
+        // a refused request. Upstream fixes the window at prepare and starts
+        // it at activation, so cap it to end one skew margin before the shown
+        // hold (an auction's is one margin before the reservation), leaving
+        // `ACTIVATION_SLACK_SECONDS` for the activation to land; the
+        // activation guard enforces the same bound.
         let mut payment_window_seconds = state.config.bitcoin_payment_window_seconds;
-        let mut auction_hold_cap: Option<DateTime<Utc>> = None;
+        let mut hold_cap: Option<DateTime<Utc>> = None;
         if paykit.api() == PaykitApi::Upstream && order.auction_aggregate_id.is_some() {
             match upstream_auction_reservation_expires_at
                 .and_then(|deadline| upstream_auction_window(deadline, now))
@@ -2640,7 +2581,7 @@ async fn bind_payment_method_inner(
                 Some(window) => {
                     payment_window_seconds =
                         payment_window_seconds.min(window.max_payment_window_seconds);
-                    auction_hold_cap = Some(window.hold_deadline);
+                    hold_cap = Some(window.hold_deadline);
                 }
                 None => {
                     let _ = tx.rollback().await;
@@ -2651,6 +2592,17 @@ async fn bind_payment_method_inner(
                     );
                 }
             }
+        } else if let (PaykitApi::Upstream, Some(deadline)) = (paykit.api(), kept_hold) {
+            let Some(remaining) = upstream_window_within(deadline, now) else {
+                let _ = tx.rollback().await;
+                return method_error(
+                    ErrorCode::InvalidState,
+                    "hold_unavailable",
+                    crate::handlers::holds::TOO_LITTLE_TIME_COPY,
+                );
+            };
+            payment_window_seconds = payment_window_seconds.min(remaining);
+            hold_cap = Some(deadline);
         }
         let expires_at = updated_order
             .hold_expires_at
@@ -2923,7 +2875,7 @@ async fn bind_payment_method_inner(
             hold_extension_seconds
                 .and_then(chrono::Duration::try_seconds)
                 .and_then(|extension| prepare_expires_at.checked_add_signed(extension))
-                .map(|hold| auction_hold_cap.map_or(hold, |cap| hold.min(cap)))
+                .map(|hold| hold_cap.map_or(hold, |cap| hold.min(cap)))
         } else {
             None
         };
@@ -3090,6 +3042,8 @@ async fn bind_payment_method_inner(
                  bitcoin_quote_expires_at = $18, bitcoin_quote_currency = $15, \
                  bitcoin_quote_exponent = $16, bitcoin_quote_spread_bps = $17, \
                  hold_expires_at = COALESCE($20, hold_expires_at), \
+                 paykit_bind_hold_expires_at = $20, \
+                 paykit_bind_hold_invoice_id = CASE WHEN $20::TIMESTAMPTZ IS NOT NULL THEN $2::UUID END, \
                  paykit_payment_reference = $21, paykit_operation_id = $22, \
                  paykit_payment_window_seconds = $23, paykit_asset = $24, \
                  paykit_amount_minor = $25, paykit_accepted_assets = $26, \
@@ -3857,6 +3811,7 @@ async fn apply_late_fiat_settlement(
         state.confirm_keys(),
         payment,
         order,
+        None,
         false,
         false,
         command_id,
@@ -4775,7 +4730,7 @@ mod upstream_auction_window_tests {
         let window = upstream_auction_window(reservation, at(0)).expect("room to pay");
         assert_eq!(
             window.max_payment_window_seconds,
-            1_200 - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS - AUCTION_ACTIVATION_SLACK_SECONDS
+            1_200 - 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS - ACTIVATION_SLACK_SECONDS
         );
         assert_eq!(
             window.hold_deadline,
@@ -4788,21 +4743,21 @@ mod upstream_auction_window_tests {
         ));
         assert!(upstream_auction_window_fits(
             reservation,
-            at(AUCTION_ACTIVATION_SLACK_SECONDS),
+            at(ACTIVATION_SLACK_SECONDS),
             window.max_payment_window_seconds
         ));
         assert!(!upstream_auction_window_fits(
             reservation,
-            at(AUCTION_ACTIVATION_SLACK_SECONDS + 1),
+            at(ACTIVATION_SLACK_SECONDS + 1),
             window.max_payment_window_seconds
         ));
     }
 
     #[test]
     fn a_reservation_with_less_than_the_minimum_window_left_offers_none() {
-        let shortest = AUCTION_MIN_PAYMENT_WINDOW_SECONDS
+        let shortest = MIN_PAYMENT_WINDOW_SECONDS
             + 2 * UPSTREAM_HOLD_CLOCK_SKEW_SECONDS
-            + AUCTION_ACTIVATION_SLACK_SECONDS;
+            + ACTIVATION_SLACK_SECONDS;
         assert!(upstream_auction_window(at(shortest), at(0)).is_some());
         assert!(upstream_auction_window(at(shortest - 1), at(0)).is_none());
         assert!(upstream_auction_window(at(-10), at(0)).is_none());

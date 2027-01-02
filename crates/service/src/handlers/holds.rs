@@ -49,6 +49,10 @@ pub const HOLDING_COPY: &str = "Another buyer's payment is holding this item. If
 pub const LISTING_REMOVED_COPY: &str =
     "The seller removed this listing before this payment started.";
 
+/// Refusal copy when the item is still held for the order, but not for long
+/// enough to pay.
+pub const TOO_LITTLE_TIME_COPY: &str = "Too little time is left on this order to start a payment.";
+
 /// Historical `hold_source` written by #50 at `checkout.create`. Ordinary
 /// create no longer writes it; in-flight rows may still carry it until TTL.
 #[allow(dead_code)]
@@ -133,6 +137,19 @@ pub(crate) async fn release_lines(
     Ok(Ok(()))
 }
 
+/// The end of a hold that the order's next payment must fit into. A refused
+/// Paykit request gives the payment choice back and leaves the order its
+/// item, so the unbound order still has its `bind` hold; choosing again never
+/// moves that deadline. `None` for every other order.
+pub(crate) fn kept_hold_deadline(order: &OrderRow) -> Option<DateTime<Utc>> {
+    order.hold_expires_at.filter(|_| {
+        order.stock_held
+            && order.auction_aggregate_id.is_none()
+            && order.payment_method.is_none()
+            && order.hold_source.as_deref() == Some(HOLD_SOURCE_BIND)
+    })
+}
+
 /// Acquires (or re-arms) the order's inventory hold inside the caller's
 /// transaction. Returns the order with its hold columns current.
 ///
@@ -140,7 +157,9 @@ pub(crate) async fn release_lines(
 /// - An order that is no longer `pending_payment` refuses the lock point:
 ///   a cancelled or already-paid order must never grab stock.
 /// - An order that already holds stock never double-decrements; it re-arms
-///   `hold_expires_at` and `hold_source` to this lock point's window.
+///   `hold_expires_at` and `hold_source` to this lock point's window. A hold
+///   kept from a refused request ([`kept_hold_deadline`]) is never extended,
+///   and refuses with [`TOO_LITTLE_TIME_COPY`] when too little of it is left.
 /// - Otherwise each listing and variant row is locked in ascending
 ///   `aggregate_id` order first, `sample_now` is evaluated after every
 ///   inventory lock is acquired, each line atomically moves available stock
@@ -166,7 +185,18 @@ pub async fn acquire_payment_hold(
     }
     if order.stock_held {
         let now = sample_now();
-        let hold_expires_at = now + chrono::Duration::seconds(window_seconds);
+        let mut hold_expires_at = now + chrono::Duration::seconds(window_seconds);
+        if let Some(deadline) = kept_hold_deadline(&order) {
+            let least = window_seconds.min(crate::payment_methods::MIN_PAYMENT_WINDOW_SECONDS);
+            if deadline < now + chrono::Duration::seconds(least) {
+                return Ok(Err(CommandFailure::refused(
+                    crate::refusal_audit::RefusalKind::InvalidState,
+                    ErrorCode::InvalidState,
+                    TOO_LITTLE_TIME_COPY,
+                )));
+            }
+            hold_expires_at = hold_expires_at.min(deadline);
+        }
         let rearmed: OrderRow = sqlx::query_as(&format!(
             "UPDATE orders SET hold_expires_at = $2, hold_source = $3, updated_at = $4 \
              WHERE id = $1 RETURNING {ORDER_COLUMNS}"

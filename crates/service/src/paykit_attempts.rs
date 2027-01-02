@@ -32,16 +32,18 @@
 use chrono::{DateTime, Utc};
 use marketplace_domain::ids;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::bitcoin_review::{apply_late_money, observation_json};
 use crate::handlers::fetch_order_for_update;
-use crate::model::PaymentRow;
+use crate::model::{OrderRow, PaymentRow};
 use crate::payments::{
     legacy_order_reference, PaykitApi, PaykitObservation, PaykitStatusOutcome, PaykitStatusSource,
 };
 use crate::queries::PAYMENT_COLUMNS;
+use crate::refund_destination;
 use crate::AppState;
 
 /// How long after its expiry a released attempt with no detection stays
@@ -72,7 +74,7 @@ pub(crate) async fn record_released_attempt(
          bitcoin_quote_currency, bitcoin_quote_exponent, bitcoin_quote_spread_bps, \
          usd_conversion_pair, usd_conversion_source, usd_conversion_usd_rate, \
          usd_conversion_currency_rate, usd_conversion_fetched_at, usd_conversion_cents, \
-         released_at) \
+         released_at, bound_method) \
          SELECT id, paykit_invoice_id, paykit_request_reference, paykit_api, paykit_stack_id, \
          paykit_stack_endpoint, paykit_payment_reference, paykit_operation_id, \
          paykit_payment_window_seconds, paykit_asset, paykit_total_sats, paykit_expires_at, \
@@ -81,7 +83,8 @@ pub(crate) async fn record_released_attempt(
          bitcoin_quoted_sats, bitcoin_quote_expires_at, bitcoin_quote_currency, \
          bitcoin_quote_exponent, bitcoin_quote_spread_bps, usd_conversion_pair, \
          usd_conversion_source, usd_conversion_usd_rate, usd_conversion_currency_rate, \
-         usd_conversion_fetched_at, usd_conversion_cents, $2 FROM orders \
+         usd_conversion_fetched_at, usd_conversion_cents, $2, \
+         CASE WHEN payment_method IN ('bitcoin', 'paykit') THEN payment_method END FROM orders \
          WHERE id = $1 AND paykit_invoice_id IS NOT NULL AND paykit_api IS NOT NULL \
          AND (paykit_total_sats > 0 OR paykit_amount_minor > 0) \
          AND ((paykit_api = 'fork' AND paykit_stack_id IS NOT NULL AND paykit_stack_endpoint IS NOT NULL) \
@@ -90,6 +93,53 @@ pub(crate) async fn record_released_attempt(
     )
     .bind(order_id)
     .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Releases the unpaid Paykit attempt of an order that stays payable. The
+/// attempt is recorded with its request and quote, and the order and its
+/// payment return to the listing's price: nothing of the released request
+/// reaches the next payment. An attempt that could not be recorded stays on
+/// the order. The caller holds the payment and order locks.
+pub(crate) async fn release_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    record_released_attempt(tx, order.id, now).await?;
+    sqlx::query(
+        "UPDATE orders o SET paykit_invoice_id = NULL, paykit_api = NULL, \
+         paykit_request_reference = NULL, paykit_delivery_state = NULL, \
+         paykit_stack_id = NULL, paykit_stack_endpoint = NULL, \
+         paykit_payment_reference = NULL, paykit_operation_id = NULL, \
+         paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
+         paykit_bind_hold_expires_at = NULL, paykit_bind_hold_invoice_id = NULL, \
+         paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
+         paykit_payment_amounts = NULL, paykit_total_sats = NULL, \
+         paykit_expires_at = NULL, paykit_prepare_expires_at = NULL, \
+         paykit_allocation_mode = NULL, paykit_address_fingerprint = NULL, \
+         bitcoin_quote_rate = NULL, bitcoin_quote_source = NULL, \
+         bitcoin_quote_fetched_at = NULL, bitcoin_quoted_sats = NULL, \
+         bitcoin_quote_expires_at = NULL, bitcoin_quote_currency = NULL, \
+         bitcoin_quote_exponent = NULL, bitcoin_quote_spread_bps = NULL, \
+         usd_conversion_pair = NULL, usd_conversion_source = NULL, \
+         usd_conversion_usd_rate = NULL, usd_conversion_currency_rate = NULL, \
+         usd_conversion_fetched_at = NULL, usd_conversion_cents = NULL \
+         WHERE o.id = $1 AND EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+             WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id)",
+    )
+    .bind(order.id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE payments SET amount_minor = $2, currency = $3, exponent = $4 WHERE id = $1",
+    )
+    .bind(order.payment_id)
+    .bind(order.total_minor)
+    .bind(&order.currency)
+    .bind(order.exponent)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -105,6 +155,7 @@ struct WatchedAttempt {
     released_at: DateTime<Utc>,
     detected_at: Option<DateTime<Utc>>,
     seller_pubky: String,
+    order_cancelled: bool,
 }
 
 impl WatchedAttempt {
@@ -148,7 +199,7 @@ async fn claim_due_attempts(
              RETURNING h.order_id, h.invoice_id, h.reference, h.paykit_api, h.expires_at, h.released_at, \
              h.detected_at\
          ) SELECT c.order_id, c.invoice_id, c.reference, c.paykit_api, c.expires_at, c.released_at, \
-           c.detected_at, o.seller_pubky \
+           c.detected_at, o.seller_pubky, o.state = 'cancelled' AS order_cancelled \
            FROM claimed c JOIN orders o ON o.id = c.order_id",
     )
     .bind(now)
@@ -189,12 +240,17 @@ pub async fn verify_due_released_attempts(
 /// [`DETECTION_WINDOW_DAYS`] to `needs_review`, by elapsed time alone: it
 /// neither polls paykit nor waits for a due check, so an unavailable status
 /// endpoint cannot hold an unconfirmed detection open. The frozen
-/// observation stays for the operator.
+/// observation stays for the operator. A detection that the order itself follows
+/// after it came back to the request, or that has paid it, is not theirs. On the
+/// fork API it still is: the cutover waits until no attempt is `watching`.
 async fn escalate_stale_detections(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<u64> {
     let escalated: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+        "UPDATE paykit_superseded_attempts h SET state = 'needs_review', \
          review_reason = 'detected_unconfirmed', closed_at = $1 \
          WHERE state = 'watching' AND detected_at <= $2 \
+         AND NOT (h.paykit_api = 'upstream' AND EXISTS (\
+             SELECT 1 FROM orders o WHERE o.id = h.order_id \
+             AND o.paykit_invoice_id = h.invoice_id AND o.paykit_request_state <> 'pending')) \
          RETURNING order_id, invoice_id",
     )
     .bind(now)
@@ -230,6 +286,7 @@ async fn apply_attempt_status(
             api,
             attempt.invoice_id,
             attempt.expires_at,
+            attempt.order_cancelled,
         )
         .await
         .0;
@@ -260,11 +317,19 @@ async fn apply_attempt_status(
     // USDT money on a released attempt is never routed automatically: the
     // released path restores Bitcoin pins and settles in satoshis. A USDT
     // transfer in a block waits for an operator; one that is not in a block
-    // yet leaves the Bitcoin leg to decide.
+    // yet, or that counts elsewhere, leaves the Bitcoin leg to decide.
     let outcome = match outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
             if usdt.included() {
-                return hold_released_usdt_for_review(state, attempt, &usdt, now).await;
+                let bitcoin = match bitcoin.as_ref() {
+                    PaykitStatusOutcome::Detected { facts } => Some(&facts.observation),
+                    bitcoin => crate::workers::bitcoin_money(bitcoin),
+                };
+                let held =
+                    hold_released_usdt_for_review(state, attempt, &usdt, bitcoin, now).await?;
+                if let Some(held) = held {
+                    return Ok(held);
+                }
             }
             *bitcoin
         }
@@ -278,7 +343,10 @@ async fn apply_attempt_status(
             amount_matched,
             facts,
         } => {
-            route_released_settlement(state, attempt, amount_matched, &facts.observation, now).await
+            let on_time = !facts.late_settlement;
+            let observation = &facts.observation;
+            route_released_settlement(state, attempt, amount_matched, on_time, observation, now)
+                .await
         }
         PaykitStatusOutcome::AcceptancePending { facts } => {
             if attempt
@@ -286,7 +354,8 @@ async fn apply_attempt_status(
                 .or(facts.payment_deadline)
                 .is_some_and(|deadline| now >= deadline)
             {
-                route_released_settlement(state, attempt, true, &facts.observation, now).await
+                route_released_settlement(state, attempt, true, false, &facts.observation, now)
+                    .await
             } else {
                 Ok(false)
             }
@@ -338,6 +407,7 @@ async fn apply_attempt_status(
         }
         PaykitStatusOutcome::Undetected
         | PaykitStatusOutcome::ActiveUndetected { .. }
+        | PaykitStatusOutcome::Refused { .. }
         | PaykitStatusOutcome::NotFound => {
             let tail_ends = attempt.expires_at.unwrap_or(attempt.released_at)
                 + chrono::Duration::hours(OBSERVATION_TAIL_HOURS);
@@ -360,20 +430,53 @@ async fn apply_attempt_status(
     }
 }
 
+/// Whether the order poller tracks this request, for a released one again: then
+/// a payment on it is the order's.
+fn is_on_request(order: &OrderRow, invoice_id: Uuid) -> bool {
+    order.paykit_invoice_id == Some(invoice_id) && order.paykit_request_state.is_some()
+}
+
 /// USDT money on a released attempt, held for an operator with the attempt
-/// and order untouched.
+/// and order untouched. Nothing is held once the order poller tracks the
+/// invoice again, as in [`route_released_settlement`]: the transfer is the
+/// order's then. `None` if the transfer counts for another order or for
+/// another request of this one: then there is nothing to hold.
 async fn hold_released_usdt_for_review(
     state: &AppState,
     attempt: &WatchedAttempt,
     usdt: &crate::payments::PaykitUsdtObservation,
+    bitcoin: Option<&PaykitObservation>,
     now: DateTime<Utc>,
-) -> anyhow::Result<bool> {
-    let details = serde_json::json!({
+) -> anyhow::Result<Option<bool>> {
+    let mut tx = state.pool.begin().await?;
+    crate::workers::lock_order_payment(&mut tx, attempt.order_id).await?;
+    let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
+        anyhow::bail!("released paykit attempt names a missing order");
+    };
+    if is_on_request(&order, attempt.invoice_id) {
+        tx.rollback().await?;
+        return Ok(Some(false));
+    }
+    if refund_destination::transfer_counts_elsewhere(
+        &mut tx,
+        attempt.order_id,
+        attempt.invoice_id,
+        usdt,
+    )
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let mut details = serde_json::json!({
         "status": "usdt_on_released_attempt",
         "observed_at": now,
         "observation": usdt.as_observation(),
         "finalized": usdt.finalized,
     });
+    if let Some(bitcoin) = bitcoin {
+        details["bitcoin"] = serde_json::to_value(bitcoin)?;
+    }
     let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'other_rail', observation = $3, closed_at = $4 \
@@ -383,8 +486,9 @@ async fn hold_released_usdt_for_review(
     .bind(attempt.invoice_id)
     .bind(&details)
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if updated.rows_affected() == 1 {
         tracing::error!(
             order_id = %attempt.order_id,
@@ -393,13 +497,14 @@ async fn hold_released_usdt_for_review(
             "ALERT a USDT transfer is included on a released paykit attempt; held for review"
         );
     }
-    Ok(updated.rows_affected() == 1)
+    Ok(Some(updated.rows_affected() == 1))
 }
 
 /// The released attempt's pins and bind-time quote, read under the row lock.
 #[derive(Debug, sqlx::FromRow)]
 struct ReleasedPins {
     state: String,
+    bound_method: Option<String>,
     reference: Option<String>,
     paykit_api: String,
     stack_id: Option<String>,
@@ -473,6 +578,9 @@ impl ReleasedPins {
     }
 }
 
+/// A status of a released attempt that says nothing about its money, held for an
+/// operator with the attempt and order untouched. Nothing is held once the order
+/// poller tracks the invoice again, as in [`route_released_settlement`].
 async fn route_released_lifecycle_review(
     state: &AppState,
     attempt: &WatchedAttempt,
@@ -494,6 +602,15 @@ async fn route_released_lifecycle_review(
     if let Some(observation) = observation {
         details["observation"] = serde_json::to_value(observation)?;
     }
+    let mut tx = state.pool.begin().await?;
+    crate::workers::lock_order_payment(&mut tx, attempt.order_id).await?;
+    let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
+        anyhow::bail!("released paykit attempt names a missing order");
+    };
+    if is_on_request(&order, attempt.invoice_id) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'upstream_inconsistent', observation = $3, closed_at = $4 \
@@ -503,8 +620,9 @@ async fn route_released_lifecycle_review(
     .bind(attempt.invoice_id)
     .bind(&details)
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if updated.rows_affected() == 1 {
         tracing::error!(
             order_id = %attempt.order_id,
@@ -521,11 +639,13 @@ async fn route_released_lifecycle_review(
 /// payment-then-order lock order. The paid attempt becomes the order's
 /// attempt of record again and the settlement takes the late-money path:
 /// never an ordinary confirmation, so the order's other attempt cannot
-/// complete it on its own.
+/// complete it on its own. There, money `on_time` pays an order that still
+/// holds its item if [`nothing_chosen_since`]; otherwise its seller decides.
 async fn route_released_settlement(
     state: &AppState,
     attempt: &WatchedAttempt,
     amount_matched: bool,
+    on_time: bool,
     observation: &PaykitObservation,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
@@ -546,7 +666,7 @@ async fn route_released_settlement(
         anyhow::bail!("released paykit attempt names a missing order");
     };
     let pins: Option<ReleasedPins> = sqlx::query_as(
-        "SELECT state, reference, paykit_api, stack_id, stack_endpoint, payment_reference, \
+        "SELECT state, bound_method, reference, paykit_api, stack_id, stack_endpoint, payment_reference, \
          operation_id, payment_window_seconds, asset, total_sats, expires_at, \
          prepare_expires_at, allocation_mode, address_fingerprint, bitcoin_quote_rate, \
          bitcoin_quote_source, bitcoin_quote_fetched_at, bitcoin_quoted_sats, \
@@ -565,8 +685,7 @@ async fn route_released_settlement(
     let now = state.clock.now().max(now);
     let identity = pins.identity()?;
     let current_invoice = order.paykit_invoice_id;
-    if current_invoice == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
-        // The order poller tracks this invoice again.
+    if is_on_request(&order, attempt.invoice_id) {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -605,7 +724,10 @@ async fn route_released_settlement(
     // An order waiting for its seller is settling on its current attempt:
     // only the seller or the seller-window reaper may move it, so money on
     // a released attempt waits for an operator like money on a settled one.
+    // A closed review is never opened again: it left the payment `expired`
+    // if it was given up.
     let settled = !matches!(payment.state.as_str(), "awaiting_entitlement" | "expired")
+        || payment.resolution_outcome.is_some()
         || order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation");
     if other_rail || settled {
         let reason = if settled {
@@ -629,6 +751,9 @@ async fn route_released_settlement(
         return Ok(true);
     }
 
+    let pays_by_itself =
+        on_time && amount_matched && nothing_chosen_since(&mut tx, attempt).await?;
+
     // The order's other attempt, if it has one, is released in the paid
     // attempt's place and stays watched. A still-preparing one is never
     // activated: its outbox row is stamped and paykit's prepare reaper
@@ -639,9 +764,13 @@ async fn route_released_settlement(
             crate::handlers::cancellation::void_preparing_request(&mut tx, order.id, now).await?;
         }
     }
+    // Only a Paykit bind can request USD or offer USDT. Before 0121 those
+    // are the only positive signals. Otherwise keep the legacy Bitcoin
+    // projection, regardless of what the buyer chose for a later invoice.
     sqlx::query(
         "UPDATE orders SET \
-         payment_method = CASE WHEN payment_method = 'paykit' THEN 'paykit' ELSE 'bitcoin' END, \
+         payment_method = COALESCE($27, CASE WHEN $26 = 'USD' OR $28 \
+             THEN 'paykit' ELSE 'bitcoin' END), \
          paykit_invoice_id = $2, paykit_api = $22, \
          paykit_request_reference = $3, paykit_stack_id = $4, paykit_stack_endpoint = $5, \
          paykit_total_sats = $6, paykit_expires_at = $7, paykit_prepare_expires_at = $8, \
@@ -655,7 +784,8 @@ async fn route_released_settlement(
          paykit_observed_sats = $20, paykit_payment_reference = $23, \
          paykit_operation_id = $24, paykit_payment_window_seconds = $25, paykit_asset = $26, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
-         paykit_payment_amounts = NULL, usd_conversion_pair = NULL, \
+         paykit_payment_amounts = NULL, paykit_bind_hold_expires_at = NULL, \
+         paykit_bind_hold_invoice_id = NULL, usd_conversion_pair = NULL, \
          usd_conversion_source = NULL, usd_conversion_usd_rate = NULL, \
          usd_conversion_currency_rate = NULL, usd_conversion_fetched_at = NULL, \
          usd_conversion_cents = NULL, \
@@ -688,6 +818,8 @@ async fn route_released_settlement(
     .bind(&identity.operation_id)
     .bind(identity.payment_window_seconds)
     .bind(&identity.asset)
+    .bind(&pins.bound_method)
+    .bind(observation.also_offered_usdt)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -699,6 +831,8 @@ async fn route_released_settlement(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    crate::workers::record_settlement_rail(&mut tx, order.id, observation, None, now).await?;
+    crate::workers::record_confirmations(&mut tx, payment.id, observation, now).await?;
     let payment: PaymentRow = sqlx::query_as(&format!(
         "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1"
     ))
@@ -782,8 +916,9 @@ async fn route_released_settlement(
         state.confirm_keys(),
         &payment,
         &order,
-        amount_mismatch,
+        None,
         order.seller_confirms_paykit_payment(),
+        pays_by_itself,
         attempt.order_id,
         &order.buyer_pubky,
         now,
@@ -825,6 +960,23 @@ async fn route_released_settlement(
         }
         Err(failure) => {
             tx.rollback().await?;
+            if pays_by_itself {
+                tracing::error!(
+                    order_id = %attempt.order_id,
+                    invoice_id = %attempt.invoice_id,
+                    "ALERT a payment on time on a released paykit attempt could not complete its \
+                     order; its seller decides"
+                );
+                return Box::pin(route_released_settlement(
+                    state,
+                    attempt,
+                    amount_matched,
+                    false,
+                    observation,
+                    now,
+                ))
+                .await;
+            }
             anyhow::bail!(
                 "released paykit attempt settlement for {} failed: {:?}",
                 attempt.order_id,
@@ -832,6 +984,32 @@ async fn route_released_settlement(
             );
         }
     }
+}
+
+/// Whether the order of this released request still waits for a payment on it:
+/// the buyer has chosen no other payment since, not even one that was only
+/// begun or that came to nothing, and the seller doesn't confirm payments
+/// themselves. The caller holds the order, before the request is back on it.
+async fn nothing_chosen_since(
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: &WatchedAttempt,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT h.paykit_api = 'upstream' \
+         AND o.state = 'pending_payment' \
+         AND o.payment_method IS NULL AND o.paykit_invoice_id IS NULL \
+         AND o.payment_confirmation IS DISTINCT FROM 'seller' \
+         AND o.seller_confirms_bitcoin IS NOT TRUE \
+         AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts later \
+             WHERE later.order_id = h.order_id AND later.invoice_id <> h.invoice_id \
+             AND later.released_at >= h.released_at) \
+         FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
+         WHERE h.order_id = $1 AND h.invoice_id = $2",
+    )
+    .bind(attempt.order_id)
+    .bind(attempt.invoice_id)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 async fn close_attempt(
@@ -864,31 +1042,73 @@ pub struct NeedsReview {
     pub invoice_id: Uuid,
     pub seller_pubky: String,
     pub buyer_pubky: String,
+    pub order_state: String,
+    /// Whether the order is on this request, so that a payment on it is the
+    /// order's unless it was held as another one.
+    pub order_on_request: bool,
     pub review_reason: String,
     /// The satoshi total the attempt asked for; NULL when it offered no
     /// Bitcoin (a USDT-only request).
     pub total_sats: Option<i64>,
     pub observation: Option<serde_json::Value>,
     pub closed_at: DateTime<Utc>,
+    /// Names what this entry holds as listed. A resolution has to carry it.
+    #[sqlx(skip)]
+    pub version: String,
+}
+
+/// The version of a `needs_review` entry, from what is stored of it. It changes
+/// whenever the entry comes to hold something else.
+fn entry_version(
+    review_reason: &str,
+    observation: Option<&serde_json::Value>,
+    closed_at: DateTime<Utc>,
+) -> String {
+    let stored = serde_json::json!([review_reason, observation, closed_at.timestamp_micros()]);
+    hex::encode(&Sha256::digest(stored.to_string().as_bytes())[..8])
+}
+
+impl NeedsReview {
+    /// Whether the order is paid and nothing says that this entry is about
+    /// another payment than the one that paid it.
+    pub fn may_have_paid_the_order(&self) -> bool {
+        matches!(
+            self.review_reason.as_str(),
+            "detected_unconfirmed" | "upstream_inconsistent"
+        ) && !matches!(self.order_state.as_str(), "pending_payment" | "cancelled")
+    }
 }
 
 /// Every released attempt waiting for an operator, oldest first.
 pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, h.review_reason, \
-         h.total_sats, h.observation, h.closed_at \
+    let mut entries: Vec<NeedsReview> = sqlx::query_as(
+        "SELECT h.order_id, h.invoice_id, o.seller_pubky, o.buyer_pubky, \
+         o.state AS order_state, \
+         (o.paykit_invoice_id IS NOT DISTINCT FROM h.invoice_id \
+             AND o.paykit_request_state IS NOT NULL) AS order_on_request, \
+         h.review_reason, h.total_sats, h.observation, h.closed_at \
          FROM paykit_superseded_attempts h JOIN orders o ON o.id = h.order_id \
          WHERE h.state = 'needs_review' ORDER BY h.closed_at, h.order_id, h.invoice_id",
     )
     .fetch_all(pool)
-    .await
+    .await?;
+    for entry in &mut entries {
+        entry.version = entry_version(
+            &entry.review_reason,
+            entry.observation.as_ref(),
+            entry.closed_at,
+        );
+    }
+    Ok(entries)
 }
 
 /// How an operator closed a `needs_review` attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewOutcome {
     /// The buyer's money was returned; the note is the external refund
-    /// reference. Allowed for every review reason.
+    /// reference. Allowed for every review reason, but not for an
+    /// `upstream_inconsistent` entry whose order has come back to the request:
+    /// the money is the order's then, and so is its refund.
     Refunded,
     /// No refund is due; the note is the reason. Allowed for
     /// `detected_unconfirmed` and `upstream_inconsistent` only: a detection
@@ -917,14 +1137,23 @@ impl ReviewOutcome {
     }
 }
 
+/// The `needs_review` entry an operator answers, as the listing showed it.
+#[derive(Debug, Clone)]
+pub struct ListedEntry {
+    pub order_id: Uuid,
+    pub invoice_id: Uuid,
+    /// [`NeedsReview::version`].
+    pub version: String,
+}
+
 /// Records an operator's outcome for one `needs_review` attempt. Returns
 /// false when the attempt is not waiting for review (unknown, or already
-/// resolved). The note (refund reference or reason) and the operator are
+/// resolved). An entry that changed since it was listed is
+/// refused. The note (refund reference or reason) and the operator are
 /// required, and `Dismissed` is refused unless no money was confirmed.
 pub async fn resolve_needs_review(
     pool: &PgPool,
-    order_id: Uuid,
-    invoice_id: Uuid,
+    entry: ListedEntry,
     outcome: ReviewOutcome,
     note: &str,
     operator: &str,
@@ -938,19 +1167,38 @@ pub async fn resolve_needs_review(
     if operator.is_empty() || operator.chars().count() > 128 {
         anyhow::bail!("the operator must be 1 to 128 characters");
     }
+    let ListedEntry {
+        order_id,
+        invoice_id,
+        version,
+    } = entry;
     let mut tx = pool.begin().await?;
-    let reason: Option<String> = sqlx::query_scalar(
-        "SELECT review_reason FROM paykit_superseded_attempts \
+    // An order that comes back to the request holds the same locks, so it either
+    // sees this refund or is seen here.
+    crate::workers::lock_order_payment(&mut tx, order_id).await?;
+    let order = fetch_order_for_update(&mut tx, order_id).await?;
+    // Check the observation's full `held_before` chain so retrying a refund
+    // reference recorded for an earlier payment cannot close a reopened entry.
+    let entry: Option<(String, Option<serde_json::Value>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT review_reason, observation, closed_at \
+         FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
     )
     .bind(order_id)
     .bind(invoice_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(reason) = reason else {
+    let Some((reason, observation, closed_at)) = entry else {
         tx.rollback().await?;
         return Ok(false);
     };
+    if version.trim() != entry_version(&reason, observation.as_ref(), closed_at) {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "the entry is not the one this version names: list again, check what waits now \
+             and answer with its version"
+        );
+    }
     if outcome == ReviewOutcome::Dismissed
         && !matches!(
             reason.as_str(),
@@ -961,6 +1209,39 @@ pub async fn resolve_needs_review(
         anyhow::bail!(
             "{reason} is confirmed money the order did not take: it closes only as refunded \
              with the refund reference"
+        );
+    }
+    let seller_refund = order
+        .as_ref()
+        .filter(|order| order.paykit_invoice_id == Some(invoice_id))
+        .and_then(|order| order.external_refund.as_ref())
+        .and_then(|refund| refund["transaction_id"].as_str());
+    let is_finality = reviews_order_finality(Some(&reason), observation.as_ref());
+    if outcome == ReviewOutcome::Refunded
+        && ((!is_finality && same_refund(seller_refund, note))
+            || refund_note_recorded_before(observation.as_ref(), note))
+    {
+        tx.rollback().await?;
+        if is_finality {
+            anyhow::bail!(
+                "this refund is already recorded for an earlier payment of the request. The entry \
+                 waiting now is about USDT that was never finalized: check that transfer"
+            );
+        }
+        anyhow::bail!(
+            "this refund is already recorded for an earlier payment of the request: check the \
+             payment waiting for review now and record its own refund reference"
+        );
+    }
+    if outcome == ReviewOutcome::Refunded
+        && reason == "upstream_inconsistent"
+        && order.is_some_and(|order| is_on_request(&order, invoice_id))
+    {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "the order has come back to this request, so a payment on it is the order's: \
+             dismiss the entry. If money was returned already, tell the seller before they \
+             ship: they can record the refund once the order is cancelled"
         );
     }
     let resolved = sqlx::query(
@@ -987,4 +1268,110 @@ pub async fn resolve_needs_review(
         );
     }
     Ok(resolved.rows_affected() == 1)
+}
+
+/// The caller holds the order lock, as does the operator recording a refund.
+/// A new payment can move a previous refund into the observation's history.
+pub(crate) async fn operator_recorded_refund(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+    reference: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(invoice_id) = order.paykit_invoice_id else {
+        return Ok(false);
+    };
+    let entry: Option<(Option<String>, Option<String>, Option<serde_json::Value>)> =
+        sqlx::query_as(
+            "SELECT CASE WHEN resolution_outcome = 'refunded' THEN resolution_note END, \
+                    review_reason, observation \
+             FROM paykit_superseded_attempts WHERE order_id = $1 AND invoice_id = $2",
+        )
+        .bind(order.id)
+        .bind(invoice_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(entry.is_some_and(|(note, reason, observation)| {
+        (same_refund(note.as_deref(), reference)
+            && !reviews_order_finality(reason.as_deref(), observation.as_ref()))
+            || earlier_refunds(observation.as_ref()).any(|before| {
+                same_refund(before["resolution_note"].as_str(), reference)
+                    && !reviews_order_finality(
+                        before["review_reason"].as_str(),
+                        before.get("observation"),
+                    )
+            })
+    }))
+}
+
+/// An overdue finality review concerns the order's own transfer. A separate
+/// payment may mention it under `finality_overdue` but still needs its own refund.
+fn reviews_order_finality(reason: Option<&str>, observation: Option<&serde_json::Value>) -> bool {
+    reason == Some("detected_unconfirmed")
+        && observation
+            .and_then(|obs| obs.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| status.starts_with("usdt_finality_"))
+}
+
+fn same_refund(recorded: Option<&str>, reference: &str) -> bool {
+    recorded.is_some_and(|value| value.trim().eq_ignore_ascii_case(reference.trim()))
+}
+
+/// Whether `note` was already recorded as a refund reference on an earlier
+/// resolution anywhere in `observation`'s `held_before` chain.
+fn refund_note_recorded_before(observation: Option<&serde_json::Value>, note: &str) -> bool {
+    earlier_refunds(observation).any(|before| same_refund(before["resolution_note"].as_str(), note))
+}
+
+fn earlier_refunds(
+    observation: Option<&serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let first = observation.and_then(|obs| obs.get("held_before"));
+    std::iter::successors(first, |before| before["observation"].get("held_before"))
+        .filter(|before| before["resolution_outcome"] == "refunded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refund_note_recorded_before;
+    use serde_json::json;
+
+    #[test]
+    fn detects_refund_reference_across_nested_held_before_chain_regardless_of_status() {
+        let nested = json!({
+            "status": "second_rail",
+            "held_before": {
+                "review_reason": "detected_unconfirmed",
+                "resolution_outcome": "dismissed",
+                "resolution_note": "checked",
+                "observation": {
+                    "status": "usdt_finality_pending",
+                    "held_before": {
+                        "review_reason": "payment_settled",
+                        "resolution_outcome": "refunded",
+                        "resolution_note": "0xabcd",
+                        "observation": {
+                            "status": "second_rail",
+                            "held_before": {
+                                "review_reason": "payment_settled",
+                                "resolution_outcome": "refunded",
+                                "resolution_note": "tx-first"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        assert!(refund_note_recorded_before(Some(&nested), "0xabcd"));
+        assert!(refund_note_recorded_before(Some(&nested), " 0xabcd "));
+        assert!(refund_note_recorded_before(Some(&nested), "0xABCD"));
+        assert!(refund_note_recorded_before(Some(&nested), "tx-first"));
+        assert!(
+            !refund_note_recorded_before(Some(&nested), "checked"),
+            "dismissed notes must not block a fresh refund reference"
+        );
+        assert!(!refund_note_recorded_before(Some(&nested), "0x9999"));
+        assert!(!refund_note_recorded_before(None, "0xabcd"));
+    }
 }

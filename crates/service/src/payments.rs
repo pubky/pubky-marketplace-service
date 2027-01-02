@@ -19,6 +19,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use serde::Deserialize;
 
+use crate::handlers::BitcoinReviewNotice;
 use crate::payment_attempt::{AcceptedAsset, OfferedAssets, PaymentAsset};
 
 /// Environment variable holding the 32-byte hex key sealing seller secrets
@@ -248,6 +249,10 @@ pub const PAYKIT_STATUS_CONTRACT: &str = "paykit.bitcoin_status/v2";
 /// record — never supplied by any peer (design §B.8.8).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PaykitObservation {
+    /// The validated status of this Bitcoin invoice also offers USDT.
+    /// This identifies an older released Paykit bind without changing its audit record.
+    #[serde(skip)]
+    pub also_offered_usdt: bool,
     /// The Bitcoin txid, or the Arbitrum transaction hash of a USDT leg.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txid: Option<String>,
@@ -261,6 +266,13 @@ pub struct PaykitObservation {
     /// The USDT0 amount observed, in millionths (USDT legs only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_units: Option<u64>,
+    /// Whether Paykit credited the transfer to the request (USDT legs only).
+    /// A matching amount alone doesn't say so: a late transfer can have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credited: Option<bool>,
+    /// The address the transfer came from, if Paykit names it (USDT legs only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_address: Option<String>,
 }
 
 /// The validated per-poll facts: the creator's CURRENT allocation mode —
@@ -290,73 +302,10 @@ pub struct PaykitStatusFacts {
     /// `detected` one has nowhere else to put it. `None` reads as matched, as
     /// every report did before this field existed.
     pub amount_matched: Option<bool>,
-}
-
-/// What the seller's wallet says arrived, as paykit-server reports the
-/// Receipt it read for a Marketplace invoice. Unknown fields are ignored so
-/// the server can add facts without breaking this reader.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub struct SellerReceipt {
-    pub receipt_id: String,
-    pub app_id: String,
-    pub payment_request_id: String,
-    pub payment_reference: String,
-    #[serde(default)]
-    pub payment_endpoint_identifier: Option<String>,
-    #[serde(default)]
-    pub amount: Option<SellerReceiptAmount>,
-    #[serde(default)]
-    pub metadata: serde_json::Map<String, serde_json::Value>,
-    pub issued_at: String,
-    pub stored_at: String,
-}
-
-/// A Receipt's Payment Amount: a decimal string in `currency`'s smallest
-/// unit (`SAT` for Bitcoin).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub struct SellerReceiptAmount {
-    pub value: String,
-    pub currency: String,
-}
-
-/// One read of the seller Receipt route.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SellerReceiptOutcome {
-    /// The wallet's Receipt for the invoice.
-    Issued(Box<SellerReceipt>),
-    /// The server has no Receipt for the invoice yet.
-    NotIssued,
-    /// The server has no Receipt route (`404`): an older paykit-server.
-    Unsupported,
-    /// The read failed or answered something this reader does not accept.
-    Unavailable,
-}
-
-#[derive(Deserialize)]
-struct SellerReceiptBody {
-    invoice_id: uuid::Uuid,
-    receipt: Option<SellerReceipt>,
-}
-
-/// Parses one Receipt route answer for `invoice_id`.
-pub fn parse_seller_receipt(
-    status: reqwest::StatusCode,
-    body: &str,
-    invoice_id: uuid::Uuid,
-) -> SellerReceiptOutcome {
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return SellerReceiptOutcome::Unsupported;
-    }
-    if !status.is_success() {
-        return SellerReceiptOutcome::Unavailable;
-    }
-    match serde_json::from_str::<SellerReceiptBody>(body) {
-        Ok(body) if body.invoice_id == invoice_id => match body.receipt {
-            Some(receipt) => SellerReceiptOutcome::Issued(Box::new(receipt)),
-            None => SellerReceiptOutcome::NotIssued,
-        },
-        _ => SellerReceiptOutcome::Unavailable,
-    }
+    /// The buyer hasn't accepted the request, as when they pay it from another
+    /// wallet. paykit-server accepts it itself once a payment on time is in a
+    /// block. A seller who confirms payments is asked only then.
+    pub unanswered: bool,
 }
 
 /// Whether the payment request reached the buyer's wallet, normalized from
@@ -367,6 +316,9 @@ pub fn parse_seller_receipt(
 pub enum PaykitDeliveryState {
     /// Paykit is still establishing the Encrypted Link or sending.
     Pending,
+    /// The buyer has not added the seller in their wallet yet. Paykit sends
+    /// the request again until its deadline.
+    WaitingForBuyer,
     /// The request and endpoint were sent over the Encrypted Link.
     Delivered,
     /// Paykit gave up delivering (for example the wallet never answered
@@ -387,6 +339,7 @@ impl PaykitDeliveryState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::WaitingForBuyer => "waiting_for_buyer",
             Self::Delivered => "delivered",
             Self::Failed => "failed",
         }
@@ -401,12 +354,17 @@ impl PaykitDeliveryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaykitUsdtObservation {
     pub tx_hash: String,
+    /// The address the transfer came from, when the status carries it.
+    pub payment_address: Option<String>,
     /// The USDT0 amount observed, in millionths, when the status carries it.
     pub observed_units: Option<u64>,
     pub confirmations: u32,
     pub amount_matched: bool,
     pub paid_on_time: bool,
     pub finalized: bool,
+    /// Why the seller decides about a transfer Paykit did not credit, when
+    /// it names a reason other than the amount.
+    pub not_credited: Option<BitcoinReviewNotice>,
 }
 
 impl PaykitUsdtObservation {
@@ -424,11 +382,14 @@ impl PaykitUsdtObservation {
     /// The observation as the shared observation facts carry it.
     pub fn as_observation(&self) -> PaykitObservation {
         PaykitObservation {
+            also_offered_usdt: false,
             txid: Some(self.tx_hash.clone()),
             observed_sats: None,
             confirmations: Some(self.confirmations),
             asset: Some(AcceptedAsset::Usdt),
             observed_units: self.observed_units,
+            credited: Some(self.paid()),
+            payment_address: self.payment_address.clone(),
         }
     }
 }
@@ -456,6 +417,15 @@ pub enum PaykitStatusOutcome {
     ActiveUndetected {
         payment_deadline: chrono::DateTime<chrono::Utc>,
     },
+    /// The request was rejected or canceled before its deadline and no payment
+    /// was seen. It is canceled when the seller disconnected Paykit and came
+    /// back.
+    Refused {
+        payment_deadline: chrono::DateTime<chrono::Utc>,
+    },
+    /// Seen, but not money to settle, close or review the order on yet. A
+    /// Bitcoin payment of the right amount that is in no block yet never reads
+    /// as more than this.
     Detected {
         facts: PaykitStatusFacts,
     },
@@ -465,7 +435,7 @@ pub enum PaykitStatusOutcome {
         amount_matched: bool,
         facts: PaykitStatusFacts,
     },
-    /// Matching money observed before request acceptance reaches status.
+    /// Matching money in a block before request acceptance reaches status.
     /// This is not payment authority; worker polls until existing deadline.
     AcceptancePending {
         facts: PaykitStatusFacts,
@@ -495,10 +465,19 @@ struct MarketplaceUsdtStatus {
     tx_hash: String,
     #[serde(default, alias = "observed_amount", alias = "observed_usdt_units")]
     observed_units: Option<serde_json::Value>,
+    /// Missing on payments seen before paykit-server kept it. Any JSON, so
+    /// that a shape this version cannot read never holds up the payment.
+    #[serde(default)]
+    payment_address: Option<serde_json::Value>,
     confirmations: u32,
     amount_matched: bool,
     paid_on_time: bool,
     finalized: bool,
+    /// Why a transfer in a block was not credited to the request. Missing
+    /// for a credited one, for the wrong amount, and from a paykit-server
+    /// that does not send it yet.
+    #[serde(default)]
+    not_credited: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -621,9 +600,9 @@ pub enum PaykitRequestError {
     /// The request was refused, or the 200 body violated the two-phase
     /// contract shape (missing field, a legacy 204).
     Rejected,
-    /// The buyer publishes no Paykit receiver that takes payment requests
-    /// (`reader_not_payable`): they must connect a Paykit wallet such as
-    /// Bitkit. Not retryable as is.
+    /// The buyer has no Paykit wallet that takes payment requests
+    /// (`buyer_wallet_required`, `reader_not_payable` before it): they
+    /// must connect one such as Bitkit. Not retryable as is.
     ReaderNotPayable,
     /// The buyer has no Paykit App Registry yet (`503 reader_setup_pending`,
     /// sent without `Retry-After` after paykit-server's own bounded reads):
@@ -639,6 +618,7 @@ pub enum PaykitRequestError {
 
 /// The USDT leg a status carries, once its multi-asset fields agree.
 struct StatusEcho {
+    usdt_offered: bool,
     usdt: Option<PaykitUsdtObservation>,
     paid_asset: Option<AcceptedAsset>,
 }
@@ -852,8 +832,8 @@ pub enum PaykitCommandError {
     StackIdentityMismatch,
     /// Any other refusal (unknown contract state): terminal, alert.
     UnexpectedRejection(String),
-    /// 5xx, transport error, timeout, or a malformed success body:
-    /// retryable under the ordinary lease.
+    /// 5xx, 408, 425, 429, transport error, timeout, or a malformed success
+    /// body: retryable under the ordinary lease.
     Unavailable,
 }
 
@@ -868,6 +848,8 @@ impl PaykitCommandError {
             (409, "activation_total_mismatch") => PaykitCommandError::ActivationTotalMismatch,
             (409, "total_mismatch") => PaykitCommandError::ActivationTotalMismatch,
             (409, "stack_identity_mismatch") => PaykitCommandError::StackIdentityMismatch,
+            // "Not now", never "not ever".
+            (408 | 425 | 429, _) => PaykitCommandError::Unavailable,
             _ if status.is_server_error() => PaykitCommandError::Unavailable,
             _ if status.is_client_error() => PaykitCommandError::UnexpectedRejection(code),
             _ => PaykitCommandError::Unavailable,
@@ -947,6 +929,9 @@ impl SetupAsset {
 pub enum SetupStatus {
     Ready,
     SetupRequired,
+    /// paykit-server holds the seller's account and needs a new approval.
+    /// Answered only when no asset is named.
+    ReconnectRequired,
     Unavailable,
 }
 
@@ -1222,7 +1207,7 @@ impl PaykitClient {
             .await?
         {
             SetupStatus::Ready => Ok(true),
-            SetupStatus::SetupRequired => Ok(false),
+            SetupStatus::SetupRequired | SetupStatus::ReconnectRequired => Ok(false),
             SetupStatus::Unavailable => Err(PaykitRequestError::Unavailable),
         }
     }
@@ -1248,7 +1233,7 @@ impl PaykitClient {
                 .await?
             {
                 SetupStatus::Ready => Ok(true),
-                SetupStatus::SetupRequired => Ok(false),
+                SetupStatus::SetupRequired | SetupStatus::ReconnectRequired => Ok(false),
                 SetupStatus::Unavailable => Err(PaykitRequestError::Unavailable),
             },
         }
@@ -1259,10 +1244,11 @@ impl PaykitClient {
     /// With an asset it answers whether the seller's approved receiving
     /// details can accept it (`asset: "BTC"` for Bitcoin, `accepted_asset:
     /// "USDT"` for USDT, see [`SetupAsset::field`]); without one it answers
-    /// whether the creator's Paykit authority itself is usable. The body is
+    /// whether the creator's Paykit authority itself is usable, and only then
+    /// can the answer be `reconnect_required`. The body is
     /// closed (`{"accepted_asset"? | "asset"?, "creator"}`) and so is the
-    /// answer
-    /// (`{"status": "ready" | "setup_required" | "unavailable"}`): a non-2xx
+    /// answer (`{"status": "ready" | "setup_required" | "reconnect_required"
+    /// | "unavailable"}`): a non-2xx
     /// answer, a transport failure, no answer within the setup status timeout
     /// ([`DEFAULT_SETUP_STATUS_TIMEOUT`] unless
     /// [`ENV_PAYKIT_SETUP_STATUS_TIMEOUT_SECONDS`] overrides it) and anything
@@ -1324,6 +1310,7 @@ impl PaykitClient {
         match status {
             Some("ready") => Ok(SetupStatus::Ready),
             Some("setup_required") => Ok(SetupStatus::SetupRequired),
+            Some("reconnect_required") => Ok(SetupStatus::ReconnectRequired),
             Some("unavailable") => {
                 SetupStatusFailure::PaykitUnavailable.log(seller_pubky, asset, started.elapsed());
                 Ok(SetupStatus::Unavailable)
@@ -1568,7 +1555,9 @@ impl PaykitClient {
             (_, "creator_session_invalid" | "seller_setup_pending") => {
                 Err(PaykitRequestError::SellerAccountUnavailable)
             }
-            (_, "reader_not_payable") => Err(PaykitRequestError::ReaderNotPayable),
+            (_, "buyer_wallet_required" | "reader_not_payable") => {
+                Err(PaykitRequestError::ReaderNotPayable)
+            }
             (_, "reader_setup_pending") => Err(PaykitRequestError::ReaderSetupPending),
             (_, "operation_conflict") => {
                 tracing::error!(
@@ -1696,7 +1685,9 @@ impl PaykitClient {
             (_, "creator_session_invalid" | "seller_setup_pending") => {
                 Err(PaykitRequestError::SellerAccountUnavailable)
             }
-            (_, "reader_not_payable") => Err(PaykitRequestError::ReaderNotPayable),
+            (_, "buyer_wallet_required" | "reader_not_payable") => {
+                Err(PaykitRequestError::ReaderNotPayable)
+            }
             (_, "reader_setup_pending") => Err(PaykitRequestError::ReaderSetupPending),
             (_, "operation_conflict") => {
                 tracing::error!(
@@ -1953,6 +1944,44 @@ impl PaykitClient {
         Err(PaykitCommandError::from_status(status, code))
     }
 
+    /// Withdraws a request that is already out and unpaid, idempotently. The
+    /// server keeps watching its address, so money that crosses the cancel is
+    /// still reported. Once it has seen a payment it refuses with
+    /// `payment_detected`, and a request that is only prepared with
+    /// `invoice_not_activated`: that one is voided.
+    pub async fn cancel_payment_request(
+        &self,
+        creator: &str,
+        invoice_id: uuid::Uuid,
+    ) -> Result<(), PaykitCommandError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Canceled {
+            invoice_id: uuid::Uuid,
+            #[serde(rename = "canceled_at")]
+            _canceled_at: chrono::DateTime<chrono::Utc>,
+        }
+        let response = self
+            .post_signed_to(
+                PaykitApi::Upstream,
+                &self.base_url,
+                "/marketplace/payment-requests/cancel",
+                serde_json::json!({
+                    "creator": pubky_app_key(creator),
+                    "invoice_id": invoice_id,
+                }),
+            )
+            .await?;
+        if response.status().is_success() {
+            return match response.json::<Canceled>().await {
+                Ok(body) if body.invoice_id == invoice_id => Ok(()),
+                _ => Err(PaykitCommandError::Unavailable),
+            };
+        }
+        let (status, code) = Self::error_code(response).await;
+        Err(PaykitCommandError::from_status(status, code))
+    }
+
     /// §B.9 resolve: records the marketplace-authoritative money outcome on
     /// the issuing stack, idempotent on `(invoice_id, resolution)`. The
     /// canonical body is exactly `{invoice_id, resolution, resolved_at,
@@ -2079,53 +2108,22 @@ impl PaykitClient {
         Ok(body["stack_id"].as_str().map(str::to_owned))
     }
 
-    /// Reads the Receipt the seller's wallet issued for one Marketplace
-    /// invoice (paykit-server `POST /marketplace/payment-requests/receipt`).
-    /// A server without the route, an unknown invoice and any failure all
-    /// read as no Receipt: the order keeps waiting for its seller.
-    pub async fn marketplace_seller_receipt(
-        &self,
-        seller_pubky: &str,
-        invoice_id: uuid::Uuid,
-    ) -> SellerReceiptOutcome {
-        let response = self
-            .post_signed_to(
-                PaykitApi::Upstream,
-                &self.base_url,
-                "/marketplace/payment-requests/receipt",
-                serde_json::json!({
-                    "creator": pubky_app_key(seller_pubky),
-                    "invoice_id": invoice_id,
-                }),
-            )
-            .await;
-        let Ok(response) = response else {
-            tracing::warn!(%invoice_id, "the seller receipt read failed to reach paykit-server");
-            return SellerReceiptOutcome::Unavailable;
-        };
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let outcome = parse_seller_receipt(status, &body, invoice_id);
-        if outcome == SellerReceiptOutcome::Unavailable {
-            tracing::warn!(
-                %invoice_id,
-                status = status.as_u16(),
-                "paykit-server answered the seller receipt read with something unusable"
-            );
-        }
-        outcome
-    }
-
     /// Reads one Marketplace invoice through the dedicated signed status
     /// endpoint. Producer fixture: paykit-server
     /// `34620d4dd612818152f3039e2ea34b214a2725ce`, tree
     /// `1d731a345f89ab4d6fb26a6ff15dd5b9a564ff2c` (typed lifecycle error
     /// envelopes on top of the published status contract).
+    ///
+    /// What became of a request says nothing about a Bitcoin payment on it: one
+    /// on a declined or canceled request counts as on an accepted one, and only
+    /// its time can make it late. A cancelled order (`order_cancelled`) had its
+    /// request canceled with it, which is no refusal.
     pub async fn marketplace_payment_status(
         &self,
         seller_pubky: &str,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> (PaykitStatusOutcome, Option<PaykitDeliveryState>) {
         let response = self
             .post_signed_to(
@@ -2142,7 +2140,18 @@ impl PaykitClient {
             return (PaykitStatusOutcome::Unavailable, None);
         };
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return (PaykitStatusOutcome::NotFound, None);
+            // Only paykit-server's own answer says that it doesn't know the
+            // request. Any other 404 comes from a wrong address.
+            let envelope = response.json::<MarketplaceStatusErrorEnvelope>().await;
+            if envelope.is_ok_and(|envelope| envelope.error.code == "not_found") {
+                return (PaykitStatusOutcome::NotFound, None);
+            }
+            tracing::error!(
+                %invoice_id,
+                "ALERT the paykit status route answered 404 without paykit-server's own error; \
+                 check the paykit-server address"
+            );
+            return (PaykitStatusOutcome::Unavailable, None);
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -2201,6 +2210,7 @@ impl PaykitClient {
         let delivery = match body.proposal_delivery_state.as_str() {
             "unpublished" => None,
             "pending" => Some(PaykitDeliveryState::Pending),
+            "waiting_for_buyer" => Some(PaykitDeliveryState::WaitingForBuyer),
             "delivered" => Some(PaykitDeliveryState::Delivered),
             "failed" => Some(PaykitDeliveryState::Failed),
             _ => return (PaykitStatusOutcome::Unavailable, None),
@@ -2240,15 +2250,29 @@ impl PaykitClient {
         let payment_deadline = body
             .payment_deadline
             .expect("active status requires a payment deadline");
+        let request_state = match body.request_state.as_deref() {
+            Some("rejected" | "canceled") if body.bitcoin.is_some() => Some("accepted"),
+            Some("canceled") if order_cancelled => Some("accepted"),
+            other => other,
+        };
         let safe_request = matches!(
-            body.request_state.as_deref(),
+            request_state,
             Some("accepted" | "proof_submitted" | "active_recurring")
         );
         let usdt = multi_asset.usdt;
+        // A transfer that paid for something else is no payment of this order.
+        let used_elsewhere = body
+            .usdt_arbitrum
+            .is_some_and(|usdt| usdt.not_credited.as_deref() == Some("used_elsewhere"));
         let bitcoin_outcome = match body.bitcoin {
             None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected { payment_deadline },
             None => {
                 return match body.payment_state.as_deref() {
+                    Some("undetected")
+                        if matches!(request_state, Some("rejected" | "canceled")) =>
+                    {
+                        (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
+                    }
                     Some("undetected" | "expired") => (
                         PaykitStatusOutcome::ActiveUndetected { payment_deadline },
                         delivery,
@@ -2256,7 +2280,18 @@ impl PaykitClient {
                     _ => (PaykitStatusOutcome::Unavailable, delivery),
                 };
             }
+            // An active request has a payment state, so this says nothing.
+            Some(_) if body.payment_state.is_none() => {
+                return (PaykitStatusOutcome::Unavailable, delivery);
+            }
             Some(bitcoin) => {
+                // The buyer hasn't answered the request, or no longer can.
+                // That doesn't make a payment on time late.
+                let unanswered = match request_state {
+                    None | Some("proposed") => true,
+                    Some("proposal_expired") => bitcoin.paid_on_time,
+                    _ => false,
+                };
                 // With a USDT leg in the status the payment state can speak
                 // for either rail, so a Bitcoin leg confirms only on its own
                 // confirmations.
@@ -2268,21 +2303,23 @@ impl PaykitClient {
                 };
                 let facts = PaykitStatusFacts {
                     allocation_mode: "exclusive".to_string(),
-                    late_settlement: !bitcoin.paid_on_time
-                        || !safe_request
-                        || payment_state == Some("expired"),
+                    late_settlement: !bitcoin.paid_on_time || payment_state == Some("expired"),
                     payment_deadline: body.payment_deadline,
                     observation: PaykitObservation {
+                        also_offered_usdt: multi_asset.usdt_offered,
                         txid: Some(bitcoin.txid),
                         observed_sats: Some(bitcoin.observed_sats),
                         confirmations: Some(bitcoin.confirmations),
                         ..PaykitObservation::default()
                     },
                     amount_matched: Some(bitcoin.amount_matched),
+                    unanswered,
                 };
-                if bitcoin.amount_matched
-                    && matches!(body.request_state.as_deref(), None | Some("proposed"))
-                {
+                if bitcoin.amount_matched && bitcoin.confirmations == 0 {
+                    // It counts from its first block, however late it is and
+                    // whatever became of its request.
+                    PaykitStatusOutcome::Detected { facts }
+                } else if bitcoin.amount_matched && unanswered {
                     PaykitStatusOutcome::AcceptancePending { facts }
                 } else if bitcoin.amount_matched
                     && (!safe_request || payment_state == Some("expired"))
@@ -2298,6 +2335,14 @@ impl PaykitClient {
                             facts,
                         },
                         Some("detected") => PaykitStatusOutcome::Detected { facts },
+                        // A short payment in a block is money, however late it
+                        // is. One of the right amount was taken above.
+                        Some("expired") if bitcoin.confirmations > 0 => {
+                            PaykitStatusOutcome::Confirmed {
+                                amount_matched: false,
+                                facts,
+                            }
+                        }
                         Some("undetected" | "expired") => {
                             PaykitStatusOutcome::ActiveUndetected { payment_deadline }
                         }
@@ -2306,7 +2351,7 @@ impl PaykitClient {
                 }
             }
         };
-        let outcome = match usdt {
+        let outcome = match usdt.filter(|_| !used_elsewhere) {
             Some(usdt) => PaykitStatusOutcome::UsdtObserved {
                 usdt,
                 bitcoin: Box::new(bitcoin_outcome),
@@ -2325,18 +2370,19 @@ impl PaykitClient {
     /// needs USDT in the offer, and `paid_asset` must name a rail whose own
     /// object is a verified, matched, on-time payment.
     fn multi_asset_echo(&self, body: &MarketplaceStatusBody) -> Result<StatusEcho, ()> {
-        match (&body.accepted_assets, &body.payment_amounts) {
-            (None, None) => {}
+        let usdt_offered = match (&body.accepted_assets, &body.payment_amounts) {
+            (None, None) => false,
             (Some(accepted), Some(amounts)) => {
                 let offered = offered_assets_from_wire(accepted, amounts).ok_or(())?;
-                if body.usdt_arbitrum.is_some() && offered.usdt_units.is_none() {
-                    return Err(());
-                }
                 if body.bitcoin.is_some() && offered.btc_sats.is_none() {
                     return Err(());
                 }
+                offered.usdt_units.is_some()
             }
             _ => return Err(()),
+        };
+        if body.usdt_arbitrum.is_some() && !usdt_offered {
+            return Err(());
         }
         let usdt = body
             .usdt_arbitrum
@@ -2345,17 +2391,33 @@ impl PaykitClient {
                 if usdt.tx_hash.is_empty() {
                     return Err(());
                 }
-                let observed_units = match &usdt.observed_units {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(value) => Some(wire_units(value).ok_or(())?),
-                };
+                // paykit-server always names the amount, and one transaction
+                // can carry two transfers that only it tells apart.
+                let observed_units = usdt.observed_units.as_ref().and_then(wire_units);
+                let observed_units = Some(observed_units.ok_or(())?);
                 Ok(PaykitUsdtObservation {
-                    tx_hash: usdt.tx_hash.clone(),
+                    tx_hash: usdt.tx_hash.to_ascii_lowercase(),
+                    // The address only helps a refund, so one that can't be
+                    // read never holds up the payment.
+                    payment_address: usdt
+                        .payment_address
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|address| crate::refund_destination::is_valid_address(address))
+                        .map(str::to_ascii_lowercase),
                     observed_units,
                     confirmations: usdt.confirmations,
                     amount_matched: usdt.amount_matched,
                     paid_on_time: usdt.paid_on_time,
                     finalized: usdt.finalized,
+                    // A reason this version does not know is reviewed like
+                    // the wrong amount.
+                    not_credited: match usdt.not_credited.as_deref() {
+                        Some("late" | "request_ended" | "seller_disconnected") => {
+                            Some(BitcoinReviewNotice::LateSettlement)
+                        }
+                        _ => None,
+                    },
                 })
             })
             .transpose()?;
@@ -2379,7 +2441,11 @@ impl PaykitClient {
             .paid_asset
             .as_deref()
             .and_then(AcceptedAsset::from_wire);
-        Ok(StatusEcho { usdt, paid_asset })
+        Ok(StatusEcho {
+            usdt_offered,
+            usdt,
+            paid_asset,
+        })
     }
 
     /// Polls the payment status for one order reference against the strict
@@ -2515,6 +2581,7 @@ impl PaykitClient {
                 ..PaykitObservation::default()
             },
             amount_matched: Some(body.amount_matched),
+            unanswered: false,
         };
         let outcome = match body.status.as_deref() {
             Some("undetected") => PaykitStatusOutcome::Undetected,
@@ -2664,19 +2731,9 @@ pub trait PaykitStatusSource: Send + Sync + 'static {
         Box::pin(async move { (self.status(seller_pubky, reference).await, None) })
     }
 
-    /// The Receipt the seller's wallet issued for an upstream Marketplace
-    /// invoice. Sources without the route report it unsupported.
-    fn seller_receipt<'a>(
-        &'a self,
-        seller_pubky: &'a str,
-        invoice_id: uuid::Uuid,
-    ) -> Pin<Box<dyn Future<Output = SellerReceiptOutcome> + Send + 'a>> {
-        let _ = (seller_pubky, invoice_id);
-        Box::pin(async { SellerReceiptOutcome::Unsupported })
-    }
-
-    /// Polls using identity persisted with one invoice. Implementations that
-    /// only support the fork keep using the reference route.
+    /// Polls using identity persisted with one invoice, and whether its order
+    /// is cancelled. Implementations that only support the fork keep using the
+    /// reference route.
     fn status_for<'a>(
         &'a self,
         seller_pubky: &'a str,
@@ -2684,22 +2741,15 @@ pub trait PaykitStatusSource: Send + Sync + 'static {
         api: PaykitApi,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = (PaykitStatusOutcome, Option<PaykitDeliveryState>)> + Send + 'a>>
     {
-        let _ = (api, invoice_id, expected_deadline);
+        let _ = (api, invoice_id, expected_deadline, order_cancelled);
         self.status_with_delivery(seller_pubky, reference)
     }
 }
 
 impl PaykitStatusSource for PaykitClient {
-    fn seller_receipt<'a>(
-        &'a self,
-        seller_pubky: &'a str,
-        invoice_id: uuid::Uuid,
-    ) -> Pin<Box<dyn Future<Output = SellerReceiptOutcome> + Send + 'a>> {
-        Box::pin(self.marketplace_seller_receipt(seller_pubky, invoice_id))
-    }
-
     fn status<'a>(
         &'a self,
         seller_pubky: &'a str,
@@ -2724,6 +2774,7 @@ impl PaykitStatusSource for PaykitClient {
         api: PaykitApi,
         invoice_id: uuid::Uuid,
         expected_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        order_cancelled: bool,
     ) -> Pin<Box<dyn Future<Output = (PaykitStatusOutcome, Option<PaykitDeliveryState>)> + Send + 'a>>
     {
         match api {
@@ -2732,6 +2783,7 @@ impl PaykitStatusSource for PaykitClient {
                 seller_pubky,
                 invoice_id,
                 expected_deadline,
+                order_cancelled,
             )),
         }
     }
@@ -2810,11 +2862,13 @@ mod tests {
     fn a_usdt_observation_is_paid_only_when_included_matched_and_on_time() {
         let observation = |confirmations, amount_matched, paid_on_time| PaykitUsdtObservation {
             tx_hash: "0xab".to_string(),
+            payment_address: None,
             observed_units: Some(5),
             confirmations,
             amount_matched,
             paid_on_time,
             finalized: false,
+            not_credited: None,
         };
         assert!(observation(1, true, true).paid());
         assert!(!observation(0, true, true).paid());

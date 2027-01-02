@@ -507,7 +507,19 @@ pub async fn record_external_refund(
             return Ok(Err(refusal));
         }
     }
+    // The seller decides a Paykit payment in review on its own form, which also
+    // records the refund. A record here would leave that review open for good.
+    let in_review = order.state == "cancelled"
+        && order.has_resolution_pins()
+        && sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM payments WHERE id = $1 \
+             AND adapter = 'paykit' AND state = 'manual_review')",
+        )
+        .bind(order.payment_id)
+        .fetch_one(&mut **tx)
+        .await?;
     if !refundable_state
+        || in_review
         || payload.amount_minor > terms.cap_minor
         || recorded_minor.is_none_or(|recorded| payload.amount_minor < recorded)
     {
@@ -521,6 +533,13 @@ pub async fn record_external_refund(
     // by its Arbitrum transaction hash. The address is copied into the
     // record, so a later change cannot rewrite what was recorded.
     let usdt_destination = if is_usdt_order(&order) {
+        if refund_destination::stored_transfer_counts_elsewhere(tx, &order).await? {
+            return Ok(Err(CommandFailure::refused(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "The buyer's transfer already counts for another order.",
+            )));
+        }
         let Some(destination) = refund_destination::fetch(tx, order.id).await? else {
             return Ok(Err(CommandFailure::refused_with_reason(
                 crate::refusal_audit::RefusalKind::InvalidState,
@@ -541,6 +560,15 @@ pub async fn record_external_refund(
     } else {
         None
     };
+    if crate::paykit_attempts::operator_recorded_refund(tx, &order, &payload.transaction_id).await?
+    {
+        return Ok(Err(CommandFailure::refused_with_reason(
+            crate::refusal_audit::RefusalKind::InvalidCommand,
+            ErrorCode::InvalidCommand,
+            "This reference already records a refund of another payment on this request.",
+            REASON_REFUND_TRANSACTION_ALREADY_RECORDED,
+        )));
+    }
     // One Arbitrum transaction is evidence for one order's refund: a hash
     // already recorded on another order would read as checked there too.
     if usdt_destination.is_some() {

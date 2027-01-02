@@ -227,7 +227,7 @@ Configuration is environment-based. Window keys and their defaults also live in
 | `PAYMENT_CONFIRMATION` | `seller` | who marks an order paid: `seller` (the seller's attestation is the only way Bitcoin, USDT and PayPal money pays an order; Paykit's report and PayPal's notification only inform the seller) or `automatic` (the earlier behaviour, the seller's own Bitcoin option included). Frozen on each order at its payment start. See [Seller-confirmed payment](#seller-confirmed-payment) |
 | `USDT_PAYMENTS_ENABLED` | `false` | the USDT feature flag (`true`/`1` or `false`/`0`). On, `/health` reports `usdt_payments.available`, the seller consent and readiness keys exist, and a `paykit` order may be paid in USDT; off, none of that exists and every Bitcoin and PayPal response is unchanged. See [USDT payments](#usdt-payments-flagged-default-off) |
 | `PAYKIT_MARKETPLACE_ASSETS` | `BTC` | the assets the deployed paykit-server's Marketplace prepare can carry: comma-separated `BTC` (required) and `USDT`. `USDT` is accepted only with `PAYKIT_SERVER_API=upstream`, and USDT is offered only when `PAYKIT_MARKETPLACE_CONTRACT` is `multi_asset` too. See [The single Paykit bind](#the-single-paykit-bind) |
-| `PAYKIT_MARKETPLACE_CONTRACT` | `legacy` | which request body the service sends to paykit-server's Marketplace prepare and activate: `legacy` (rc16 `amount_sats`, Bitcoin only) or `multi_asset` (a denomination and amount, optionally narrowed). `multi_asset` needs `PAYKIT_SERVER_API=upstream` and is independent of USDT: set it as soon as the deployed paykit-server speaks the multi-asset contract (which refuses the legacy body), with USDT still off |
+| `PAYKIT_MARKETPLACE_CONTRACT` | `legacy` | which request body the service sends to paykit-server's Marketplace prepare and activate: `legacy` (rc16 `amount_sats`, Bitcoin only) or `multi_asset` (a denomination and amount, optionally narrowed). `multi_asset` needs `PAYKIT_SERVER_API=upstream` and is independent of USDT: set it as soon as the deployed paykit-server speaks the multi-asset contract (which refuses the legacy body), with USDT still off. A paykit-server on Paykit v0.2 needs `multi_asset`: it refuses every `legacy` request |
 | `PAYKIT_POLL_SECONDS` | `15` | minimum interval between paykit status polls per pending bitcoin order |
 | `PAYKIT_RAIL_STALE_SECONDS` | `60` | stale-out window for cached Paykit rail and seller claim availability; must be at least `PAYKIT_POLL_SECONDS` |
 | `DELIVERY_ASSUME_DAYS` | `14` | default for the days after shipment when the worker marks a `shipped` order `delivered` on server time (no carrier tracking feed), flagging the projection `delivery_assumed` (≥ 1). The same period counts from payment for a paid manual digital order the seller never marks delivered. Applies only to an order whose seller left `deliveryAssumeDays` unset on their shop record; see [Seller-set periods](#seller-set-periods) |
@@ -476,7 +476,7 @@ of these for another seller, in any state
 - a store connection (`connector_connections`), pending ones included;
 - a payment configuration (`seller_payment_configs`) or accepted payment
   option (`seller_accepted_payment_options`);
-- a durable Paykit seller readiness marker (`paykit_known_sellers`);
+- a Paykit seller readiness marker (`paykit_known_sellers`, no longer written);
 - an automation webhook endpoint (`webhook_endpoints`);
 - seller settings, the band consent of a `seller_settings:` aggregate
   (`attestation_band_consents`);
@@ -815,7 +815,8 @@ reports it as `payment_confirmation`. An order whose payment started before
 
 **`seller` (the default).** The service still presents the payment request
 and watches for the money, but what it sees is a hint for the seller. Only the
-seller's attestation pays the order:
+seller's attestation pays the order. A Paykit Receipt doesn't, since
+paykit-server issues it itself once the order is paid:
 
 - **Bitcoin (Paykit, upstream):** every order takes the seller-confirmation
   flow below, whatever the shop record says.
@@ -838,19 +839,6 @@ seller's attestation pays the order:
   expiry cancels the order; a later seller confirmation takes the late-money
   path. A confirmation is refused with `payment_taken_back` while PayPal
   reports the money refunded or reversed.
-- **The seller's wallet Receipt (Paykit, upstream):** while an order waits in
-  `awaiting_seller_confirmation`, each status poll also reads the Receipt the
-  seller's wallet issued for the request (paykit-server's signed
-  `POST /marketplace/payment-requests/receipt`). A Receipt pays the order
-  exactly as the seller's confirmation does, recorded with
-  `confirmation_basis = 'seller_wallet_receipt'` and the Receipt itself
-  (`paykit_seller_confirmations.wallet_receipt`, migration 0098). It pays only
-  what the service's own observation already matched: a Receipt whose amount
-  differs on the observed rail (`btc`/`SAT` in satoshis, `usdt` in
-  millionths), or an observation marked short or gone, leaves the order to the
-  seller. Instant digital lines held for the seller (`DIGITAL_RELEASE=seller`)
-  stay held. No Receipt, a paykit-server without the route (`404`) or a failed
-  read changes nothing: the seller confirms as above.
 - The buyer cannot cancel once money is seen (a Paykit sighting or a PayPal
   notification), and `next_actor` is the seller.
 - Short money and money on both rails keep their review routes. Late Paykit
@@ -996,9 +984,8 @@ and a deployment without Paykit; it is never a reason to start an
 authorization flow. When the ask fails but paykit-server answered `ready` for
 this seller within the last 60 seconds, the answer is `ready`, so one slow or
 failed call does not tell a ready seller to set up Bitkit. Only `ready` is
-remembered: `setup_required` is always passed through and forgets it, and
-`unavailable` is never remembered. Every failed readiness ask is logged at
-warn as `paykit setup status unavailable` (upstream) or
+remembered, and a `setup_required` answer forgets it. Every failed readiness
+ask is logged at warn as `paykit setup status unavailable` (upstream) or
 `paykit account lookup unavailable` (fork), with a `reason` (`timeout`,
 `transport`, `signing`, `non_2xx`, `body_not_json`, `out_of_contract`,
 `paykit_unavailable`; the fork's `bad_body`), the seller's 8-character prefix
@@ -1006,16 +993,15 @@ and the elapsed time. A seller who never saved anything reads the empty
 configuration (epoch `updated_at`) instead of `null`.
 
 On the upstream Paykit API (`PAYKIT_SERVER_API=upstream`) the same view also
-carries `bitcoin_setup_action`: `setup`, `reconnect` or `null`, the Bitkit flow
-for a seller whose `bitcoin_setup` is `setup_required` (`null` otherwise). The
-key is absent on the fork, which has no reconnect flow. paykit-server's
-`setup_required` means the authority is absent or invalid, so it cannot tell a
-seller it has never seen from one it holds whose reconnect stopped after the
-credentials were stored, and its initial `/setup` refuses a held seller (it
-never deletes a Creator). The service therefore records the first time it read
-a seller as `ready` (`paykit_known_sellers`, migration 0078): a recorded seller
-is told `reconnect`, any other `setup`. `usdt_setup_action` follows the same
-rule when both USDT answers are `setup_required`.
+carries `bitcoin_setup_action`: `setup`, `reconnect` or `null`, what a seller
+whose `bitcoin_setup` is `setup_required` does in Bitkit (`null` otherwise).
+The key is absent on the fork. For such a seller the service asks
+`/setup/status` once more without an asset: `setup_required` is a seller
+paykit-server does not hold (`setup`), `reconnect_required` one whose account
+it holds and who has to approve it again, and `ready` one whose account lacks
+the asset (both `reconnect`). Without an answer nobody can say which flow the
+seller needs, so `bitcoin_setup` is `unavailable` and the action `null`.
+`usdt_setup` and `usdt_setup_action` follow the same question.
 
 Stripe is not a payment method: the service has no Stripe client, binding
 `stripe` answers `invalid_method`, and `PUT /v0/sellers/me/payment-config`
@@ -1086,9 +1072,10 @@ under `upstream` is not observed and its payment is not seen.
 3. **Drain.** Run the gate query below on the production database until it
    returns `0 | 0`. It counts the fork requests that are preparing, active
    (`pending`), `detected` or `awaiting_seller_confirmation`, those whose
-   payment expired but are still inside the 24 h late window or have a
-   detection, and the released attempts still `watching`. Each clears by
-   itself: a payment confirms, or its window and the 24 h late window pass
+   payment expired but are still inside the 24 h late window or, with a
+   detection, inside the 14 days after which Bitcoin nodes drop a payment no
+   block took, and the released attempts still `watching`. Each clears by
+   itself: a payment confirms, or its window and the late window pass
    (a released attempt closes at the first check 24 h after its expiry; a
    detection keeps it watched for up to 7 days, then it moves to
    `needs_review` with an `ALERT` and no longer blocks the gate).
@@ -1102,8 +1089,10 @@ under `upstream` is not observed and its payment is not seen.
              ('preparing', 'pending', 'detected', 'awaiting_seller_confirmation')
          AND (p.state = 'awaiting_entitlement'
               OR (p.state = 'expired'
-                  AND (o.paykit_request_state = 'detected'
-                       OR o.paykit_expires_at + interval '24 hours' > now())))
+                  AND o.paykit_expires_at
+                      + CASE o.paykit_request_state WHEN 'detected'
+                          THEN interval '14 days' ELSE interval '24 hours' END
+                      > now()))
      ) AS orders_in_flight,
      (SELECT count(*) FROM paykit_superseded_attempts
        WHERE state = 'watching') AS released_attempts_watching;
@@ -1197,13 +1186,9 @@ stays refused.
   carrying `usdt_enabled` is refused as the unknown field it is, and
   paykit-server is only ever asked about Bitcoin (`bitcoin_setup`).
   - Readiness comes only from paykit-server's signed `POST /setup/status`
-    (`PAYKIT_SERVER_API=upstream`): `{accepted_asset: "USDT"}` for the seller, and the
-    authority-only `{}` body to tell a seller that only lacks USDT
-    (`reconnect`) from one whose authority is missing or invalid. That one is
-    `setup` unless the service has read the seller as `ready` before, which
-    means paykit-server holds them, so `reconnect`
-    (`paykit_known_sellers`). The authority is looked up only when USDT is not
-    ready. `unavailable`, a non-2xx answer
+    (`PAYKIT_SERVER_API=upstream`): `{accepted_asset: "USDT"}` for the seller.
+    The action comes from the question without an asset, as for
+    `bitcoin_setup_action`. `unavailable`, a non-2xx answer
     or an answer outside the closed `{"status": ...}` contract is
     `usdt_setup: "unavailable"` with no action: the service never turns it
     into an authorization flow. On the fork, or without Paykit, `usdt_setup`
@@ -1293,8 +1278,12 @@ working unchanged (Bitcoin only, its projection unchanged).
   `payment_quote_basis` name the observed rail (`BTC` / `bitcoin`, exponent 8,
   basis `native` or `fixed_rate`; `USDT` / `arbitrum-one`, exponent 6, basis
   `parity` or `fixed_rate`); they are absent until then. A USDT payment also
-  carries `payment_finality`. Legacy `bitcoin` and `usdt` orders keep their
-  projection.
+  carries `payment_finality`, and `payment_address`, the Arbitrum address it
+  came from, when Paykit names one. The buyer can choose that address for a
+  refund, but it is never used by itself: it can belong to an exchange. While
+  the payment is in review, or its review was closed as `abandoned`, the
+  address follows Paykit until a refund is recorded: it can come later and go
+  again. Legacy `bitcoin` and `usdt` orders keep their projection.
 - **Public seller config** (flag on only). `paykit_available` (the seller can
   receive Bitcoin or USDT through Paykit) and
   `accepted_assets` beside the existing `bitcoin_available` and
@@ -1307,6 +1296,53 @@ working unchanged (Bitcoin only, its projection unchanged).
   the receipt of a USDT order records the USDT0 amount. A matched USDT
   transfer whose reported amount is not the one offered for the request goes
   to review as well.
+- **USDT that is not credited.** Paykit-server can name why a transfer in a
+  block does not count for its request although the amount is right
+  (`usdt_arbitrum.not_credited`, with `amount_matched` false). The payment goes
+  to `manual_review` and the seller decides; it never completes the order.
+  `late`, `request_ended` and `seller_disconnected` are reviewed as
+  `late_settlement`, and an unknown value as `amount_mismatch`. A transfer that
+  already paid for something else (`used_elsewhere`) is no payment: the status
+  is read as one without USDT.
+- **One transfer for several orders.** A buyer can report the same transfer for
+  more than one order, and Paykit can credit one that was too late for an
+  earlier order to a later one. It counts once here: as soon as it is credited
+  to an order, or a seller has accepted or refunded it on one, it is no payment
+  of any other. The same goes for a transfer that an operator has because its
+  order couldn't take it, also after the refund
+  ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)): it
+  pays no other request of that order either. It also goes for USDT that a
+  review names beside Bitcoin (`other_rail_reference`), because the seller gives
+  it back however they close the review. The other order goes on waiting
+  and expires as usual, Bitcoin beside the transfer counts as if it had come
+  alone, and nobody is asked. Any other order closed as `abandoned` without a
+  refund doesn't count. The order keeps what Paykit said of the transfer
+  (`paykit_observation`: its hash, its amount and `credited`), and the check
+  runs in the transaction that settles, resolves or refunds an order, one at a
+  time for each transfer. If the transfer comes to count for another order
+  while one waits for its seller's decision, or after
+  its review was closed as `abandoned` without a refund, the next poll ends
+  that review (`payment.review_ended`): the payment is `awaiting_entitlement`
+  again, or `expired` if the order has ended, and the order shows no transfer.
+  Until then the transfer is neither accepted nor refunded there (409,
+  `not_in_manual_review`), and a seller can't confirm an order that waits with
+  it (`confirmation_observation_mismatch`). Any other payment that is there
+  when the review ends, Bitcoin or another transfer, counts in the same
+  transaction. While Bitcoin waits for a block the item stays reserved for
+  another day. A transfer in no block keeps it only as long as its request
+  does. From 13 days after the payment deadline, a review doesn't end this way
+  while a payment still waits for a block. Once the seller has closed the
+  review, or an operator has a payment of the request, such a payment goes to
+  an operator instead
+  ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)), and
+  the review ends a day after the payment deadline at the earliest, because the
+  order isn't polled after it. A transfer that Paykit only stops
+  showing during a review ends nothing: it is marked `disappeared` and the
+  seller decides. One transaction can carry several transfers: orders that show
+  the same hash count as having one each if the amounts differ, if Paykit has
+  credited both, or if neither is credited and Paykit names an address on both.
+  In any other case only one of them counts. Beside Bitcoin a review keeps no
+  address, so there equal ones that Paykit hasn't both credited count as one.
 - **Finality (USDT).** `payment_finality` is `pending` from inclusion,
   `final` once paykit-server reports the transfer finalized, `reverted` when
   an included transfer disappears before it is final (it returns to `pending`
@@ -1315,26 +1351,44 @@ working unchanged (Bitcoin only, its projection unchanged).
   `fulfillment.mark_ready` and `fulfillment.confirm_pickup` are refused with
   `INVALID_STATE` and `error.reason: "payment_not_final"`. The poller keeps
   polling a paid `paykit` order for finality, and for money on the rail that
-  did not pay it until the request's observation tail ends.
+  did not pay it until the request's observation tail ends: 24 hours after the
+  deadline, or 14 days if Paykit saw Bitcoin beside the USDT while it waited for
+  a block or the order for its seller.
+- **Unknown requests.** Paykit-server may lose a request, for example when its
+  database comes back from a backup, and then answers `404 not_found`. The
+  poller keeps asking until the payment deadline. After it the buyer may have
+  paid, so the payment goes to `manual_review` (`upstream_inconsistent`) and
+  the seller decides. A paid order, or one that already waits for its seller,
+  stays as it is. With more than ten unknown requests of unpaid orders in one
+  pass, or a 404 without paykit-server's own error, the address is probably
+  wrong: the service logs an alert and moves none of them. It also logs one
+  when paykit-server knows none of the requests in a pass, however few.
 - **Both rails paid.** Money confirmed on both rails before the order settled
   routes the payment to the existing manual-review path (`amount_mismatch`,
   the seller notified, the hold kept): the rail paykit-server names as paid
   first is the order's paid rail, the other rail is named beside it in the
   seller's `paykit_observation` (`other_rail_asset`, `other_rail_amount`,
   `other_rail_reference`), and nothing is refunded or settled automatically.
-  Money on the other rail after the order settled is held for an operator as
+  Money on the other rail after the order settled, or while a USDT payment
+  waits for its seller or its refund, is held for an operator as
   `needs_review` (`payment_settled`) like money on a released attempt, once
   per order. USDT on a released attempt is held for an operator
-  (`other_rail`) and never restored automatically.
+  (`other_rail`) and never restored automatically. If Paykit saw USDT while the
+  order waited for its seller on Bitcoin, the poller looks for it until 14 days
+  after the deadline, so an operator gets it also when the seller confirms late,
+  or never and the review is closed as `abandoned`.
 - **Refund refusals** (`bitcoin/resolve` with `refunded`, 409, closed
   `error.reason`): `refund_rail_unknown` (both rails were paid and
   paykit-server named no first one, so no rail was recorded and a refund has
   none to follow: resolve as `paid` or `abandoned` and return each payment
-  from the seller's wallet) and `refund_amount_unrecordable` (a USD order
+  from the seller's wallet), `refund_payment_unknown` (paykit-server recorded
+  no amount for the order, for example because it lost the request: return a
+  payment that did arrive from the wallet and resolve as `abandoned`, or
+  resolve as `paid`) and `refund_amount_unrecordable` (a USD order
   whose USDT terms carry no paid exponent that converts to cents, or that
   received less than one cent, so the amount cannot be recorded as a refund:
-  return it from the wallet and resolve as `abandoned`). A USDT amount between
-  two cents is not refused: it is recorded as the lower cent, as
+  return it from the wallet and resolve as `abandoned`). A USDT amount
+  between two cents is not refused: it is recorded as the lower cent, as
   `refund.record_external` caps it. Less than one cent caps
   `refund.record_external` at 0, so a seller's record is refused as well.
 - **Finality bound.** A USDT payment is polled for finality for 7 days from
@@ -1381,9 +1435,8 @@ USDT rail); every other order is unchanged. It is not gated by
   `refund.record_external`. The buyer may replace the address
   until a refund is recorded; every confirmation advances the order revision,
   appends the event `refund.destination_confirmed` and sends the seller the
-  `refund_destination_confirmed` notification. There is no way to ask for "the
-  address I paid from": paykit-server does not expose the payer address, so the
-  only source is `buyer_entered`.
+  `refund_destination_confirmed` notification. The only source is
+  `buyer_entered`, also when the buyer confirms the address they paid from.
 - **Projection.** A USDT order projects `refund_destination` to its
   participants on `GET /v1/orders` and `GET /v1/orders/{id}`, and on the
   `refund.confirm_destination` result: `null` until the buyer confirms, then
@@ -1423,8 +1476,8 @@ USDT rail); every other order is unchanged. It is not gated by
   (422), `refund_destination_required` (409) and `invalid_refund_reference`
   (422); on every rail, `refund_unit_mismatch` (409, the `amount_unit` sent is
   not the order's `refund_cap.unit`) and `refund_unit_required` (409, a sats
-  refund of a fiat-priced order sent without `amount_unit`). A wrong sender,
-  order method or payment state is a plain `UNAUTHORIZED` or `INVALID_STATE`.
+  refund of a fiat-priced order sent without `amount_unit`). A wrong sender, order method or payment state is a
+  plain `UNAUTHORIZED` or `INVALID_STATE`.
 - **Storage.** `order_refund_destinations` (migration 0054), one row per order.
 
 ### Address autocomplete proxy
@@ -1543,10 +1596,14 @@ paykit before the void landed (activate `200 observing` after the local
 void, or void `409 invoice_finalized`) re-tracks the order as
 `active`/`pending` with alert `paykit_activated_after_cancel`, and the
 observation-tail poll keeps watching it. A request that was already
-published stays `pending` after the cancel for the same reason: paykit
-cannot retract a published request, and `resolve(abandoned)` would stop
-paykit observing it. Once money is observed (`detected`,
-`awaiting_seller_confirmation`, `confirmed`) the buyer's cancel is refused.
+published stays `pending` after the cancel for the same reason. On the
+upstream API the `paykit.void` row then withdraws it from the buyer's wallet
+(`POST /marketplace/payment-requests/cancel`), also after such a race, and
+paykit-server keeps watching its address. The request is then `canceled`, which
+changes nothing for a payment: with one on it, a declined or canceled request
+reads as an accepted one. The retired fork API cannot retract a published
+request. Once money is observed (`detected`, `awaiting_seller_confirmation`,
+`confirmed`) the buyer's cancel is refused.
 
 ### `shared_manual` checkout and manual-review resolution (W1.15)
 
@@ -1575,10 +1632,7 @@ Three exits, each one CAS with every effect in the same transaction:
   frozen observation from the stored Paykit observation, never the body
   (a disagreeing body-supplied value is rejected with
   `confirmation_observation_mismatch`), with
-  `confirmation_basis = 'seller_attestation'` (`seller_wallet_receipt` when
-  the seller's wallet Receipt confirmed it, see
-  [Seller-confirmed payment](#seller-confirmed-payment)). Idempotent on the
-  order id.
+  `confirmation_basis = 'seller_attestation'`. Idempotent on the order id.
 - **The 24-hour seller-window reaper**: the order's request state becomes
   `confirmed` and the payment `manual_review` with
   `manual_review_entered_at` stamped (the hold is PRESERVED), starting the
@@ -1959,8 +2013,8 @@ and arms a bounded server-time hold window on the order
 | --- | --- |
 | `payment.register_locks` | `LOCKS_PAYMENT_WINDOW_SECONDS` (default 3600) — the existing correlation window IS the hold window; one window concept, not two |
 | `POST /v0/orders/{id}/payment-method` (PayPal) | `FIAT_PAYMENT_WINDOW_SECONDS` (default 600, min 60) |
-| `POST /v0/orders/{id}/payment-method` (bitcoin) | `BITCOIN_PAYMENT_WINDOW_SECONDS` (default 1800, min 60) — equals Paykit `expires_at` |
-| An auction winner's order (`auction.close`, worker close) | The winning reservation's 30 minutes from the close. It is the order's `hold_expires_at` from creation, and a bind never moves it. A bind after the reservation ended is refused (409 `INVALID_STATE`, reason `auction_window_ended`) |
+| `POST /v0/orders/{id}/payment-method` (bitcoin) | `BITCOIN_PAYMENT_WINDOW_SECONDS` (default 1800, min 60) — equals Paykit `expires_at`. An on-time upstream payment that is seen but in no block yet keeps the hold until 24 hours after its deadline ([details](docs/paykit-upstream-inventory-hold.md#while-a-payment-waits-for-a-block)) |
+| An auction winner's order (`auction.close`, worker close) | The winning reservation's 30 minutes from the close. It is the order's `hold_expires_at` from creation, and a bind never moves it. A bind after the reservation ended is refused (409 `INVALID_STATE`, reason `auction_window_ended`). A payment waiting for a block keeps it like the Bitcoin hold above |
 | `payment.sandbox_advance` transitioning OUT of `awaiting_entitlement` (the first transition; gated by `SANDBOX_PAYMENTS_ENABLED` as always) | `SANDBOX_PAYMENT_WINDOW_SECONDS` (default 900, min 60) |
 
 A lock point on an order that ALREADY holds stock never double-decrements
@@ -2127,7 +2181,9 @@ and refund branches):
   `return_received`/`cancelled`) records **independently supplied
   seller evidence** — an external transaction id of at least 8 characters —
   and advances the order to `refunded_external`. The service never claims
-  to have moved funds (ADR-0019 §7). The amount is in what was actually
+  to have moved funds (ADR-0019 §7). While a Paykit payment waits for the
+  seller's decision (`manual_review`) the command is refused: that decision
+  records the refund as well. The amount is in what was actually
   paid and capped at it (`refund_destination::refund_terms`): for an
   order paid on the Bitcoin rail, sats, at most the sats received (the
   observed amount frozen at settlement, else the payable, payment code

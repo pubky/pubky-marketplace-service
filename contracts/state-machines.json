@@ -1000,6 +1000,20 @@
             {
               "trigger": "server",
               "name": "paykit_resolution"
+            },
+            {
+              "trigger": "server",
+              "name": "transfer_counts_elsewhere"
+            }
+          ]
+        },
+        {
+          "from": "manual_review",
+          "to": "awaiting_entitlement",
+          "via": [
+            {
+              "trigger": "server",
+              "name": "transfer_counts_elsewhere"
             }
           ]
         }

@@ -71,6 +71,7 @@ pub const ORDER_COLUMNS: &str =
      paykit_operation_id, paykit_payment_window_seconds, paykit_asset, \
      paykit_stack_id, paykit_stack_endpoint, \
      paykit_total_sats, paykit_expires_at, paykit_prepare_expires_at, paykit_allocation_mode, \
+     paykit_bind_hold_expires_at, paykit_bind_hold_invoice_id, \
      bitcoin_quote_rate, bitcoin_quote_source, bitcoin_quote_fetched_at, bitcoin_quoted_sats, \
      bitcoin_quote_expires_at, bitcoin_quote_currency, bitcoin_quote_exponent, \
      bitcoin_quote_spread_bps, paykit_observed_sats, \
@@ -80,7 +81,7 @@ pub const ORDER_COLUMNS: &str =
      fulfillment, first_revealed_at, created_at, updated_at, offer_award_id, priced_from, \
      payment_asset, payment_network, payment_amount_minor, payment_exponent, \
      payment_quote_basis, paykit_amount_minor, paykit_accepted_assets, \
-     paykit_payment_amounts, payment_finality, payment_finality_at, \
+     paykit_payment_amounts, payment_finality, payment_finality_at, payment_address, \
      paykit_second_rail_at, usd_conversion_pair, usd_conversion_source, \
      usd_conversion_usd_rate, usd_conversion_currency_rate, usd_conversion_fetched_at, \
      usd_conversion_cents, payment_confirmation, gateway_payment_seen_at, digital_release, \

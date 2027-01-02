@@ -27,7 +27,9 @@
 //! request takes the late-money fork, and a `preparing` request is voided
 //! in the same transaction — activation state `voided`, the undelivered
 //! `paykit.activate` row stamped, one `paykit.void` row enqueued — so no
-//! activation can publish it afterwards. Once money is observed on the
+//! activation can publish it afterwards. A request that is already out gets
+//! the same `paykit.void` row, and its delivery withdraws it from the buyer's
+//! wallet. Once money is observed on the
 //! request (`detected`, `awaiting_seller_confirmation`, `confirmed`), or
 //! PayPal has reported a payment the seller has yet to confirm
 //! (`gateway_payment_seen_at`), the buyer can no longer cancel: the hold
@@ -276,7 +278,8 @@ pub(crate) enum PaykitVoidPin {
 /// an ordinary confirmation of a cancelled order. A `preparing` request is
 /// voided locally and its undelivered activate row stamped; the returned pin
 /// is the void the caller enqueues once the order event exists. An `active`
-/// request stays `pending` so the observation tail keeps polling it.
+/// request stays `pending` so the observation tail keeps polling it; its pin
+/// withdraws it from the buyer's wallet, which the retired fork API can't.
 async fn end_paykit_request(
     tx: &mut Transaction<'_, Postgres>,
     order: &OrderRow,
@@ -308,13 +311,15 @@ async fn end_paykit_request(
         )
         .await?;
     }
-    if order.paykit_activation_state.as_deref() != Some("preparing") {
-        return Ok(None);
-    }
+    let preparing = match order.paykit_activation_state.as_deref() {
+        Some("preparing") => true,
+        Some("active") if order.paykit_api.as_deref() == Some("upstream") => false,
+        _ => return Ok(None),
+    };
     let Some(invoice_id) = order.paykit_invoice_id else {
         tracing::error!(
             order_id = %order.id,
-            "ALERT a preparing order is missing its persisted paykit pin at cancel"
+            "ALERT an order is missing its persisted paykit pin at cancel"
         );
         return Ok(None);
     };
@@ -336,7 +341,9 @@ async fn end_paykit_request(
         },
         _ => return Ok(None),
     };
-    void_preparing_request(tx, order.id, now).await?;
+    if preparing {
+        void_preparing_request(tx, order.id, now).await?;
+    }
     Ok(Some(pin))
 }
 
