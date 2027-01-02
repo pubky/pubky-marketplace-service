@@ -1109,9 +1109,10 @@ pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::
 pub enum ReviewOutcome {
     /// The buyer's money was returned; the note is the external refund
     /// reference. Allowed for every review reason, but not for an
-    /// `upstream_inconsistent` or `detected_unconfirmed` entry whose order is on
-    /// the request, unless it is about the finality of the order's own transfer:
-    /// the money is the order's then, and so is its refund.
+    /// `upstream_inconsistent` entry whose order has come back to the request:
+    /// the money is the order's then, and so is its refund. The same for a
+    /// `detected_unconfirmed` entry while its payment can still pay the order, or
+    /// if it has. One about the finality of the order's own transfer can.
     Refunded,
     /// No refund is due; the note is the reason. Allowed for
     /// `detected_unconfirmed` and `upstream_inconsistent` only: a detection
@@ -1236,18 +1237,34 @@ pub async fn resolve_needs_review(
              payment waiting for review now and record its own refund reference"
         );
     }
+    if outcome == ReviewOutcome::Refunded && reason == "detected_unconfirmed" && !is_finality {
+        if let Some(order) = order
+            .as_ref()
+            .filter(|order| is_on_request(order, invoice_id))
+        {
+            if is_orders_own(order, observation.as_ref()) {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "this payment is the order's own: dismiss the entry. If money was returned \
+                     already, name the refund in the note and tell the seller before they confirm \
+                     the payment or ship"
+                );
+            }
+            if !is_decided(&mut tx, order_id).await? {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "the order isn't paid yet, and this payment can still pay it: dismiss the \
+                     entry. If money was returned already, name the refund in the note and tell \
+                     the seller before they confirm the payment or ship"
+                );
+            }
+        }
+    }
     if outcome == ReviewOutcome::Refunded
-        && (reason == "upstream_inconsistent" || reason == "detected_unconfirmed" && !is_finality)
+        && reason == "upstream_inconsistent"
         && order.is_some_and(|order| is_on_request(&order, invoice_id))
     {
         tx.rollback().await?;
-        if reason == "detected_unconfirmed" {
-            anyhow::bail!(
-                "the order is on this request, so this payment can still pay it: dismiss the \
-                 entry. If money was returned already, name the refund in the note and tell the \
-                 seller before they confirm the payment or ship"
-            );
-        }
         anyhow::bail!(
             "the order has come back to this request, so a payment on it is the order's: \
              dismiss the entry. If money was returned already, tell the seller before they \
@@ -1321,6 +1338,31 @@ fn reviews_order_finality(reason: Option<&str>, observation: Option<&serde_json:
             .and_then(|obs| obs.get("status"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|status| status.starts_with("usdt_finality_"))
+}
+
+/// Whether an entry is about the payment that its order shows as its own.
+fn is_orders_own(order: &OrderRow, observation: Option<&serde_json::Value>) -> bool {
+    let held = observation.map(|details| details.get("observation").unwrap_or(details));
+    let own = order.paykit_observation.as_ref();
+    held.and_then(|held| held["txid"].as_str())
+        .zip(own.and_then(|own| own["txid"].as_str()))
+        .is_some_and(|(held, own)| held.eq_ignore_ascii_case(own))
+}
+
+/// Whether the order's payment is settled or its review closed, so that no other
+/// payment can pay the order. That stays so whatever becomes of the order. The
+/// caller holds the order's payment lock.
+async fn is_decided(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payments WHERE order_id = $1 \
+         AND (state = 'confirmed' OR resolution_outcome IS NOT NULL))",
+    )
+    .bind(order_id)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 fn same_refund(recorded: Option<&str>, reference: &str) -> bool {

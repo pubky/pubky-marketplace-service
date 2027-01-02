@@ -10962,6 +10962,8 @@ async fn unconfirmed_bitcoin_does_not_replace_a_payment_the_seller_decides_about
         // Seen again, but in no block yet.
         report_nth_bitcoin(&f, &active, 1, 0, true);
         poll_now(&f.app, at(4)).await;
+        let stored = stored_observation(&pool, order_id).await;
+        assert_eq!(stored["confirmations"], json!(0));
         assert_gone_cannot_be_confirmed(&f, order_id).await;
 
         let (kept, held) = if comes_back {
@@ -11189,19 +11191,39 @@ async fn a_noted_transfer_that_was_used_elsewhere_reaches_no_operator(pool: PgPo
     }
 }
 
-/// Bitcoin seen beside a transfer is gone when the transfer turns out to have
-/// paid another order, which ends the review. An operator gets it to look for,
-/// and it still pays the order when it comes back.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
+    bitcoin_without_its_block_when_its_review_ends(pool, None, true).await;
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_beside_another_that_paid_the_order_can_be_refunded(pool: PgPool) {
+    bitcoin_without_its_block_when_its_review_ends(pool, None, false).await;
+}
+
+/// Bitcoin seen in a block beside a transfer is in none when the transfer turns
+/// out to have paid another order, which ends the review. Paykit still names it
+/// with this payment state (`undetected` if it is short), or not at all. An operator gets it to look for. It
+/// still pays the order when it `comes_back`, and can't be refunded then. If
+/// another payment pays the order, it can, whatever becomes of the order.
+async fn bitcoin_without_its_block_when_its_review_ends(
+    pool: PgPool,
+    named_as: Option<&str>,
+    comes_back: bool,
+) {
     let f = seller_fixture(pool.clone()).await;
     let active = active_order(&f).await;
     let order_id = &active.order.order_id;
     report_paid_by_the_transfer_for(&f, &active, &active);
     assert_eq!(poll_now(&f.app, at(1)).await, 1);
-    let comes_back = bitcoin_beside(&active, None, "BTC");
+    let is_short = named_as == Some("undetected");
+    let mut in_block = bitcoin_beside(&active, None, "BTC");
+    if is_short {
+        in_block["bitcoin"] = bitcoin_leg(3, false);
+        in_block["paid_asset"] = Value::Null;
+    }
     f.paykit
-        .set_marketplace_status(active.invoice, comes_back.clone());
+        .set_marketplace_status(active.invoice, in_block.clone());
     poll_now(&f.app, at(2)).await;
     report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS));
     poll_now(&f.app, at(3)).await;
@@ -11225,8 +11247,13 @@ async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
     report_paid_by_the_transfer_for(&f, &active, &second);
     assert_eq!(poll_now(&f.app, over + Duration::minutes(1)).await, 1);
 
-    let nothing = nothing_observed(active.invoice, active.deadline);
-    f.paykit.set_marketplace_status(active.invoice, nothing);
+    let mut without_block = nothing_observed(active.invoice, active.deadline);
+    if let Some(payment_state) = named_as {
+        without_block["payment_state"] = json!(payment_state);
+        without_block["bitcoin"] = bitcoin_leg(0, !is_short);
+    }
+    f.paykit
+        .set_marketplace_status(active.invoice, without_block);
     poll_now(&f.app, over + Duration::minutes(10)).await;
     let held = [("needs_review".into(), Some("detected_unconfirmed".into()))];
     assert_eq!(held_attempts(&pool, order_id).await, held);
@@ -11247,14 +11274,62 @@ async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
     close_review(&f, &active, ReviewOutcome::Refunded)
         .await
         .expect_err("the payment can still pay the order");
+    if is_short {
+        return;
+    }
 
-    f.paykit.set_marketplace_status(active.invoice, comes_back);
+    let paid_with = if comes_back {
+        f.paykit.set_marketplace_status(active.invoice, in_block);
+        BTC_TXID.to_owned()
+    } else {
+        report_nth_bitcoin(&f, &active, 2, 1, true);
+        bitcoin_txid(2)
+    };
     poll_now(&f.app, over + Duration::minutes(15)).await;
     let (status, body) = confirm(&f, &f.seller.token, order_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["confirmation"]["confirmed_txid"], json!(BTC_TXID));
+    assert_eq!(body["confirmation"]["confirmed_txid"], json!(paid_with));
     poll_now(&f.app, over + Duration::minutes(20)).await;
     assert_eq!(held_attempts(&pool, order_id).await, held);
+    if !comes_back {
+        for state in [
+            "paid",
+            "ready_for_pickup",
+            "processing",
+            "shipped",
+            "delivered",
+            "completed",
+            "cancel_requested",
+            "cancelled",
+            "return_requested",
+            "return_approved",
+            "return_received",
+            "refunded_external",
+            "closed",
+        ] {
+            sqlx::query("UPDATE orders SET state = $2 WHERE id = $1")
+                .bind(uuid(order_id))
+                .bind(state)
+                .execute(&pool)
+                .await
+                .expect("order state");
+            let refunded = close_review(&f, &active, ReviewOutcome::Refunded).await;
+            assert!(refunded.expect("extra money can go back"), "{state}");
+            sqlx::query(
+                "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+                 resolution_outcome = NULL, resolution_note = NULL, resolved_by = NULL, \
+                 resolved_at = NULL WHERE order_id = $1",
+            )
+            .bind(uuid(order_id))
+            .execute(&pool)
+            .await
+            .expect("open again");
+        }
+        return;
+    }
+    close_review(&f, &active, ReviewOutcome::Refunded)
+        .await
+        .expect_err("the payment paid the order");
     let dismissed = close_review(&f, &active, ReviewOutcome::Dismissed).await;
     assert!(dismissed.expect("the entry can be closed"));
 }
