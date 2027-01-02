@@ -3160,6 +3160,22 @@ fn bitcoin_had_block(observation: &Value) -> bool {
     }
 }
 
+/// Whether a block had the stored payment at any time while the order waited.
+fn bitcoin_ever_had_block(observation: &Value) -> bool {
+    observation["had_block"] == true || bitcoin_had_block(observation)
+}
+
+/// What marks a stored payment as gone. With `other_reported` the order keeps it
+/// although Paykit reports another one. That lasts until Paykit reports the
+/// stored one again, and its seller can't confirm it until then.
+fn gone(other_reported: bool) -> Value {
+    if other_reported {
+        serde_json::json!({ "disappeared": true, "other_reported": true })
+    } else {
+        serde_json::json!({ "disappeared": true })
+    }
+}
+
 /// The payment of a stored observation, if it names one.
 fn stored_payment(observation: &Value) -> Option<crate::payments::PaykitObservation> {
     let payment = crate::payments::PaykitObservation::deserialize(observation).ok()?;
@@ -4350,16 +4366,24 @@ async fn refresh_seller_confirmation_facts(
     if keep_stored_bitcoin(tx, row, observation_doc, observation, now).await? {
         return Ok(true);
     }
+    // A payment whose block was undone keeps that it had one.
     let refreshed = sqlx::query(
         "UPDATE orders SET updated_at = $3, \
          paykit_observation = $2 || jsonb_strip_nulls(jsonb_build_object(\
              'other_rail_detected', paykit_observation->'other_rail_detected', \
-             'other_rail_seen', paykit_observation->'other_rail_seen')) \
+             'other_rail_seen', paykit_observation->'other_rail_seen', \
+             'had_block', CASE WHEN NOT $4 \
+                 AND lower(paykit_observation->>'txid') = lower($2::jsonb->>'txid') \
+                 AND (paykit_observation->'had_block' = 'true' \
+                      OR COALESCE((paykit_observation->>'confirmations')::bigint > 0, \
+                                  paykit_observation->>'state' = 'confirmed')) \
+                 THEN TRUE END)) \
          WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation'",
     )
     .bind(row.id)
     .bind(observation_doc)
     .bind(now)
+    .bind(bitcoin_had_block(observation_doc))
     .execute(&mut **tx)
     .await?;
     if refreshed.rows_affected() != 1 {
@@ -4411,7 +4435,7 @@ async fn keep_stored_bitcoin(
     if own.eq_ignore_ascii_case(reported) {
         return Ok(false);
     }
-    let had_block = bitcoin_had_block(shown);
+    let had_block = bitcoin_ever_had_block(shown);
     let right_amount = shown["amount_matched"] == true;
     let with_operator = held_entry(tx, &order)
         .await?
@@ -4431,11 +4455,12 @@ async fn keep_stored_bitcoin(
     }
     if had_block && right_amount {
         sqlx::query(
-            "UPDATE orders SET updated_at = $2, paykit_observation = \
-                 jsonb_set(paykit_observation, '{disappeared}', 'true') WHERE id = $1",
+            "UPDATE orders SET updated_at = $2, \
+                 paykit_observation = paykit_observation || $3 WHERE id = $1",
         )
         .bind(order.id)
         .bind(now)
+        .bind(gone(true))
         .execute(&mut **tx)
         .await?;
     }
@@ -4486,7 +4511,8 @@ fn apply_report_inside_seller_window<'a>(
             PaykitStatusOutcome::Undetected
             | PaykitStatusOutcome::ActiveUndetected { .. }
             | PaykitStatusOutcome::Refused { .. } => {
-                return mark_shared_manual_disappeared(&mut *pool.acquire().await?, row, now).await
+                return mark_shared_manual_disappeared(&mut *pool.acquire().await?, row, false, now)
+                    .await
             }
             PaykitStatusOutcome::NotFound | PaykitStatusOutcome::Unavailable => return Ok(false),
         };
@@ -4547,7 +4573,7 @@ async fn refresh_inside_seller_window(
             .fetch_one(&mut *tx)
             .await?;
     if payment_asset.as_deref() == Some("USDT") {
-        mark_shared_manual_disappeared(&mut tx, row, now).await?;
+        mark_shared_manual_disappeared(&mut tx, row, true, now).await?;
         tx.commit().await?;
         return Ok(true);
     }
@@ -4662,9 +4688,11 @@ async fn refresh_usdt_inside_seller_window(
 /// the observation is marked `disappeared` and shown to the seller; the
 /// order does not silently revert and does not advance (Q10). A USDT
 /// transfer that is no longer reported also has its finality `reverted`.
+/// `other_reported` as for [`gone`].
 async fn mark_shared_manual_disappeared(
     db: &mut PgConnection,
     row: &ClaimedPaykitOrder,
+    other_reported: bool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = db.begin().await?;
@@ -4673,13 +4701,14 @@ async fn mark_shared_manual_disappeared(
         return Ok(false);
     }
     let marked = sqlx::query(
-        "UPDATE orders SET paykit_observation = jsonb_set(paykit_observation, '{disappeared}', 'true'), \
+        "UPDATE orders SET paykit_observation = paykit_observation || $3, \
          updated_at = $2 \
          WHERE id = $1 AND paykit_request_state = 'awaiting_seller_confirmation' \
          AND paykit_observation IS NOT NULL",
     )
     .bind(row.id)
     .bind(now)
+    .bind(gone(other_reported))
     .execute(&mut *tx)
     .await?;
     if marked.rows_affected() == 1 {
@@ -4871,6 +4900,10 @@ async fn apply_paykit_status_outcome<'a>(
         unknown.push(row);
         return Ok(false);
     }
+    let (outcome, used_elsewhere) = outcome.without_used_transfer();
+    if let Some(usdt) = used_elsewhere {
+        forget_noted_transfer(&state.pool, row, &usdt).await?;
+    }
     let outcome = with_seller_confirmation(outcome, row);
     let recovered_deadline = match &outcome {
         PaykitStatusOutcome::Confirmed { facts, .. }
@@ -5025,6 +5058,35 @@ async fn note_other_rail(
     .execute(db)
     .await?;
     Ok(noted.rows_affected() == 1)
+}
+
+/// Drops the note ([`note_other_rail`]) on a transfer that Paykit says has paid
+/// for something else since: no operator gets it, and it counts there.
+async fn forget_noted_transfer(
+    pool: &PgPool,
+    row: &ClaimedPaykitOrder,
+    usdt: &PaykitUsdtObservation,
+) -> Result<(), sqlx::Error> {
+    let transfer = crate::payments::PaykitObservation {
+        txid: Some(usdt.tx_hash.clone()),
+        observed_units: usdt.observed_units,
+        ..Default::default()
+    };
+    sqlx::query(
+        "UPDATE orders SET paykit_observation = jsonb_set(paykit_observation, '{other_rail_seen}', \
+             (SELECT COALESCE(jsonb_agg(seen ORDER BY place), '[]') \
+              FROM jsonb_array_elements(paykit_observation->'other_rail_seen') \
+                  WITH ORDINALITY AS noted (seen, place) \
+              WHERE NOT seen @> $3::jsonb)) \
+         WHERE id = $1 AND paykit_invoice_id = $2 \
+         AND paykit_observation->'other_rail_seen' @> jsonb_build_array($3::jsonb)",
+    )
+    .bind(row.id)
+    .bind(row.paykit_invoice_id)
+    .bind(serde_json::json!(transfer))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Applies one status to an order whose payment is still open. Everything is
@@ -5910,12 +5972,25 @@ async fn end_review_without_payment(
     if on_its_way && now >= row.latest_deadline + chrono::Duration::days(13) {
         return Ok(false);
     }
-    // The Bitcoin that Paykit names now counts for the order, earlier ones don't.
-    if let (false, Some((reported, _))) = (for_operator, reported_bitcoin(bitcoin)) {
-        for earlier in &noted {
-            let txid = earlier.txid.as_deref();
-            if !txid.is_some_and(|txid| txid.eq_ignore_ascii_case(reported)) {
-                hold_for_operator(tx, &unpaid, earlier, now).await?;
+    // The Bitcoin that Paykit names now counts for the order. The order forgets
+    // the others here, so an operator looks for them. One of them can still come
+    // back and pay the order, which is why it isn't held as money it can't take.
+    if !for_operator {
+        let reported = reported_bitcoin(bitcoin).map(|(txid, _)| txid);
+        for missing in &noted {
+            let named = reported
+                .zip(missing.txid.as_deref())
+                .is_some_and(|(reported, txid)| reported.eq_ignore_ascii_case(txid));
+            if !named && hold_for_operator(tx, &unpaid, missing, now).await? {
+                sqlx::query(
+                    "UPDATE paykit_superseded_attempts \
+                     SET review_reason = 'detected_unconfirmed' \
+                     WHERE order_id = $1 AND invoice_id = $2",
+                )
+                .bind(order.id)
+                .bind(order.paykit_invoice_id)
+                .execute(&mut **tx)
+                .await?;
             }
         }
     }

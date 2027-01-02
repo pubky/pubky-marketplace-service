@@ -365,6 +365,9 @@ pub struct PaykitUsdtObservation {
     /// Why the seller decides about a transfer Paykit did not credit, when
     /// it names a reason other than the amount.
     pub not_credited: Option<BitcoinReviewNotice>,
+    /// The transfer has paid for something else, so it is no payment of this
+    /// request ([`PaykitStatusOutcome::without_used_transfer`]).
+    pub used_elsewhere: bool,
 }
 
 impl PaykitUsdtObservation {
@@ -450,6 +453,19 @@ pub enum PaykitStatusOutcome {
     },
     NotFound,
     Unavailable,
+}
+
+impl PaykitStatusOutcome {
+    /// The report as one without a transfer that has paid for something else,
+    /// and that transfer.
+    pub fn without_used_transfer(self) -> (Self, Option<PaykitUsdtObservation>) {
+        match self {
+            Self::UsdtObserved { usdt, bitcoin, .. } if usdt.used_elsewhere => {
+                (*bitcoin, Some(usdt))
+            }
+            outcome => (outcome, None),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2263,10 +2279,6 @@ impl PaykitClient {
             Some("accepted" | "proof_submitted" | "active_recurring")
         );
         let usdt = multi_asset.usdt;
-        // A transfer that paid for something else is no payment of this order.
-        let used_elsewhere = body
-            .usdt_arbitrum
-            .is_some_and(|usdt| usdt.not_credited.as_deref() == Some("used_elsewhere"));
         let bitcoin_outcome = match body.bitcoin {
             None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected {
                 payment_deadline,
@@ -2361,7 +2373,7 @@ impl PaykitClient {
                 }
             }
         };
-        let outcome = match usdt.filter(|_| !used_elsewhere) {
+        let outcome = match usdt {
             Some(usdt) => PaykitStatusOutcome::UsdtObserved {
                 usdt,
                 bitcoin: Box::new(bitcoin_outcome),
@@ -2428,6 +2440,7 @@ impl PaykitClient {
                         }
                         _ => None,
                     },
+                    used_elsewhere: usdt.not_credited.as_deref() == Some("used_elsewhere"),
                 })
             })
             .transpose()?;
@@ -2879,6 +2892,7 @@ mod tests {
             paid_on_time,
             finalized: false,
             not_credited: None,
+            used_elsewhere: false,
         };
         assert!(observation(1, true, true).paid());
         assert!(!observation(0, true, true).paid());

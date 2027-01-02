@@ -289,6 +289,8 @@ async fn apply_attempt_status(
             attempt.order_cancelled,
         )
         .await
+        .0
+        .without_used_transfer()
         .0;
     let recovered_deadline = match &outcome {
         PaykitStatusOutcome::Confirmed { facts, .. }

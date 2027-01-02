@@ -543,10 +543,11 @@ fn refused_observation(
             "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
         ));
     }
-    // A payment that is gone can't be attested until Paykit reports it again.
-    (observation["disappeared"] == json!(true)).then_some((
+    // One that is gone while Paykit reports another in its place can't be
+    // attested until it is reported again. One that is only gone can.
+    (observation["other_reported"] == json!(true)).then_some((
         ErrorCode::InvalidState,
-        "The buyer's payment is no longer seen, so it cannot be confirmed as paid. If it does not come back, it goes to review.",
+        "Another payment was seen in place of this one, so it cannot be confirmed as paid. If it does not come back, it goes to review.",
     ))
 }
 

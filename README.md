@@ -826,8 +826,10 @@ paykit-server issues it itself once the order is paid:
   finality keeps being polled while the seller decides; a transfer that is no
   longer reported is marked `disappeared` and its finality `reverted`, also
   while the request shows Bitcoin, which never takes its place. The seller
-  can't confirm a payment marked `disappeared`, Bitcoin included, until Paykit
-  reports it again (409, `confirmation_observation_mismatch`). Another
+  sees that and can still confirm the payment, Bitcoin included. Only if Paykit
+  reported Bitcoin in place of it, and the order kept the first payment, they
+  can't until Paykit reports that one again (409,
+  `confirmation_observation_mismatch`). Another
   transfer of the same request doesn't take its place either: an operator
   gets it ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)). If
   Paykit reports that one instead of the first, the first isn't marked

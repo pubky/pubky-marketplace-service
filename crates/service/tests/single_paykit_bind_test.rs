@@ -10918,7 +10918,8 @@ async fn short_bitcoin_does_not_replace_a_payment_the_seller_decides_about(pool:
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// The seller can't confirm a payment that is gone, and trying changes nothing.
+/// The seller can't confirm a payment that is gone while Paykit reported another
+/// in its place, and trying changes nothing.
 async fn assert_gone_cannot_be_confirmed(f: &Fixture, order_id: &str) {
     let (status, body) = confirm(f, &f.seller.token, order_id).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -10953,6 +10954,10 @@ async fn unconfirmed_bitcoin_does_not_replace_a_payment_the_seller_decides_about
         );
         assert_eq!(held_attempts(&pool, order_id).await, []);
         assert_gone_cannot_be_confirmed(&f, order_id).await;
+        let nothing = nothing_observed(active.invoice, active.deadline);
+        f.paykit.set_marketplace_status(active.invoice, nothing);
+        poll_now(&f.app, at(3)).await;
+        assert_gone_cannot_be_confirmed(&f, order_id).await;
 
         let (kept, held) = if comes_back {
             (1, vec![])
@@ -10960,7 +10965,7 @@ async fn unconfirmed_bitcoin_does_not_replace_a_payment_the_seller_decides_about
             (2, vec![bitcoin_txid(1)])
         };
         report_nth_bitcoin(&f, &active, kept, 1, true);
-        poll_now(&f.app, at(3)).await;
+        poll_now(&f.app, at(4)).await;
         assert_eq!(with_operator(&pool, order_id).await, held, "{comes_back}");
         let (status, body) = confirm(&f, &f.seller.token, order_id).await;
         assert_eq!(status, StatusCode::OK, "{comes_back}: {body}");
@@ -11040,6 +11045,192 @@ async fn every_payment_beside_the_one_the_seller_decides_about_reaches_an_operat
                 "{case}"
             );
         }
+    }
+}
+
+/// A payment that is no longer reported, with nothing else in its place, stays
+/// the seller's decision: they see that it is gone and can still confirm it.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_payment_that_only_vanished_can_be_confirmed(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    for paid_on in ["BTC", "USDT"] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let txid = if paid_on == "BTC" {
+            report_nth_bitcoin(&f, &active, 1, 1, true);
+            bitcoin_txid(1)
+        } else {
+            report_paid_by_the_transfer_for(&f, &active, &active);
+            transfer_for(&active)
+        };
+        assert_eq!(poll_now(&f.app, at(1)).await, 1, "{paid_on}");
+        let nothing = nothing_observed(active.invoice, active.deadline);
+        f.paykit.set_marketplace_status(active.invoice, nothing);
+        poll_now(&f.app, at(2)).await;
+        assert_eq!(
+            stored_observation(&pool, order_id).await["disappeared"],
+            json!(true),
+            "{paid_on}"
+        );
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{paid_on}: {body}");
+        assert_eq!(
+            body["confirmation"]["confirmed_txid"],
+            json!(txid),
+            "{paid_on}"
+        );
+    }
+}
+
+/// The transfer seen beside the Bitcoin that the seller decides about has paid
+/// for something else since. No operator gets it, and it pays the other order.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_noted_transfer_that_was_used_elsewhere_reaches_no_operator(pool: PgPool) {
+    for confirmed_first in [false, true] {
+        let case = format!("confirmed first {confirmed_first}");
+        let f = seller_fixture(pool.clone()).await;
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let report = |not_credited: Option<&str>| {
+            let leg = not_credited.map(|reason| {
+                let mut leg = not_credited_leg(reason, false);
+                leg["tx_hash"] = json!(transfer_for(&active));
+                leg
+            });
+            let status = bitcoin_beside(&active, leg, "BTC");
+            f.paykit.set_marketplace_status(active.invoice, status);
+        };
+        report(None);
+        assert_eq!(poll_now(&f.app, at(1)).await, 1, "{case}");
+        report(Some("late"));
+        poll_now(&f.app, at(2)).await;
+        let noted = &stored_observation(&pool, order_id).await["other_rail_seen"];
+        assert_eq!(noted.as_array().map(Vec::len), Some(1), "{case}");
+
+        if confirmed_first {
+            let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        }
+        report(Some("used_elsewhere"));
+        poll_now(&f.app, at(3)).await;
+        if !confirmed_first {
+            let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            poll_now(&f.app, at(4)).await;
+        }
+        assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
+
+        let other = active_order(&f).await;
+        report_paid_by_the_transfer_for(&f, &active, &other);
+        poll_now(&f.app, at(5)).await;
+        assert_eq!(
+            facts(&pool, &other.order.order_id)
+                .await
+                .paykit_request_state
+                .as_deref(),
+            Some("awaiting_seller_confirmation"),
+            "{case}"
+        );
+    }
+}
+
+/// Bitcoin seen beside a transfer is gone when the transfer turns out to have
+/// paid another order, which ends the review. An operator gets it to look for,
+/// and it still pays the order when it comes back.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    report_paid_by_the_transfer_for(&f, &active, &active);
+    assert_eq!(poll_now(&f.app, at(1)).await, 1);
+    let comes_back = bitcoin_beside(&active, None, "BTC");
+    f.paykit
+        .set_marketplace_status(active.invoice, comes_back.clone());
+    poll_now(&f.app, at(2)).await;
+    report_late_transfer(&f, &active, Some(PAYMENT_ADDRESS));
+    poll_now(&f.app, at(3)).await;
+
+    let over = at(1) + Duration::hours(25);
+    let routed = marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+        &f.app.state,
+        over,
+    )
+    .await
+    .expect("window reaper runs");
+    assert_eq!(routed, 1);
+    // The other order is polled first, so that the transfer counts for it.
+    sqlx::query("UPDATE orders SET paykit_last_checked_at = $2 WHERE id = $1")
+        .bind(uuid(order_id))
+        .bind(over + Duration::minutes(5))
+        .execute(&pool)
+        .await
+        .expect("checked");
+    let second = active_order(&f).await;
+    report_paid_by_the_transfer_for(&f, &active, &second);
+    assert_eq!(poll_now(&f.app, over + Duration::minutes(1)).await, 1);
+
+    let nothing = nothing_observed(active.invoice, active.deadline);
+    f.paykit.set_marketplace_status(active.invoice, nothing);
+    poll_now(&f.app, over + Duration::minutes(10)).await;
+    let held = [("needs_review".into(), Some("detected_unconfirmed".into()))];
+    assert_eq!(held_attempts(&pool, order_id).await, held);
+    let txid: Option<String> = sqlx::query_scalar(
+        "SELECT observation->'observation'->>'txid' FROM paykit_superseded_attempts \
+         WHERE order_id = $1",
+    )
+    .bind(uuid(order_id))
+    .fetch_one(&pool)
+    .await
+    .expect("entry");
+    assert_eq!(txid.as_deref(), Some(BTC_TXID));
+    assert_eq!(
+        payment_row(&pool, order_id).await.0,
+        "awaiting_entitlement",
+        "the review has ended"
+    );
+
+    f.paykit.set_marketplace_status(active.invoice, comes_back);
+    poll_now(&f.app, over + Duration::minutes(15)).await;
+    let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["confirmation"]["confirmed_txid"], json!(BTC_TXID));
+    poll_now(&f.app, over + Duration::minutes(20)).await;
+    assert_eq!(held_attempts(&pool, order_id).await, held);
+}
+
+/// A payment whose block was undone is seen in no block for a while. It still
+/// had one: a payment that takes its place leaves it to an operator, and a short
+/// one marks it as gone.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bitcoin_seen_without_its_block_still_counts_as_mined(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    for right_amount in [true, false] {
+        let case = format!("right amount {right_amount}");
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        for (poll, confirmations) in [(1, 1), (2, 0), (3, 0)] {
+            report_nth_bitcoin(&f, &active, 1, confirmations, true);
+            poll_now(&f.app, at(poll)).await;
+        }
+        report_nth_bitcoin(&f, &active, 2, 1, right_amount);
+        poll_now(&f.app, at(4)).await;
+        let stored = stored_observation(&pool, order_id).await;
+        let (shown, gone, held) = if right_amount {
+            (2, false, 1)
+        } else {
+            (1, true, 2)
+        };
+        assert_eq!(
+            (&stored["txid"], &stored["disappeared"]),
+            (&json!(bitcoin_txid(shown)), &json!(gone)),
+            "{case}"
+        );
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [bitcoin_txid(held)],
+            "{case}"
+        );
     }
 }
 
