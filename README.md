@@ -824,8 +824,21 @@ paykit-server issues it itself once the order is paid:
   amount enters the same `awaiting_seller_confirmation` window instead of
   paying. The paid rail and the transfer's finality are recorded at entry and
   finality keeps being polled while the seller decides; a transfer that is no
-  longer reported is marked `disappeared` and its finality `reverted`. The
-  seller confirms with the same `POST /v0/orders/{id}/confirm-bitcoin-payment`
+  longer reported is marked `disappeared` and its finality `reverted`, also
+  while the request shows Bitcoin, which never takes its place. The seller
+  sees that and can still confirm the payment, Bitcoin included. Only if Paykit
+  reported Bitcoin in place of it, and the order kept the first payment, they
+  can't until Paykit credits that transfer, or a block has that Bitcoin, again
+  (409, `confirmation_observation_mismatch`). The same if Paykit says that the
+  transfer has paid for something else. Another
+  transfer of the same request doesn't take its place either: an operator
+  gets it ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)). If
+  Paykit reports that one instead of the first, the first isn't marked
+  `disappeared`. Bitcoin for the full amount and on time that comes once the
+  transfer is gone goes to an operator as well, after the seller has decided
+  about the USDT or their 24 hours are over: they can't accept it for the order.
+  Each payment that Paykit names on the other rail until then is kept for that.
+  The seller confirms with the same `POST /v0/orders/{id}/confirm-bitcoin-payment`
   (`usdt_payment_seen` tells them it arrived). Physical fulfilment still waits
   for a final transfer after the order is paid.
 - **PayPal:** a postback-verified `Completed` notification that matches the
@@ -1353,7 +1366,8 @@ working unchanged (Bitcoin only, its projection unchanged).
   polling a paid `paykit` order for finality, and for money on the rail that
   did not pay it until the request's observation tail ends: 24 hours after the
   deadline, or 14 days if Paykit saw Bitcoin beside the USDT while it waited for
-  a block or the order for its seller.
+  a block or the order for its seller. A Bitcoin review is polled for 14 days,
+  and for 14 more once it is closed, however the seller closed it.
 - **Unknown requests.** Paykit-server may lose a request, for example when its
   database comes back from a backup, and then answers `404 not_found`. The
   poller keeps asking until the payment deadline. After it the buyer may have
@@ -1371,8 +1385,17 @@ working unchanged (Bitcoin only, its projection unchanged).
   `other_rail_reference`), and nothing is refunded or settled automatically.
   Money on the other rail after the order settled, or while a USDT payment
   waits for its seller or its refund, is held for an operator as
-  `needs_review` (`payment_settled`) like money on a released attempt, once
-  per order. USDT on a released attempt is held for an operator
+  `needs_review` (`payment_settled`) like money on a released attempt. Each
+  payment that Paykit reports in a block is held once. So is another Bitcoin
+  payment than the one that went to review, open or closed, or that the seller
+  still decides about. If no block has the order's own payment, the other may
+  have replaced it, as with a higher fee. Paykit doesn't say so, and the entry
+  names both for the operator to check. Only an order paid without a review
+  takes one of the same amount as a replacement, unless Paykit reports the first
+  one in a block later.
+  [docs/paykit-released-attempts.md](docs/paykit-released-attempts.md) says what
+  isn't reported or polled. USDT on a released
+  attempt is held for an operator
   (`other_rail`) and never restored automatically. If Paykit saw USDT while the
   order waited for its seller on Bitcoin, the poller looks for it until 14 days
   after the deadline, so an operator gets it also when the seller confirms late,

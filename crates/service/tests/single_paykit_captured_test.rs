@@ -371,6 +371,7 @@ fn usdt(
         paid_on_time: on_time,
         finalized,
         not_credited: None,
+        used_elsewhere: false,
     }
 }
 

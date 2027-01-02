@@ -247,7 +247,7 @@ pub const PAYKIT_STATUS_CONTRACT: &str = "paykit.bitcoin_status/v2";
 /// paykit-server reports none of them); what is present is frozen into the
 /// order's live observation and, at seller confirmation, into the audit
 /// record — never supplied by any peer (design §B.8.8).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PaykitObservation {
     /// The validated status of this Bitcoin invoice also offers USDT.
     /// This identifies an older released Paykit bind without changing its audit record.
@@ -365,6 +365,9 @@ pub struct PaykitUsdtObservation {
     /// Why the seller decides about a transfer Paykit did not credit, when
     /// it names a reason other than the amount.
     pub not_credited: Option<BitcoinReviewNotice>,
+    /// The transfer has paid for something else, so it is no payment of this
+    /// request ([`PaykitStatusOutcome::without_used_transfer`]).
+    pub used_elsewhere: bool,
 }
 
 impl PaykitUsdtObservation {
@@ -416,6 +419,9 @@ pub enum PaykitStatusOutcome {
     /// the worker can keep polling through the bounded late-observation tail.
     ActiveUndetected {
         payment_deadline: chrono::DateTime<chrono::Utc>,
+        /// The Bitcoin payment the status still names although no block has it:
+        /// it is gone, or too small and late.
+        unconfirmed_bitcoin: Option<String>,
     },
     /// The request was rejected or canceled before its deadline and no payment
     /// was seen. It is canceled when the seller disconnected Paykit and came
@@ -447,6 +453,19 @@ pub enum PaykitStatusOutcome {
     },
     NotFound,
     Unavailable,
+}
+
+impl PaykitStatusOutcome {
+    /// The report as one without a transfer that has paid for something else,
+    /// and that transfer.
+    pub fn without_used_transfer(self) -> (Self, Option<PaykitUsdtObservation>) {
+        match self {
+            Self::UsdtObserved { usdt, bitcoin, .. } if usdt.used_elsewhere => {
+                (*bitcoin, Some(usdt))
+            }
+            outcome => (outcome, None),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2260,12 +2279,11 @@ impl PaykitClient {
             Some("accepted" | "proof_submitted" | "active_recurring")
         );
         let usdt = multi_asset.usdt;
-        // A transfer that paid for something else is no payment of this order.
-        let used_elsewhere = body
-            .usdt_arbitrum
-            .is_some_and(|usdt| usdt.not_credited.as_deref() == Some("used_elsewhere"));
         let bitcoin_outcome = match body.bitcoin {
-            None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected { payment_deadline },
+            None if usdt.is_some() => PaykitStatusOutcome::ActiveUndetected {
+                payment_deadline,
+                unconfirmed_bitcoin: None,
+            },
             None => {
                 return match body.payment_state.as_deref() {
                     Some("undetected")
@@ -2274,7 +2292,10 @@ impl PaykitClient {
                         (PaykitStatusOutcome::Refused { payment_deadline }, delivery)
                     }
                     Some("undetected" | "expired") => (
-                        PaykitStatusOutcome::ActiveUndetected { payment_deadline },
+                        PaykitStatusOutcome::ActiveUndetected {
+                            payment_deadline,
+                            unconfirmed_bitcoin: None,
+                        },
                         delivery,
                     ),
                     _ => (PaykitStatusOutcome::Unavailable, delivery),
@@ -2343,15 +2364,16 @@ impl PaykitClient {
                                 facts,
                             }
                         }
-                        Some("undetected" | "expired") => {
-                            PaykitStatusOutcome::ActiveUndetected { payment_deadline }
-                        }
+                        Some("undetected" | "expired") => PaykitStatusOutcome::ActiveUndetected {
+                            payment_deadline,
+                            unconfirmed_bitcoin: facts.observation.txid,
+                        },
                         _ => PaykitStatusOutcome::Unavailable,
                     }
                 }
             }
         };
-        let outcome = match usdt.filter(|_| !used_elsewhere) {
+        let outcome = match usdt {
             Some(usdt) => PaykitStatusOutcome::UsdtObserved {
                 usdt,
                 bitcoin: Box::new(bitcoin_outcome),
@@ -2418,6 +2440,7 @@ impl PaykitClient {
                         }
                         _ => None,
                     },
+                    used_elsewhere: usdt.not_credited.as_deref() == Some("used_elsewhere"),
                 })
             })
             .transpose()?;
@@ -2869,6 +2892,7 @@ mod tests {
             paid_on_time,
             finalized: false,
             not_credited: None,
+            used_elsewhere: false,
         };
         assert!(observation(1, true, true).paid());
         assert!(!observation(0, true, true).paid());

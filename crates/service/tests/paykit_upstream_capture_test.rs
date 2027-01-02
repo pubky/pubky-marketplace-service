@@ -148,7 +148,7 @@ async fn captured_producer_lifecycle_responses_replay_through_the_consumer() {
         .await;
     assert!(matches!(
         status,
-        PaykitStatusOutcome::ActiveUndetected { payment_deadline }
+        PaykitStatusOutcome::ActiveUndetected { payment_deadline, .. }
             if payment_deadline == activated.payment_deadline
     ));
     assert_eq!(delivery, Some(PaykitDeliveryState::Pending));

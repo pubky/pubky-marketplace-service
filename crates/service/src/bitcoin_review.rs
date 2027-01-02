@@ -537,9 +537,17 @@ fn refused_observation(
     // An observation that says the amount did not match is not a payment the
     // seller can attest as received: it stays with review, where the amount
     // mismatch is resolved.
-    (observation["amount_matched"] == json!(false)).then_some((
+    if observation["amount_matched"] == json!(false) {
+        return Some((
+            ErrorCode::InvalidState,
+            "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+        ));
+    }
+    // One that is gone while Paykit reports another in its place can't be
+    // attested until it is reported again. One that is only gone can.
+    (observation["other_reported"] == json!(true)).then_some((
         ErrorCode::InvalidState,
-        "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+        "Another payment was seen in place of this one, so it cannot be confirmed as paid. If it does not come back, it goes to review.",
     ))
 }
 
@@ -548,7 +556,8 @@ enum SellerConfirmFailure {
     /// The order is not inside `awaiting_seller_confirmation` (never was, or
     /// the reaper or another confirmation won).
     NotAwaiting,
-    /// The USDT transfer the order waits with counts for another order.
+    /// The USDT transfer the order waits with counts for another order, as this
+    /// service or Paykit says.
     UsedElsewhere,
     /// The observed payment is not one the request can confirm.
     Observation(ErrorCode, &'static str),
@@ -660,16 +669,17 @@ async fn confirm_awaiting_payment(
         .await
         .map_err(|error| Failure::internal("order re-read", &error))?
         .ok_or_else(|| Failure::internal("order re-read", &"order row missing"))?;
-    if refund_destination::stored_transfer_counts_elsewhere(tx, &order)
-        .await
-        .map_err(|error| Failure::internal("transfer check", &error))?
-    {
-        return Err(Failure::UsedElsewhere);
-    }
     let observation = &order
         .paykit_observation
         .clone()
         .unwrap_or_else(|| json!({}));
+    if observation["used_elsewhere"] == json!(true)
+        || refund_destination::stored_transfer_counts_elsewhere(tx, &order)
+            .await
+            .map_err(|error| Failure::internal("transfer check", &error))?
+    {
+        return Err(Failure::UsedElsewhere);
+    }
     if let Some((code, message)) = refused_observation(observation, body) {
         return Err(Failure::Observation(code, message));
     }

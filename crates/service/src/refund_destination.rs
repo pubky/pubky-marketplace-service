@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::clock::format_timestamp;
 use crate::model::OrderRow;
-use crate::payment_attempt::OfferedAssets;
-use crate::payments::PaykitUsdtObservation;
+use crate::payment_attempt::{AcceptedAsset, OfferedAssets};
+use crate::payments::{PaykitObservation, PaykitUsdtObservation};
 
 /// The `orders.payment_method` of an order paid in USDT.
 pub const USDT_PAYMENT_METHOD: &str = "usdt";
@@ -153,6 +153,48 @@ pub async fn transfer_counts_elsewhere(
     counts_elsewhere(tx, order_id, Some(invoice_id), &transfer).await
 }
 
+async fn lock_transfer(
+    tx: &mut Transaction<'_, Postgres>,
+    tx_hash: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('usdt-transfer|' || $1, 0))")
+        .bind(tx_hash)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Locks several transfers in one order for everybody, so that two orders that
+/// share them don't wait for each other.
+pub async fn lock_transfers(
+    tx: &mut Transaction<'_, Postgres>,
+    tx_hashes: impl Iterator<Item = &str>,
+) -> Result<(), sqlx::Error> {
+    let sorted: std::collections::BTreeSet<_> = tx_hashes.map(str::to_ascii_lowercase).collect();
+    for tx_hash in &sorted {
+        lock_transfer(tx, tx_hash).await?;
+    }
+    Ok(())
+}
+
+/// [`transfer_counts_elsewhere`] for a transfer an earlier report showed.
+pub async fn observed_transfer_counts_elsewhere(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+    observation: &PaykitObservation,
+) -> Result<bool, sqlx::Error> {
+    let (Some(AcceptedAsset::Usdt), Some(txid)) = (observation.asset, &observation.txid) else {
+        return Ok(false);
+    };
+    let transfer = ShownTransfer {
+        tx_hash: txid.to_ascii_lowercase(),
+        observed_units: observation.observed_units,
+        credited: observation.credited == Some(true),
+        has_address: observation.payment_address.is_some(),
+    };
+    counts_elsewhere(tx, order.id, order.paykit_invoice_id, &transfer).await
+}
+
 /// [`transfer_counts_elsewhere`] before a report is applied: if it does, the
 /// report is read as one without the transfer.
 pub async fn reported_transfer_counts_elsewhere(
@@ -214,10 +256,7 @@ async fn counts_elsewhere(
 ) -> Result<bool, sqlx::Error> {
     // Orders with the same transfer lock different rows, so they wait for each
     // other here, and each sees what the one before it decided.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('usdt-transfer|' || $1, 0))")
-        .bind(&transfer.tx_hash)
-        .execute(&mut **tx)
-        .await?;
+    lock_transfer(tx, &transfer.tx_hash).await?;
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
          WHERE (o.id <> $1 OR o.paykit_invoice_id IS DISTINCT FROM $6) \
