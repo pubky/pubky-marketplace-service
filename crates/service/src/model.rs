@@ -753,6 +753,10 @@ pub struct OrderRow {
     pub paykit_payment_reference: Option<Uuid>,
     pub paykit_operation_id: Option<String>,
     pub paykit_payment_window_seconds: Option<i32>,
+    /// When the hold a request was bound with ends, and that request's invoice.
+    /// Read through [`OrderRow::paykit_bind_hold`].
+    pub paykit_bind_hold_expires_at: Option<DateTime<Utc>>,
+    pub paykit_bind_hold_invoice_id: Option<Uuid>,
     pub paykit_asset: Option<String>,
     /// The issuing stack's identity, from the phase-1 response body (never
     /// configuration); every later message on this invoice is checked
@@ -919,6 +923,14 @@ impl std::fmt::Debug for OrderRow {
                 "paykit_payment_window_seconds",
                 &self.paykit_payment_window_seconds,
             )
+            .field(
+                "paykit_bind_hold_expires_at",
+                &self.paykit_bind_hold_expires_at,
+            )
+            .field(
+                "paykit_bind_hold_invoice_id",
+                &self.paykit_bind_hold_invoice_id,
+            )
             .field("paykit_asset", &self.paykit_asset)
             .field("paykit_stack_id", &self.paykit_stack_id)
             .field("paykit_stack_endpoint", &self.paykit_stack_endpoint)
@@ -1042,6 +1054,8 @@ impl OrderRow {
             paykit_payment_reference: None,
             paykit_operation_id: None,
             paykit_payment_window_seconds: None,
+            paykit_bind_hold_expires_at: None,
+            paykit_bind_hold_invoice_id: None,
             paykit_asset: None,
             paykit_stack_id: None,
             paykit_stack_endpoint: None,
@@ -1271,6 +1285,15 @@ impl OrderRow {
         }
         let window = Duration::seconds(i64::from(self.paykit_payment_window_seconds?));
         Some(self.paykit_expires_at? - Duration::minutes(1).min(window / 2))
+    }
+
+    /// When the hold of the order's current Paykit request ends, as set when the
+    /// request was bound. None where that isn't known, also when what is stored
+    /// is another request's.
+    pub(crate) fn paykit_bind_hold(&self) -> Option<DateTime<Utc>> {
+        let invoice_id = self.paykit_invoice_id?;
+        self.paykit_bind_hold_expires_at
+            .filter(|_| self.paykit_bind_hold_invoice_id == Some(invoice_id))
     }
 
     /// Whether the order still has what the seller's decision about a payment

@@ -3743,8 +3743,9 @@ async fn hold_detected_item(
     };
     let skew = chrono::Duration::seconds(crate::payment_methods::UPSTREAM_HOLD_CLOCK_SKEW_SECONDS);
     let seen_hold = deadline + chrono::Duration::seconds(SEEN_PAYMENT_HOLD_SECONDS);
-    let mut bind_hold =
-        prepare_expires_at + chrono::Duration::seconds(i64::from(window_seconds)) + skew;
+    let mut bind_hold = order.paykit_bind_hold().unwrap_or(
+        prepare_expires_at + chrono::Duration::seconds(i64::from(window_seconds)) + skew,
+    );
     let seen = seen.is_some_and(|observation| !observed_differs_from_offer(&order, observation));
 
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
@@ -6200,17 +6201,21 @@ const UPSTREAM_ACTIVATED_HOLD: &str = "CASE WHEN auction_aggregate_id IS NULL \
 
 /// Marks a pending Paykit order `detected`; `$1` is the order, `$2` now, `$3`
 /// whether the payment has the right amount but is late. Unless it is, a held
-/// upstream order gets its bind hold back (latest prepare expiry + payment
-/// window + skew margin): Bitcoin is on time by first sighting, so a payment
-/// seen before the request's deadline may still confirm after it.
+/// upstream order gets its bind hold back (`OrderRow::paykit_bind_hold`, for a
+/// request without one the latest prepare expiry plus payment window plus skew
+/// margin): Bitcoin is on time by first sighting, so a payment seen
+/// before the request's deadline may still confirm after it.
 /// [`hold_detected_item`] keeps the item longer while such a payment is seen.
 const MARK_PAYKIT_DETECTED: &str = "UPDATE orders SET paykit_request_state = 'detected', \
      hold_expires_at = CASE WHEN paykit_api = 'upstream' AND auction_aggregate_id IS NULL \
          AND state = 'pending_payment' AND stock_held AND NOT $3 \
          AND EXISTS (SELECT 1 FROM payments p WHERE p.id = orders.payment_id \
              AND p.state = 'awaiting_entitlement') \
-         THEN GREATEST(hold_expires_at, paykit_prepare_expires_at \
-             + make_interval(secs => paykit_payment_window_seconds + 60)) \
+         THEN GREATEST(hold_expires_at, COALESCE( \
+             CASE WHEN paykit_bind_hold_invoice_id = paykit_invoice_id \
+                 THEN paykit_bind_hold_expires_at END, \
+             paykit_prepare_expires_at \
+                 + make_interval(secs => paykit_payment_window_seconds + 60))) \
          ELSE hold_expires_at END, \
      updated_at = $2 \
      WHERE id = $1 AND paykit_request_state = 'pending'";

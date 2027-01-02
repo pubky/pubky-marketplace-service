@@ -6100,6 +6100,195 @@ async fn choosing_again_never_holds_the_item_past_the_first_deadline(pool: PgPoo
     assert_eq!(hold_expires_at(&pool, &order_id).await, Some(left));
 }
 
+/// A report of money on its way that neither pays the order nor keeps its item
+/// past the hold of its request, and what Paykit says once it is gone.
+#[derive(Debug, Clone, Copy)]
+enum OnItsWay {
+    ShortBitcoin,
+    PendingUsdt,
+    FullBitcoinThenGone,
+    FullBitcoinThenShort,
+}
+
+const ON_ITS_WAY: [OnItsWay; 4] = [
+    OnItsWay::ShortBitcoin,
+    OnItsWay::PendingUsdt,
+    OnItsWay::FullBitcoinThenGone,
+    OnItsWay::FullBitcoinThenShort,
+];
+
+/// Reports the money and polls. Returns the order's hold afterwards. While the
+/// full Bitcoin amount is seen, the item is kept for a day past the deadline.
+async fn report_on_its_way(
+    f: &Fixture,
+    active: &Active,
+    money: OnItsWay,
+    first_poll: i64,
+) -> Option<DateTime<Utc>> {
+    let report = |bitcoin: Option<Value>, usdt: Option<Value>| {
+        let spec = StatusSpec {
+            payment_state: "detected",
+            bitcoin,
+            usdt,
+            paid_asset: None,
+        };
+        let body = status_body(active.invoice, active.deadline, spec);
+        f.paykit.set_marketplace_status(active.invoice, body);
+    };
+    let mut short = bitcoin_leg(0, false);
+    short["observed_sats"] = json!(quoted_sats() - 1);
+    // Paykit never calls a short payment paid on time.
+    short["paid_on_time"] = json!(false);
+    let mut polls = first_poll;
+    match money {
+        OnItsWay::ShortBitcoin => report(Some(short), None),
+        OnItsWay::PendingUsdt => report(None, Some(usdt_leg(0, true, true, false))),
+        OnItsWay::FullBitcoinThenGone | OnItsWay::FullBitcoinThenShort => {
+            report(Some(bitcoin_leg(0, true)), None);
+            poll_now(&f.app, at(polls)).await;
+            assert_eq!(
+                hold_expires_at(&f.app.pool, &active.order.order_id).await,
+                Some(active.deadline + Duration::hours(24)),
+                "{money:?} while seen"
+            );
+            polls += 1;
+            if matches!(money, OnItsWay::FullBitcoinThenShort) {
+                report(Some(short), None);
+            } else {
+                f.paykit.set_marketplace_status(
+                    active.invoice,
+                    nothing_observed(active.invoice, active.deadline),
+                );
+            }
+        }
+    }
+    poll_now(&f.app, at(polls)).await;
+    hold_expires_at(&f.app.pool, &active.order.order_id).await
+}
+
+/// Latest prepare expiry, payment window and skew margin of the order's request.
+async fn full_bind_hold(pool: &PgPool, order_id: &str) -> DateTime<Utc> {
+    sqlx::query_scalar(
+        "SELECT paykit_prepare_expires_at \
+         + make_interval(secs => paykit_payment_window_seconds + 60) FROM orders WHERE id = $1",
+    )
+    .bind(uuid(order_id))
+    .fetch_one(pool)
+    .await
+    .expect("order row")
+}
+
+/// Money seen on a request chosen after a refusal doesn't keep the item past
+/// the hold the order had when it was chosen.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_after_a_refusal_keeps_the_first_hold_limit(pool: PgPool) {
+    for money in ON_ITS_WAY {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let first = active_order(&f).await;
+        let order_id = first.order.order_id.clone();
+        assert_eq!(refuse(&f, &first, at(1)).await, 1);
+        let limit = shorten_hold(&f, &order_id, 600).await;
+        let second = bind_again(&f, first.order).await;
+        assert!(full_bind_hold(&pool, &order_id).await > limit);
+
+        let hold = report_on_its_way(&f, &second, money, 2)
+            .await
+            .expect("a hold");
+        assert!(hold <= limit, "{money:?}: {hold} past {limit}");
+        assert!(hold >= second.deadline, "{money:?}: {hold}");
+    }
+}
+
+/// The same after two refusals: the limit is the hold kept from the second.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_after_two_refusals_keeps_the_latest_hold_limit(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let first = active_order(&f).await;
+    let order_id = first.order.order_id.clone();
+    assert_eq!(refuse(&f, &first, at(1)).await, 1);
+    let second = bind_again(&f, first.order).await;
+    assert_eq!(refuse(&f, &second, at(2)).await, 1);
+    let limit = hold_expires_at(&pool, &order_id).await.expect("a hold");
+    let third = bind_again(&f, second.order).await;
+
+    let hold = report_on_its_way(&f, &third, OnItsWay::ShortBitcoin, 3).await;
+    let hold = hold.expect("a hold");
+    assert!(hold <= limit, "{hold} past {limit}");
+    assert!(hold >= third.deadline, "{hold}");
+}
+
+/// A first request keeps the item until its latest possible deadline.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_on_a_first_request_keeps_its_bind_hold(pool: PgPool) {
+    for money in ON_ITS_WAY {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let expected = full_bind_hold(&pool, &active.order.order_id).await;
+        let hold = report_on_its_way(&f, &active, money, 1).await;
+        assert_eq!(hold, Some(expected), "{money:?}");
+    }
+}
+
+/// A hold that an older service left from another request isn't this one's,
+/// whether it ends earlier or later, and one from before the hold was kept
+/// has none.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_ignores_the_hold_of_another_request(pool: PgPool) {
+    for (minutes, money) in [Some(-25), Some(25), None]
+        .into_iter()
+        .flat_map(|minutes| ON_ITS_WAY.map(|money| (minutes, money)))
+    {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_order(&f).await;
+        let order_id = active.order.order_id.clone();
+        let expected = full_bind_hold(&pool, &order_id).await;
+        let changed = sqlx::query(
+            "UPDATE orders SET paykit_bind_hold_expires_at = $2, \
+             paykit_bind_hold_invoice_id = $3 WHERE id = $1 AND paykit_bind_hold_invoice_id = $4",
+        )
+        .bind(uuid(&order_id))
+        .bind(minutes.map(|minutes| expected + Duration::minutes(minutes)))
+        .bind(minutes.map(|_| Uuid::new_v4()))
+        .bind(active.invoice)
+        .execute(&pool)
+        .await
+        .expect("another request's hold");
+        assert_eq!(changed.rows_affected(), 1);
+
+        let hold = report_on_its_way(&f, &active, money, 1).await;
+        assert_eq!(hold, Some(expected), "{money:?}, {minutes:?} minutes");
+    }
+}
+
+/// An auction winner's hold and reservation end where they did before.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn money_seen_on_an_auction_order_leaves_its_reservation(pool: PgPool) {
+    let reservation_end = |order_id: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, DateTime<Utc>>(
+                "SELECT r.expires_at FROM orders o JOIN reservations r \
+                 ON r.listing_aggregate_id = o.auction_aggregate_id \
+                 AND r.buyer_pubky = o.buyer_pubky WHERE o.id = $1",
+            )
+            .bind(uuid(&order_id))
+            .fetch_one(&pool)
+            .await
+            .expect("reservation")
+        }
+    };
+    for (n, money) in ON_ITS_WAY.into_iter().enumerate() {
+        let f = fixture(pool.clone(), Setup::both()).await;
+        let active = active_auction_order(&f, n as u64 + 1).await;
+        let order_id = active.order.order_id.clone();
+        let hold = hold_expires_at(&pool, &order_id).await;
+        let end = reservation_end(order_id.clone()).await;
+        let after = report_on_its_way(&f, &active, money, 1).await;
+        assert_eq!(after, hold, "{money:?}");
+        assert_eq!(reservation_end(order_id).await, end, "{money:?}");
+    }
+}
+
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn too_little_time_after_a_refusal_starts_no_payment(pool: PgPool) {
     let f = fixture(pool.clone(), Setup::both()).await;
