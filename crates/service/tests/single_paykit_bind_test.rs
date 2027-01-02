@@ -11216,6 +11216,9 @@ async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
         "awaiting_entitlement",
         "the review has ended"
     );
+    close_review(&f, &active, ReviewOutcome::Refunded)
+        .await
+        .expect_err("the payment can still pay the order");
 
     f.paykit.set_marketplace_status(active.invoice, comes_back);
     poll_now(&f.app, over + Duration::minutes(15)).await;
@@ -11224,6 +11227,8 @@ async fn bitcoin_gone_when_its_review_ends_reaches_an_operator(pool: PgPool) {
     assert_eq!(body["confirmation"]["confirmed_txid"], json!(BTC_TXID));
     poll_now(&f.app, over + Duration::minutes(20)).await;
     assert_eq!(held_attempts(&pool, order_id).await, held);
+    let dismissed = close_review(&f, &active, ReviewOutcome::Dismissed).await;
+    assert!(dismissed.expect("the entry can be closed"));
 }
 
 /// A payment whose block was undone is seen in no block for a while. It still

@@ -1109,7 +1109,8 @@ pub async fn list_needs_review(pool: &PgPool) -> Result<Vec<NeedsReview>, sqlx::
 pub enum ReviewOutcome {
     /// The buyer's money was returned; the note is the external refund
     /// reference. Allowed for every review reason, but not for an
-    /// `upstream_inconsistent` entry whose order has come back to the request:
+    /// `upstream_inconsistent` or `detected_unconfirmed` entry whose order is on
+    /// the request, unless it is about the finality of the order's own transfer:
     /// the money is the order's then, and so is its refund.
     Refunded,
     /// No refund is due; the note is the reason. Allowed for
@@ -1236,10 +1237,17 @@ pub async fn resolve_needs_review(
         );
     }
     if outcome == ReviewOutcome::Refunded
-        && reason == "upstream_inconsistent"
+        && (reason == "upstream_inconsistent" || reason == "detected_unconfirmed" && !is_finality)
         && order.is_some_and(|order| is_on_request(&order, invoice_id))
     {
         tx.rollback().await?;
+        if reason == "detected_unconfirmed" {
+            anyhow::bail!(
+                "the order is on this request, so this payment can still pay it: dismiss the \
+                 entry. If money was returned already, name the refund in the note and tell the \
+                 seller before they confirm the payment or ship"
+            );
+        }
         anyhow::bail!(
             "the order has come back to this request, so a payment on it is the order's: \
              dismiss the entry. If money was returned already, tell the seller before they \

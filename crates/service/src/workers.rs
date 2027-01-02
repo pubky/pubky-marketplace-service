@@ -6181,6 +6181,15 @@ async fn apply_settled_status(
         tx.rollback().await?;
         return Ok(false);
     }
+    let noted = noted_payments(&order);
+    let own = order.paykit_observation.as_ref();
+    let transfers = noted
+        .iter()
+        .filter(|noted| noted.asset == Some(AcceptedAsset::Usdt))
+        .filter_map(|noted| noted.txid.as_deref())
+        .chain(own.and_then(|own| own["txid"].as_str()))
+        .chain(usdt.map(|usdt| usdt.tx_hash.as_str()));
+    refund_destination::lock_transfers(&mut tx, transfers).await?;
     if unrefunded && refund_destination::stored_transfer_counts_elsewhere(&mut tx, &order).await? {
         // While such a review waits for its end, the transfer it was about is
         // another order's: nothing reported of it changes this one.
@@ -6229,13 +6238,6 @@ async fn apply_settled_status(
         None => None,
     };
     changed |= own_bitcoin == Some(true);
-    let noted = noted_payments(&order);
-    let transfers = noted
-        .iter()
-        .filter(|noted| noted.asset == Some(AcceptedAsset::Usdt))
-        .filter_map(|noted| noted.txid.as_deref())
-        .chain(usdt.map(|usdt| usdt.tx_hash.as_str()));
-    refund_destination::lock_transfers(&mut tx, transfers).await?;
     let other_rail = match (paid_on, usdt, bitcoin) {
         (Some("USDT"), _, bitcoin) => bitcoin
             .filter(|_| own_bitcoin.is_none())
