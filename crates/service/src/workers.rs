@@ -5090,7 +5090,8 @@ async fn apply_included_usdt(
 
 /// Applies a USDT transfer that isn't final beside short, late Bitcoin, and
 /// hands the Bitcoin to an operator in the same transaction: the seller can
-/// close the review and end the polling before the next report.
+/// close the review and end the polling before the next report. If the seller has
+/// closed it already, the operator gets what the decision wasn't about.
 async fn apply_usdt_beside_short_bitcoin(
     state: &AppState,
     db: &mut PgConnection,
@@ -5101,12 +5102,16 @@ async fn apply_usdt_beside_short_bitcoin(
 ) -> anyhow::Result<bool> {
     let mut tx = db.begin().await?;
     let changed = apply_included_usdt(state, &mut tx, row, usdt, now).await?;
-    if changed {
-        let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
-            anyhow::bail!("paykit order {} is missing", row.id);
-        };
-        if let Some(money) = bitcoin_money(bitcoin) {
+    if let Some(money) = bitcoin_money(bitcoin) {
+        if changed {
+            let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+                anyhow::bail!("paykit order {} is missing", row.id);
+            };
             flag_second_rail(&mut tx, &order, money, now).await?;
+        } else if lock_polled_request(&mut tx, row).await?
+            && review_decided(&mut tx, row.id).await?
+        {
+            hold_beside_decision(&mut tx, row.id, money, None, now).await?;
         }
     }
     tx.commit().await?;

@@ -9557,6 +9557,27 @@ async fn another_transfer_does_not_replace_the_one_the_seller_decides_about(pool
     assert_eq!(paid.payment_finality.as_deref(), Some("final"));
 }
 
+/// Another transfer that already counts for another order is not held for this
+/// one.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn another_transfer_that_counts_elsewhere_is_not_held_while_the_seller_decides(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    let other = active_order(&f).await;
+    report_paid_by(&f, transfer_for(&other), &other);
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    report_paid_by(&f, transfer_for(&active), &active);
+    assert_eq!(poll_now(&f.app, at(1)).await, 2);
+
+    report_transfer(&f, &other, &active, not_credited_leg("late", false));
+    poll_now(&f.app, at(2)).await;
+    assert_eq!(held_attempts(&pool, order_id).await, []);
+    assert_eq!(
+        stored_observation(&pool, order_id).await["txid"],
+        json!(transfer_for(&active))
+    );
+}
+
 /// The same for a report read before the order began to wait for its seller.
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
 async fn a_slow_report_of_another_transfer_does_not_replace_the_first_one(pool: PgPool) {
@@ -10432,6 +10453,7 @@ async fn a_slow_report_does_not_reopen_a_review_the_seller_closed(pool: PgPool) 
         ("the same transfer", false, true),
         ("Bitcoin", true, false),
         ("both", true, true),
+        ("short Bitcoin and the transfer", true, true),
     ] {
         let f = fixture(pool.clone(), Setup::both()).await;
         let active = active_order(&f).await;
@@ -10442,8 +10464,11 @@ async fn a_slow_report_does_not_reopen_a_review_the_seller_closed(pool: PgPool) 
             leg["tx_hash"] = json!(transfer_for(&active));
             leg
         });
-        f.paykit.set_marketplace_status(
-            active.invoice,
+        let report = if case.starts_with("short") {
+            let mut report = short_bitcoin_mined_late(&active);
+            report["usdt_arbitrum"] = json!(usdt);
+            report
+        } else {
             status_body(
                 active.invoice,
                 active.deadline,
@@ -10453,8 +10478,9 @@ async fn a_slow_report_does_not_reopen_a_review_the_seller_closed(pool: PgPool) 
                     usdt,
                     paid_asset: bitcoin.then_some("BTC"),
                 },
-            ),
-        );
+            )
+        };
+        f.paykit.set_marketplace_status(active.invoice, report);
         let mut closed = None;
         poll_slowly(&f, active.invoice, at(1), async {
             report_late_transfer(&f, &active, None);
@@ -10473,6 +10499,81 @@ async fn a_slow_report_does_not_reopen_a_review_the_seller_closed(pool: PgPool) 
         let held = if bitcoin { vec![BTC_TXID] } else { vec![] };
         assert_eq!(with_operator(&pool, order_id).await, held, "{case}");
     }
+}
+
+/// The same when the seller has decided about both payments: neither is an
+/// operator's.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_report_of_both_payments_the_seller_decided_about_holds_neither(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    for paid_first in ["BTC", "USDT"] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        cancel_order(&f, &active).await;
+        let mut leg = usdt_leg(1, true, true, false);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            bitcoin_beside(&active, Some(leg), paid_first),
+        );
+        let mut closed = None;
+        poll_slowly(&f, active.invoice, at(1), async {
+            assert_eq!(poll_now(&f.app, at(2)).await, 1, "{paid_first}");
+            resolve_review(&f, order_id, "abandoned").await;
+            closed = Some(payment_and_reason(&pool, order_id).await);
+        })
+        .await;
+        poll_now(&f.app, at(3)).await;
+
+        assert_eq!(
+            Some(payment_and_reason(&pool, order_id).await),
+            closed,
+            "{paid_first}"
+        );
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [""; 0],
+            "{paid_first}"
+        );
+    }
+}
+
+/// A payment that can't complete its order is looked at again before it opens a
+/// review. If a decision was recorded by then, it goes to an operator.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_decision_made_while_a_payment_fails_to_complete_the_order_stands(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = &active.order.order_id;
+    // The item is gone, so the payment can't complete the order. The decision
+    // shows from the second look at it on.
+    for change in [
+        "UPDATE orders SET stock_held = FALSE",
+        "INSERT INTO paykit_manual_resolutions \
+         (order_id, payment_id, resolution_id, outcome, basis, resolved_at, request_hash, \
+          response, event_id, created_at) \
+         SELECT order_id, id, gen_random_uuid(), 'abandoned', 'seller_unresponsive', now(), \
+          'hash', '{}', (SELECT id FROM events LIMIT 1), now() FROM payments",
+        "ALTER TABLE paykit_manual_resolutions RENAME TO decisions",
+        "CREATE SEQUENCE looks",
+        "CREATE VIEW paykit_manual_resolutions AS \
+         SELECT * FROM decisions WHERE nextval('looks') > 1",
+    ] {
+        sqlx::query(change).execute(&pool).await.expect(change);
+    }
+    let before = payment_and_reason(&pool, order_id).await;
+
+    f.paykit
+        .set_marketplace_status(active.invoice, bitcoin_beside(&active, None, "BTC"));
+    poll_now(&f.app, at(1)).await;
+
+    let looks: i64 = sqlx::query_scalar("SELECT last_value FROM looks")
+        .fetch_one(&pool)
+        .await
+        .expect("looks");
+    assert_eq!(looks, 2, "looked before and after the order refused it");
+    assert_eq!(payment_and_reason(&pool, order_id).await, before);
+    assert_eq!(with_operator(&pool, order_id).await, [BTC_TXID]);
 }
 
 /// The transaction of the buyer's n-th Bitcoin payment.
