@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::clock::format_timestamp;
 use crate::model::OrderRow;
-use crate::payment_attempt::OfferedAssets;
-use crate::payments::PaykitUsdtObservation;
+use crate::payment_attempt::{AcceptedAsset, OfferedAssets};
+use crate::payments::{PaykitObservation, PaykitUsdtObservation};
 
 /// The `orders.payment_method` of an order paid in USDT.
 pub const USDT_PAYMENT_METHOD: &str = "usdt";
@@ -151,6 +151,24 @@ pub async fn transfer_counts_elsewhere(
 ) -> Result<bool, sqlx::Error> {
     let transfer = ShownTransfer::reported(usdt);
     counts_elsewhere(tx, order_id, Some(invoice_id), &transfer).await
+}
+
+/// [`transfer_counts_elsewhere`] for a transfer an earlier report showed.
+pub async fn observed_transfer_counts_elsewhere(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+    observation: &PaykitObservation,
+) -> Result<bool, sqlx::Error> {
+    let (Some(AcceptedAsset::Usdt), Some(txid)) = (observation.asset, &observation.txid) else {
+        return Ok(false);
+    };
+    let transfer = ShownTransfer {
+        tx_hash: txid.to_ascii_lowercase(),
+        observed_units: observation.observed_units,
+        credited: observation.credited == Some(true),
+        has_address: observation.payment_address.is_some(),
+    };
+    counts_elsewhere(tx, order.id, order.paykit_invoice_id, &transfer).await
 }
 
 /// [`transfer_counts_elsewhere`] before a report is applied: if it does, the

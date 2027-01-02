@@ -49,7 +49,7 @@ impl PaymentAsset {
 }
 
 /// An asset a Paykit request offers the buyer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum AcceptedAsset {
     Btc,

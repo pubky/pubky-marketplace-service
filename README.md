@@ -825,13 +825,16 @@ paykit-server issues it itself once the order is paid:
   paying. The paid rail and the transfer's finality are recorded at entry and
   finality keeps being polled while the seller decides; a transfer that is no
   longer reported is marked `disappeared` and its finality `reverted`, also
-  while the request shows Bitcoin, which never takes its place. Another
-  transfer of the same request doesn't either: an operator gets it
-  ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)). If
+  while the request shows Bitcoin, which never takes its place. The seller
+  can't confirm a payment marked `disappeared`, Bitcoin included, until Paykit
+  reports it again (409, `confirmation_observation_mismatch`). Another
+  transfer of the same request doesn't take its place either: an operator
+  gets it ([docs/paykit-released-attempts.md](docs/paykit-released-attempts.md)). If
   Paykit reports that one instead of the first, the first isn't marked
   `disappeared`. Bitcoin for the full amount and on time that comes once the
   transfer is gone goes to an operator as well, after the seller has decided
   about the USDT or their 24 hours are over: they can't accept it for the order.
+  Each payment that Paykit names on the other rail until then is kept for that.
   The seller confirms with the same `POST /v0/orders/{id}/confirm-bitcoin-payment`
   (`usdt_payment_seen` tells them it arrived). Physical fulfilment still waits
   for a final transfer after the order is paid.

@@ -247,7 +247,7 @@ pub const PAYKIT_STATUS_CONTRACT: &str = "paykit.bitcoin_status/v2";
 /// paykit-server reports none of them); what is present is frozen into the
 /// order's live observation and, at seller confirmation, into the audit
 /// record — never supplied by any peer (design §B.8.8).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PaykitObservation {
     /// The validated status of this Bitcoin invoice also offers USDT.
     /// This identifies an older released Paykit bind without changing its audit record.

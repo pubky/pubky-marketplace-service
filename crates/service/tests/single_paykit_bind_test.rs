@@ -5563,6 +5563,13 @@ async fn an_unclear_answer_about_an_order_paid_meanwhile_is_not_held(pool: PgPoo
     a_late_report_holds_nothing(pool, true).await;
 }
 
+/// Fails a test whose polls wait for each other for ever.
+async fn in_time<T>(polls: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(60), polls)
+        .await
+        .expect("the polls end")
+}
+
 /// Polls at `now`. What Paykit reports on `invoice` by then is applied only
 /// after `meanwhile`.
 async fn poll_slowly(
@@ -5591,7 +5598,7 @@ async fn poll_slowly(
         source.answer.notify_one();
     };
     let poll = verify_due_paykit_payments(&f.app.state, &source, now);
-    let (applied, ()) = tokio::join!(poll, meanwhile);
+    let (applied, ()) = in_time(Box::pin(async { tokio::join!(poll, meanwhile) })).await;
     applied.expect("the slow poll runs")
 }
 
@@ -6671,7 +6678,8 @@ async fn a_slow_report_on_a_refused_request_leaves_the_new_one_alone(pool: PgPoo
                 answer.notify_one();
                 second
             };
-            let (applied, second) = tokio::join!(slow_poll, meanwhile);
+            let (applied, second) =
+                in_time(Box::pin(async { tokio::join!(slow_poll, meanwhile) })).await;
             assert_eq!(applied.expect("the slow poll runs"), 0, "{case}");
 
             let order_id = &second.order.order_id;
@@ -6753,7 +6761,7 @@ async fn a_slow_report_on_an_order_cancelled_meanwhile_is_read_again(pool: PgPoo
         cancel_order(&f, &active).await;
         source.answer.notify_one();
     };
-    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
+    let (applied, ()) = in_time(Box::pin(async { tokio::join!(slow_poll, meanwhile) })).await;
     assert_eq!(applied.expect("the slow poll runs"), 0);
 
     let order_id = &active.order.order_id;
@@ -6789,7 +6797,7 @@ async fn a_slow_delivery_report_after_a_refusal_is_dropped(pool: PgPool) {
         assert_eq!(refuse(&f, &first, at(2)).await, 1);
         answer.notify_one();
     };
-    let (applied, ()) = tokio::join!(slow_poll, meanwhile);
+    let (applied, ()) = in_time(Box::pin(async { tokio::join!(slow_poll, meanwhile) })).await;
     assert_eq!(applied.expect("the slow poll runs"), 0);
     let view = read_order(&f, &f.buyer.token, &first.order.order_id).await;
     assert_eq!(view["payment_method"], Value::Null, "{view}");
@@ -10168,7 +10176,8 @@ async fn an_old_answer_never_takes_an_order_from_its_seller(pool: PgPool) {
             source.answer.notify_one();
             applied
         };
-        let (old_applied, applied) = tokio::join!(old_poll, meanwhile);
+        let (old_applied, applied) =
+            in_time(Box::pin(async { tokio::join!(old_poll, meanwhile) })).await;
         assert_eq!(applied, 1, "{old:?}");
         assert_eq!(old_applied.expect("the old poll runs"), 0, "{old:?}");
         assert_eq!(
@@ -10894,6 +10903,9 @@ async fn short_bitcoin_does_not_replace_a_payment_the_seller_decides_about(pool:
             (&json!(bitcoin_txid(1)), &json!(gone)),
             "poll {poll}"
         );
+        if gone {
+            assert_gone_cannot_be_confirmed(&f, order_id).await;
+        }
     }
     assert_eq!(
         (
@@ -10902,6 +10914,187 @@ async fn short_bitcoin_does_not_replace_a_payment_the_seller_decides_about(pool:
         ),
         (vec![bitcoin_txid(2)], Some(bitcoin_txid(1)))
     );
+    let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The seller can't confirm a payment that is gone, and trying changes nothing.
+async fn assert_gone_cannot_be_confirmed(f: &Fixture, order_id: &str) {
+    let (status, body) = confirm(f, &f.seller.token, order_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"]["reason"],
+        json!("confirmation_observation_mismatch")
+    );
+    let stored = facts(&f.app.pool, order_id).await;
+    assert_eq!(stored.state, "pending_payment");
+    assert_eq!(
+        stored.paykit_request_state.as_deref(),
+        Some("awaiting_seller_confirmation")
+    );
+}
+
+/// A payment that no block has doesn't take the place of one of the right amount
+/// that a block had. It does once a block has it, and an operator gets the first.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn unconfirmed_bitcoin_does_not_replace_a_payment_the_seller_decides_about(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    for comes_back in [true, false] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        report_nth_bitcoin(&f, &active, 1, 1, true);
+        poll_now(&f.app, at(1)).await;
+        report_nth_bitcoin(&f, &active, 2, 0, true);
+        poll_now(&f.app, at(2)).await;
+        let stored = stored_observation(&pool, order_id).await;
+        assert_eq!(
+            (&stored["txid"], &stored["disappeared"]),
+            (&json!(bitcoin_txid(1)), &json!(true))
+        );
+        assert_eq!(held_attempts(&pool, order_id).await, []);
+        assert_gone_cannot_be_confirmed(&f, order_id).await;
+
+        let (kept, held) = if comes_back {
+            (1, vec![])
+        } else {
+            (2, vec![bitcoin_txid(1)])
+        };
+        report_nth_bitcoin(&f, &active, kept, 1, true);
+        poll_now(&f.app, at(3)).await;
+        assert_eq!(with_operator(&pool, order_id).await, held, "{comes_back}");
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{comes_back}: {body}");
+        assert_eq!(
+            body["confirmation"]["confirmed_txid"],
+            json!(bitcoin_txid(kept))
+        );
+    }
+}
+
+/// Payments on the other rail that Paykit names one after the other while the
+/// seller decides: an operator gets each of them once, also those that it no
+/// longer names.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn every_payment_beside_the_one_the_seller_decides_about_reaches_an_operator(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    for (paid_on, in_review) in [("USDT", false), ("USDT", true), ("BTC", false)] {
+        let case = format!("{paid_on}, in review {in_review}");
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let mut leg = usdt_leg(1, true, true, true);
+        leg["tx_hash"] = json!(transfer_for(&active));
+        let (own, others) = if paid_on == "USDT" {
+            let others = [bitcoin_txid(1), bitcoin_txid(2)];
+            (
+                usdt_status(active.invoice, active.deadline, leg.clone()),
+                others,
+            )
+        } else {
+            let others = [transfer_for(&active), second_transfer_for(&active)];
+            (bitcoin_beside(&active, None, "BTC"), others)
+        };
+        f.paykit.set_marketplace_status(active.invoice, own.clone());
+        assert_eq!(poll_now(&f.app, at(1)).await, 1, "{case}");
+
+        // Short Bitcoin alone, as while the transfer is gone, or another transfer.
+        for (n, txid) in (1u8..).zip(&others) {
+            if paid_on == "USDT" {
+                report_nth_bitcoin(&f, &active, n, 1, false);
+            } else {
+                leg["tx_hash"] = json!(txid);
+                let both = bitcoin_beside(&active, Some(leg.clone()), "BTC");
+                f.paykit.set_marketplace_status(active.invoice, both);
+            }
+            for again in [0, 1] {
+                poll_now(&f.app, at(2 * i64::from(n) + again)).await;
+            }
+            if paid_on == "USDT" {
+                assert_gone_cannot_be_confirmed(&f, order_id).await;
+            }
+        }
+        f.paykit.set_marketplace_status(active.invoice, own);
+        poll_now(&f.app, at(6)).await;
+        assert_eq!(held_attempts(&pool, order_id).await, [], "{case}");
+        let mut after = at(7);
+        if in_review {
+            after = at(1) + Duration::hours(25);
+            let routed =
+                marketplace_service::bitcoin_review::route_due_seller_confirmation_windows(
+                    &f.app.state,
+                    after,
+                )
+                .await
+                .expect("window reaper runs");
+            assert_eq!(routed, 1, "{case}");
+        } else {
+            let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        }
+
+        let [first, second] = others;
+        for poll in [1, 2] {
+            poll_now(&f.app, after + Duration::minutes(poll)).await;
+            assert_eq!(
+                with_operator(&pool, order_id).await,
+                [second.clone(), first.clone()],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A report of both payments read before the order began to wait for its seller
+/// leaves it with the transfer it waits with. An operator gets the others.
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn a_slow_report_of_both_rails_does_not_replace_what_the_seller_decides_about(pool: PgPool) {
+    let f = seller_fixture(pool.clone()).await;
+    for paid_first in ["BTC", "USDT"] {
+        let active = active_order(&f).await;
+        let order_id = &active.order.order_id;
+        let leg = |tx_hash: String| {
+            let mut leg = usdt_leg(1, true, true, true);
+            leg["tx_hash"] = json!(tx_hash);
+            leg
+        };
+        let other = leg(second_transfer_for(&active));
+        f.paykit.set_marketplace_status(
+            active.invoice,
+            bitcoin_beside(&active, Some(other), paid_first),
+        );
+        poll_slowly(&f, active.invoice, at(1), async {
+            let own = leg(transfer_for(&active));
+            f.paykit.set_marketplace_status(
+                active.invoice,
+                usdt_status(active.invoice, active.deadline, own),
+            );
+            assert_eq!(poll_now(&f.app, at(2)).await, 1, "{paid_first}");
+        })
+        .await;
+        assert_eq!(
+            facts(&pool, order_id).await.paykit_request_state.as_deref(),
+            Some("awaiting_seller_confirmation"),
+            "{paid_first}"
+        );
+        assert_eq!(
+            stored_observation(&pool, order_id).await["txid"],
+            json!(transfer_for(&active)),
+            "{paid_first}"
+        );
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [second_transfer_for(&active)],
+            "{paid_first}"
+        );
+
+        let (status, body) = confirm(&f, &f.seller.token, order_id).await;
+        assert_eq!(status, StatusCode::OK, "{paid_first}: {body}");
+        poll_now(&f.app, at(3)).await;
+        assert_eq!(
+            with_operator(&pool, order_id).await,
+            [BTC_TXID.to_owned(), second_transfer_for(&active)],
+            "{paid_first}"
+        );
+    }
 }
 
 /// Each Bitcoin payment in a block beside the USDT that paid an order is one of

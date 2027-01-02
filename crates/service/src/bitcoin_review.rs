@@ -537,9 +537,16 @@ fn refused_observation(
     // An observation that says the amount did not match is not a payment the
     // seller can attest as received: it stays with review, where the amount
     // mismatch is resolved.
-    (observation["amount_matched"] == json!(false)).then_some((
+    if observation["amount_matched"] == json!(false) {
+        return Some((
+            ErrorCode::InvalidState,
+            "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+        ));
+    }
+    // A payment that is gone can't be attested until Paykit reports it again.
+    (observation["disappeared"] == json!(true)).then_some((
         ErrorCode::InvalidState,
-        "The observed amount does not match this order, so it cannot be confirmed as paid. It goes to review.",
+        "The buyer's payment is no longer seen, so it cannot be confirmed as paid. If it does not come back, it goes to review.",
     ))
 }
 
